@@ -49,6 +49,7 @@ pub mod reload;
 pub mod comment;
 pub mod findings;
 pub mod checkrun;
+pub mod boardpng;
 pub mod savegate;
 pub mod edchecks;
 pub mod geomguard;
