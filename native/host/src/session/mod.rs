@@ -161,10 +161,10 @@ impl Hub {
             Some("room") => Some(crate::present::swarmform::viewer_thread(&params["roomPage"])).filter(|t| !t.is_empty()), _ => None };
         // infinite context (bots/recall/progress.rs): how far the shown thread's memory is written, for its context chip
         if let (Some(th), Some(o)) = (shown.as_deref(), params.as_object_mut()) { if let Some(m) = crate::bots::recall::progress::shown(&self.cfg.home, th) { o.insert("memory".into(), m); } }
-        let (window, page) = match self.window_for(&p, before, shown.as_deref()).await { Some((w, pg)) => (Some(w), Some(pg)), None => (None, None) };
+        let (window, page, bb) = match self.window_for(&p, before, shown.as_deref()).await { Some((w, pg, bb)) => (Some(w), Some(pg), bb), None => (None, None, false) };
         if let (Some(w), Some(o)) = (&window, params.as_object_mut()) { o.insert("window".into(), w.clone()); }
         if let (Some(pg), Some(_)) = (&page, params.as_object_mut()) {
-            let th = shown.as_deref().unwrap_or(""); let far = self.far().filter(|f| f.has(th)); let bb = self.backend_before(far.as_ref(), th, pg).await;
+            let th = shown.as_deref().unwrap_or("");
             let mut pj = page_json(th, before, pg); pj["backendBefore"] = json!(bb); params["page"] = pj;
         }
         // the reply the agent is streaming now (Hub::live_delta), drawn in place of "Working" until its message lands
@@ -267,7 +267,7 @@ impl Hub {
         let mut rows = older.unwrap_or_default(); rows.sort_by(|a, b| b.seq.cmp(&a.seq));
         crate::present::thread::last_input_backend(&rows)
     }
-    async fn window_for(&self, p: &Value, before: u64, thread: Option<&str>) -> Option<(Value, crate::model::Page)> {
+    async fn window_for(&self, p: &Value, before: u64, thread: Option<&str>) -> Option<(Value, crate::model::Page, bool)> {
         let t = p.get("target")?;
         let thread = thread?;
         // a thread of a linked machine: its page and context come from the mirror (net/farstore.rs), not from this hub's model
@@ -276,20 +276,21 @@ impl Hub {
         let page = match &far { Some(f) => f.page(thread, before, 32)?, None => { let m = self.model.lock().await; m.page(&self.store, thread, before, 32).ok()? } };
         let mut req = Map::new(); req.insert("target".into(), t.clone());
         // Bot.backend: whether the turn the page's oldest row was written in was the person's (`thread::backend_replies` reads the rest from the page)
-        req.insert("backendBefore".into(), json!(self.backend_before(far.as_ref(), thread, &page).await));
+        let bb = self.backend_before(far.as_ref(), thread, &page).await;
+        req.insert("backendBefore".into(), json!(bb));
         if let Some(a) = p.get("anchor") { req.insert("anchor".into(), a.clone()); }
         let req = Value::Object(req);
         // an older page still names the thread's latest human prompt and assistant text
         let ctx = if before == 0 { vec![] } else if let Some(f) = &far { f.latest_context(thread) } else { let m = self.model.lock().await; m.latest_context(&self.store, thread).unwrap_or_default() };
         // the Rust window first (present::window), computed here because the model lock is async and a presenter Screen cannot take it
         let bot = if far.is_some() { crate::data::far_bot(self, thread) } else { crate::data::bot_chat(thread) }; // (a bot of a linked machine: its mirror's state says)
-        if let Some(w) = crate::present::window::window_in(&page, &ctx, &self.epoch, before, &req, bot) { return Some((w, page)) }
+        if let Some(w) = crate::present::window::window_in(&page, &ctx, &self.epoch, before, &req, bot) { return Some((w, page, bb)) }
         // what Rust does not answer (None) is the helper's, and only while the policy helper runs: the window helper is a child process the policy's V needs. A hub without the helper
         // starts nothing for any target, whatever BACKPLANE_WINDOW_BIN says (wants_log is false while the helper is not running): the native refusal stands
         if !self.presenter.wants_log() { return None }
         let bin = self.window_bin.get()?;
         let w = crate::window::compute(bin, &std::env::temp_dir(), thread, &self.epoch, before, &page, &ctx, &req).await?;
-        Some((w, page))
+        Some((w, page, bb))
     }
 
     /// Vd.output: a client that offered {viewDelta:{version:1, token}} holds the body sent under that token; it gets
