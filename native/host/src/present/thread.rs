@@ -29,6 +29,13 @@ fn tool(e: &Ent) -> bool { !e.msg && (e.role == "tool" || e.role == "step") || i
 /// A steer's own row (agents/rules.rs `steer_summary`: "Steered: <the message that cut in>"). It is the turn's bookkeeping, not what was said, so it sits in
 /// the run of tool calls around it (or a run of its own), shut until the person opens it (Nov 30: two of them stood whole in Bub's chat and ran off its edge).
 pub(crate) fn is_steer(e: &Ent) -> bool { !e.msg && e.role == "info" && e.akind == "steer" }
+/// Working.clock: (when the ask went in, when the newest tool call ran) from the page's rows, newest first from the end: the person's
+/// newest row and the newest tool row. (0, 0): neither is on the page (a page from deep in the thread) — the client then draws the plain row.
+pub(crate) fn working_clock(es: &[Ent]) -> (u64, u64) {
+    let asked = es.iter().rev().find(|e| e.msg && e.role == "user").map(|e| e.at).unwrap_or(0);
+    let tool_at = es.iter().rev().find(|e| tool(e)).map(|e| e.at).unwrap_or(0);
+    (asked, tool_at)
+}
 fn steers_label(s: usize) -> String { format!("{} {}", s, if s == 1 { "steer" } else { "steers" }) }
 /// Run.detail: the most of one call's text an open run shows. The log keeps a call's summary (a command, a path, a steer's words), short by its writers'
 /// own cuts; an older or another provider's row may be any size, and a row is laid out whole, so what is past this is counted, not drawn.
@@ -733,7 +740,13 @@ pub fn thread_object_checked(st: &State, hub: &str, thread: &str, params: &Value
         // the reply being streamed (the hub's live text), as it is written: a reply of its own above "Working", replaced by its message when that lands
         let live = params["liveText"].as_str().unwrap_or("");
         if !live.trim().is_empty() { entries.push(json!({"id": format!("@stream:{thread}"), "kind": "assistant", "text": live, "blocks": md_fresh(live), "images": [], "stamp": "", "streaming": true})) }
-        entries.push(json!({"id": format!("@working:{thread}"), "kind": "assistant", "text": "Working", "blocks": md_blocks("Working"), "images": [], "stamp": ""}))
+        // Working.clock: when the ask went in (the newest person's row) and when the newest tool call ran, unix seconds: the desktop's
+        // Working row ticks them live ("Working… · 4m 12s · last tool 8s ago") so a quiet turn is told from a stuck one
+        let (asked, tool_at) = working_clock(&es);
+        let mut w = json!({"id": format!("@working:{thread}"), "kind": "assistant", "text": "Working", "blocks": md_blocks("Working"), "images": [], "stamp": ""});
+        if asked > 0 { w["at"] = json!(asked); }
+        if tool_at > 0 { w["tool"] = json!(tool_at); }
+        entries.push(w)
     }
     // Signal.why: the first error of the thread's last turn (newest first, stopping at the person's message), at most 400 characters
     let why: String = es.iter().rev().take_while(|e| !(e.msg && e.role == "user")).find(|e| !e.msg && e.role == "error").map(|e| e.text.trim().chars().take(400).collect()).unwrap_or_default();
@@ -1094,6 +1107,15 @@ mod tests {
         let mut es2 = es.to_vec(); es2.push(m("u2", "user", "also this", 1699999003));
         let out = entries_w(&es2, true, false, "", &|_| true, 1700000000_000, Some(&Rule::utc()), &|_| 0, 0).unwrap();
         assert_eq!((out[1]["live"].as_bool(), out[3]["now"].as_bool()), (Some(true), Some(true)), "a follow-up sent while it runs leaves the run live");
+    }
+    // Working.clock: the person's newest row and the newest tool row of the page, so the Working row can tick them
+    #[test] fn the_working_row_carries_the_ask_and_the_newest_tool() {
+        let es = [m("u", "user", "go", 1699999000), tl("t1", "Bash", "ls", 1699999005), m("u2", "user", "and the vias", 1699999010), tl("t2", "Read", "f", 1699999020)];
+        assert_eq!(working_clock(&es), (1699999010, 1699999020));
+        assert_eq!(working_clock(&[m("u", "user", "go", 1699999000)]), (1699999000, 0), "a turn that has called nothing yet");
+        assert_eq!(working_clock(&[tl("t1", "Bash", "ls", 1699999005)]), (0, 1699999005), "a page from before the ask: the tool only");
+        assert_eq!(working_clock(&[]), (0, 0));
+        assert_eq!(working_clock(&[m("a", "assistant", "hi", 1699999003)]), (0, 0), "a reply is neither the ask nor a tool");
     }
     // the reply the agent is streaming shows as it is written, above "Working"; none without live text, none once the turn is over
     #[test] fn a_streaming_reply_shows_as_it_is_written() {

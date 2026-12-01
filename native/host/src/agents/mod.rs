@@ -198,7 +198,8 @@ impl Agents {
     pub async fn prompt_for(&self, th: &str, cwd: &str) -> String {
         let (provider, raw_model) = self.world().await.threads.get(th).map(|t| (t.provider.clone(), t.model.clone())).unwrap_or_default();
         let model = crate::settings::models::sanitize_model_now(&provider, &raw_model);
-        self.prompt_context(th, cwd, &provider, &model, false).await.text()
+        let goal = self.hub.setting(&format!("goal.{th}")).await.unwrap_or_default();
+        crate::agents::prompt_text::with_goal(&self.prompt_context(th, cwd, &provider, &model, false).await.text(), &goal)
     }
     async fn prompt_base(&self, th: &str, cwd: &str) -> String {
         let (ipc, orders, lang, buy, code, plan) = { let w = self.world().await;
