@@ -617,9 +617,13 @@ impl Backplane {
                 let (d, dots) = crate::part::pulse(self.started.elapsed());
                 self.screens.parts.tick(Backplane::timeline_part, crate::part::PULSE, cx);
                 let square = div().size(px(12.)).flex_shrink_0().flex().items_center().justify_center().child(div().size(px(5. + 7. * d)).opacity(0.45 + 0.55 * d).bg(c("accent")));
+                // the row ticks its clock (the hub's @working `at`/`tool`, unix seconds): "Working.. · 4m 12s · last tool 8s ago" —
+                // a quiet turn told from a stuck one, recomputed at the pulse's rate so the seconds move
+                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+                let words = crate::part::working_line(dots, e["at"].as_u64().unwrap_or(0), e["tool"].as_u64().unwrap_or(0), now);
                 div().id(SharedString::from(format!("e-{id}"))).w_full().py_2().flex().items_center().gap_2().text_color(c("dim")).child(square)
-                    // the dots count up and start over: "Working." "Working.." "Working..." (a fixed width so the line does not jitter)
-                    .child(div().min_w(px(86.)).child(format!("{}{}", trs("Working"), ".".repeat(dots)))).into_any_element()
+                    // (a fixed width on the base word so the line does not jitter as the dots count)
+                    .child(div().min_w(px(86.)).child(words)).into_any_element()
             }
             "assistant" => {
                 let mut col = div().id(SharedString::from(format!("e-{id}"))).w_full().py_2().flex().flex_col().gap_2();

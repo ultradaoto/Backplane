@@ -73,6 +73,26 @@ pub fn pulse(t: Duration) -> (f32, usize) {
     (d, 1 + (((ms % 1800) as f32 / 1800.0 * 3.0) as usize).min(2))
 }
 
+/// A span in words for the Working row's clock: "42s", "4m 12s", "1h 03m" (a minute and an hour are padded so widths hold still).
+pub fn span_words(s: u64) -> String {
+    if s < 60 { format!("{s}s") }
+    else if s < 3600 { format!("{}m {:02}s", s / 60, s % 60) }
+    else { format!("{}h {:02}m", s / 3600, s % 3600 / 60) }
+}
+/// The Working row's words beside the breathing square: the dots, then how long the turn has run and how fresh its last tool
+/// call is ("4m 12s · last tool 8s ago"), so a turn that quietly works is told from one that stopped answering. `at`: when the
+/// person's ask went in, `tool`: the newest tool call's time (unix seconds; 0 or behind `now`: left out). Pure; tested.
+pub fn working_line(dots: usize, at: u64, tool: u64, now: u64) -> String {
+    let dots = ".".repeat(dots);
+    let age = |t: u64| if now > t { span_words(now - t) } else { "0s".into() };
+    match (at, tool) {
+        (a, 0) if a > 0 => format!("Working{dots} · {} · no tool calls yet", age(a)),
+        (0, t) if t > 0 => format!("Working{dots} · last tool {} ago", age(t)),
+        (a, t) if a > 0 && t > 0 => format!("Working{dots} · {} · last tool {} ago", age(a), age(t)),
+        _ => format!("Working{dots}"),
+    }
+}
+
 impl Backplane {
     /// Every control drawn (the e2e inventory, G4): the sidebar's, the root's, then the rows'.
     pub fn all_controls(&self) -> impl Iterator<Item = &CtlEntry> { self.screens.parts.side_ctl.iter().chain(&self.controls).chain(&self.screens.parts.rows_ctl) }
@@ -86,5 +106,15 @@ mod tests {
         let at = |ms| pulse(Duration::from_millis(ms));
         assert_eq!(at(0), (0.0, 1)); assert!((at(550).0 - 1.0).abs() < 1e-3, "full at half the breath"); assert_eq!(at(1100).0, 0.0);
         assert_eq!((at(600).1, at(1200).1, at(1799).1, at(1800).1), (2, 3, 3, 1));
+    }
+    #[test] fn the_working_row_ticks_its_ask_and_its_last_tool() {
+        assert_eq!(span_words(42), "42s"); assert_eq!(span_words(252), "4m 12s"); assert_eq!(span_words(3722), "1h 02m");
+        assert_eq!(working_line(1, 0, 0, 100), "Working.");
+        assert_eq!(working_line(2, 0, 0, 100), "Working..", "no clock in the entry: the plain row");
+        assert_eq!(working_line(3, 90, 0, 100), "Working... · 10s · no tool calls yet");
+        assert_eq!(working_line(1, 0, 95, 100), "Working. · last tool 5s ago");
+        assert_eq!(working_line(2, 90, 98, 300), "Working.. · 3m 30s · last tool 3m 22s ago");
+        assert_eq!(working_line(1, 90, 98, 100), "Working. · 10s · last tool 2s ago");
+        assert_eq!(working_line(1, 90, 98, 50), "Working. · 0s · last tool 0s ago", "a clock behind ours: no negative numbers");
     }
 }
