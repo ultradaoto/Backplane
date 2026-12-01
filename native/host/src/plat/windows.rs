@@ -300,6 +300,18 @@ pub mod creds {
             String::from_utf8(b).ok()
         }
     }
+    /// Whether a generic credential of this name exists. The secret is freed unread.
+    pub fn has(target: &str) -> bool { written_unix(target).is_some() }
+    /// When the credential was last written, as Unix seconds. None when it is absent. The secret is freed unread.
+    pub fn written_unix(target: &str) -> Option<u64> {
+        let t = wide(target); let mut c: *mut CREDENTIALW = std::ptr::null_mut();
+        unsafe {
+            if CredReadW(t.as_ptr(), CRED_TYPE_GENERIC, 0, &mut c) == 0 || c.is_null() { return None }
+            let ft = (*c).LastWritten; CredFree(c as *const _);
+            let ticks = ((ft.dwHighDateTime as u64) << 32) | ft.dwLowDateTime as u64;
+            ticks.checked_div(10_000_000)?.checked_sub(11_644_473_600)
+        }
+    }
     pub fn put(target: &str, secret: &str) -> bool {
         let (mut t, mut user) = (wide(target), wide("backplane"));
         let mut blob = secret.as_bytes().to_vec();

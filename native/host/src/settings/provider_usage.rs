@@ -174,14 +174,17 @@ async fn rpc(cmd: &Path, args: &[&str], reqs: &[Value], limit: Duration) -> Resu
     let _ = child.start_kill(); let _ = child.wait().await;
     r
 }
-/// Whether the person's agy has a sign-in on record: its token file, which agy 1.5 writes at sign-in whether the token itself stays there or moves to the
-/// OS keyring (then the file keeps its metadata). `standin`: stand-in CLIs (`BACKPLANE_AGENTS`, tests), which are not the person's agy: their answer is always taken.
-pub fn agy_signed_in(standin: bool, home: &Path) -> bool { standin || crate::agents::providers::agy_cli::token_file(home).exists() }
+/// Whether the person's agy has a sign-in on record: the token file, or the OS credential (`gemini:antigravity` on Windows, where agy 1.5.18
+/// often writes no file). The secret is never read. `standin`: stand-in CLIs (`BACKPLANE_AGENTS`, tests), which are not the person's agy: their answer is always taken.
+pub fn agy_signed_in(standin: bool, home: &Path) -> bool { standin || crate::agents::providers::agy_cli::signed_in(home) }
 /// One provider's reading now (None: its CLI is not on this machine). `home`: the Backplane home (Antigravity's pinned agent lives there).
 pub async fn read(cli: &Cli, home: &str, provider: &str, now: u64) -> Option<Value> {
+    // the pinned ACP server does not report quota. When `agy` itself is installed it does, and that is the program the turn runs.
+    if provider == "antigravity" && crate::agents::providers::agy::pinned(home) && cli.resolve(cli_of(provider)).is_err() {
+        return Some(json!({"provider":provider,"state":"unreported","at":0,"attempted_at":now,"source":"none","reason":"usage not reported by Backplane's pinned Antigravity agent","windows":[]}))
+    }
     let prog = cli.resolve(cli_of(provider)).ok()?;
     Some(match provider {
-        "antigravity" if crate::agents::providers::agy::pinned(home) => json!({"provider":provider,"state":"unreported","at":0,"attempted_at":now,"source":"none","reason":"usage not reported by Backplane's pinned Antigravity agent","windows":[]}),
         // agy signed out: `agy -p` starts Google's sign-in in the person's browser ("Print mode: not authenticated ... triggering interactive OAuth"), so a look
         // every five minutes opened a browser tab on a machine where agy is installed and never used. Without a sign-in on record it is not asked.
         "antigravity" if !agy_signed_in(cli.test_mode(), &std::path::PathBuf::from(crate::plat::dirs::home_or_empty())) => json!({"provider":provider,"state":"unreported","at":0,"attempted_at":now,"source":"none","reason":"Antigravity is not signed in","windows":[]}),

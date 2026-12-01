@@ -603,7 +603,7 @@ impl RpcHandler for Rpc {
                     (world.cwd(th), t.provider.clone(), crate::settings::models::sanitize_model_now(&t.provider, &t.model))
                 };
                 let home = hub.cfg.home.clone();
-                let standalone = provider == "antigravity" && !providers::agy::pinned(&home.to_string_lossy());
+                let standalone = provider == "antigravity" && providers::agy_cli::find().is_some();
                 let (scan_cwd, scan_provider) = (cwd.clone(), provider.clone());
                 let action = (method == "thread.context.mcp").then(|| {
                     (p["path"].as_str().unwrap_or("").to_string(), p["sha256"].as_str().unwrap_or("").to_string(), p["action"].as_str().unwrap_or("").to_string())

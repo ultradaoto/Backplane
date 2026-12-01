@@ -49,23 +49,49 @@ pub const UNSET_VAR: &str = "BACKPLANE_AGY_UNSET";
 // ---- Where agy's sign-in is ----
 // agy 1.5 keeps its Google sign-in in one of two places. In an SSH session (SSH_CONNECTION, SSH_CLIENT or SSH_TTY set) it uses the token file
 // alone ("Using file-based token storage because SSH session detected"); anywhere else a composite store, which moves the token into the OS
-// keyring (the Secret Service) and leaves only its metadata in the file. A hub started from an SSH login hands those variables to every agy it
-// runs, so on Nov 20 each refresh by the person's own agy in a desktop terminal emptied the file of its token and every Backplane turn after it
-// said "You are not logged into Antigravity" (silent auth failed) until the person ran `agy` again in an SSH terminal, which wrote the file back.
-// So each run uses the store that holds the sign-in now: the file when it holds one (a refresh token), the keyring otherwise, when there is
-// a session bus to reach it. Backplane reads only whether the file has a refresh token, never a token's value, and never writes the file.
+// keyring (the Secret Service on Linux, Credential Manager on Windows) and leaves only its metadata in the file. agy 1.5.18 on Windows often
+// writes no file at all: the sign-in is the generic credential `gemini:antigravity`. A hub started from an SSH login hands those variables to
+// every agy it runs, so on Nov 20 each refresh by the person's own agy in a desktop terminal emptied the file of its token and every Backplane
+// turn after it said "You are not logged into Antigravity" (silent auth failed) until the person ran `agy` again in an SSH terminal, which wrote
+// the file back. So each run uses the store that holds the sign-in now: the file when it holds one (a refresh token), the keyring otherwise.
+// On Windows the keyring needs no session bus. Backplane reads only whether the file has a refresh token, or whether that credential exists and
+// when it was written. It never reads a token's value, and never writes the file or the credential.
 pub const SSH_VARS: [&str; 3] = ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"];
+/// Windows Credential Manager target agy uses for the Google sign-in (`cmdkey` lists it as `LegacyGeneric:target=gemini:antigravity`).
+pub const KEYRING_TARGET: &str = "gemini:antigravity";
 /// agy's token file under `home`.
 pub fn token_file(home: &Path) -> PathBuf { home.join(".gemini/antigravity-cli/antigravity-oauth-token") }
+/// Whether a sign-in is on record: the token file, or the OS credential. The credential's secret is never read.
+pub fn signed_in(home: &Path) -> bool { token_file(home).is_file() || keyring_has_login() }
+/// Whether the OS credential exists. Tests substitute a thread-local answer and never open the real store.
+pub fn keyring_has_login() -> bool {
+    #[cfg(test)]
+    { return TEST_KEYRING.with(|t| t.get()) }
+    #[cfg(not(test))]
+    { crate::plat::creds::has(KEYRING_TARGET) }
+}
+/// When the OS credential was last written, as Unix seconds. None when it is absent. Tests substitute a thread-local answer.
+pub fn keyring_written() -> Option<u64> {
+    #[cfg(test)]
+    { return TEST_KEYRING_AT.with(|t| { let n = t.get(); (n != 0).then_some(n) }) }
+    #[cfg(not(test))]
+    { crate::plat::creds::written_unix(KEYRING_TARGET) }
+}
 /// Whether the token file's text holds the sign-in itself (a non-empty `token.refresh_token`), rather than the metadata the keyring store leaves.
 pub fn file_has_token(text: &str) -> bool {
     serde_json::from_str::<Value>(text).ok().and_then(|v| v.get("token")?.get("refresh_token")?.as_str().map(|t| !t.is_empty())).unwrap_or(false)
 }
 /// The variables to take out of agy's environment so it reads its sign-in where it is: the SSH ones when the file does not hold the sign-in
-/// (`file`: its text, None when unreadable or missing) and a session bus can reach the keyring; none otherwise (agy decides as in a terminal).
+/// (`file`: its text, None when unreadable or missing) and a keyring can be reached (a session bus, or Windows Credential Manager, which needs
+/// no bus); none otherwise (agy decides as in a terminal).
 pub fn storage_unset(file: Option<&str>, var: impl Fn(&str) -> Option<String>) -> Vec<&'static str> {
+    storage_unset_for(file, var, cfg!(windows))
+}
+/// [`storage_unset`] with the keyring kind named: `os_keyring` is Windows Credential Manager, reachable with no session bus.
+pub fn storage_unset_for(file: Option<&str>, var: impl Fn(&str) -> Option<String>, os_keyring: bool) -> Vec<&'static str> {
     let set = |k: &str| var(k).map_or(false, |v| !v.is_empty());
-    if !SSH_VARS.iter().any(|k| set(k)) || !set("DBUS_SESSION_BUS_ADDRESS") || file.map_or(false, file_has_token) { return vec![] }
+    let reachable = set("DBUS_SESSION_BUS_ADDRESS") || os_keyring;
+    if !SSH_VARS.iter().any(|k| set(k)) || !reachable || file.map_or(false, file_has_token) { return vec![] }
     SSH_VARS.to_vec()
 }
 /// [`storage_unset`] for this machine: the person's token file and the hub's environment.
@@ -73,10 +99,38 @@ pub fn storage_unset_here(home: &Path) -> Vec<&'static str> {
     storage_unset(std::fs::read_to_string(token_file(home)).ok().as_deref(), |k| std::env::var(k).ok())
 }
 
-/// The person's agy, found where the hub finds provider CLIs (its PATH, the login shell's, ~/.local/bin, ...; `.exe`/`.cmd` on Windows). In tests only `BACKPLANE_TEST_AGY`.
+/// The person's agy, found where the hub finds provider CLIs (its PATH, the login shell's, ~/.local/bin, ...; `.exe`/`.cmd` on Windows). In tests, a
+/// thread-local path (`with_test_agy`) or `BACKPLANE_TEST_AGY`.
 pub fn find() -> Option<PathBuf> {
-    if cfg!(test) { return std::env::var_os("BACKPLANE_TEST_AGY").map(PathBuf::from).filter(|p| p.is_file()) }
-    crate::agents::proc::find_in(crate::agents::proc::search_dirs(), "agy", cfg!(windows))
+    #[cfg(test)]
+    {
+        if let Some(p) = TEST_AGY.with(|t| t.borrow().clone()) { return p.is_file().then_some(p) }
+        return std::env::var_os("BACKPLANE_TEST_AGY").map(PathBuf::from).filter(|p| p.is_file())
+    }
+    #[cfg(not(test))]
+    { crate::agents::proc::find_in(crate::agents::proc::search_dirs(), "agy", cfg!(windows)) }
+}
+#[cfg(test)]
+thread_local! {
+    static TEST_AGY: std::cell::RefCell<Option<PathBuf>> = std::cell::RefCell::new(None);
+    static TEST_KEYRING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static TEST_KEYRING_AT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+/// Run `f` with [`keyring_has_login`] and [`keyring_written`] answering this thread only. `written` 0 means absent.
+#[cfg(test)]
+pub fn with_test_keyring<T>(has: bool, written: u64, f: impl FnOnce() -> T) -> T {
+    TEST_KEYRING.with(|t| t.set(has)); TEST_KEYRING_AT.with(|t| t.set(if has { written } else { 0 }));
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+    TEST_KEYRING.with(|t| t.set(false)); TEST_KEYRING_AT.with(|t| t.set(0));
+    match r { Ok(v) => v, Err(e) => std::panic::resume_unwind(e) }
+}
+/// Run `f` with `find` returning `path` on this thread only.
+#[cfg(test)]
+pub fn with_test_agy<T>(path: &Path, f: impl FnOnce() -> T) -> T {
+    TEST_AGY.with(|t| *t.borrow_mut() = Some(path.to_path_buf()));
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+    TEST_AGY.with(|t| *t.borrow_mut() = None);
+    match r { Ok(v) => v, Err(e) => std::panic::resume_unwind(e) }
 }
 /// Where agy reads its MCP servers: `$HOME/.gemini/config/mcp_config.json` (the HOME the agent runs with).
 pub fn mcp_config(home: &Path) -> PathBuf { home.join(".gemini/config/mcp_config.json") }
@@ -300,6 +354,8 @@ mod tests {
         assert_eq!(r("gemini-4-carbon", "max"), (Some("gemini-4-carbon-high".into()), None), "a level agy lacks maps to the nearest");
         assert_eq!(r("gemini-4-carbon", "minimal"), (Some("gemini-4-carbon-low".into()), None));
         assert_eq!(r("gpt-oss-120b", "high"), (Some("gpt-oss-120b-medium".into()), None), "its one variant");
+        assert_eq!(r("gemini-4-neon", "xhigh"), (Some("gemini-4-neon-xhigh".into()), None), "Gemini 4 Neon keeps Extra High");
+        assert_eq!(r("gemini-4-neon", ""), (Some("gemini-4-neon-medium".into()), None));
         assert_eq!(r("gemini-4-carbon-high", ""), (Some("gemini-4-carbon-high".into()), None), "a thread that kept a variant id keeps it");
         assert_eq!(r("gemini-4-carbon-high", "low"), (Some("gemini-4-carbon-low".into()), None), "and the effort picker moves it");
         assert_eq!(r("", "high"), (None, Some("high".into()))); assert_eq!(r("default", "auto"), (None, None));
@@ -489,12 +545,20 @@ mod tests {
         assert!(file_has_token(full)); assert!(!file_has_token(meta)); assert!(!file_has_token(r#"{"token":{"refresh_token":""}}"#)); assert!(!file_has_token("")); assert!(!file_has_token("not json"));
         let env = |vars: &'static [(&'static str, &'static str)]| move |k: &str| vars.iter().find(|(n, _)| *n == k).map(|(_, v)| v.to_string());
         let ssh_bus: &[(&str, &str)] = &[("SSH_CONNECTION", "1 2 3 4"), ("SSH_TTY", "/dev/pts/1"), ("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/user/1000/bus")];
-        assert_eq!(storage_unset(Some(meta), env(ssh_bus)), SSH_VARS, "the keyring holds it: agy runs as in a desktop terminal");
-        assert_eq!(storage_unset(None, env(ssh_bus)), SSH_VARS, "no file at all: the keyring is the only place it can be");
-        assert!(storage_unset(Some(full), env(ssh_bus)).is_empty(), "the file holds it: agy keeps reading the file, and never moves it into the keyring");
-        assert!(storage_unset(Some(meta), env(&[("SSH_CLIENT", "1 2 3"), ("DBUS_SESSION_BUS_ADDRESS", "")])).is_empty(), "no session bus: no keyring to reach");
-        assert!(storage_unset(Some(meta), env(&[("DBUS_SESSION_BUS_ADDRESS", "unix:x")])).is_empty(), "no SSH session: agy already uses its keyring");
+        assert_eq!(storage_unset_for(Some(meta), env(ssh_bus), false), SSH_VARS, "the keyring holds it: agy runs as in a desktop terminal");
+        assert_eq!(storage_unset_for(None, env(ssh_bus), false), SSH_VARS, "no file at all: the keyring is the only place it can be");
+        assert!(storage_unset_for(Some(full), env(ssh_bus), false).is_empty(), "the file holds it: agy keeps reading the file, and never moves it into the keyring");
+        assert!(storage_unset_for(Some(meta), env(&[("SSH_CLIENT", "1 2 3"), ("DBUS_SESSION_BUS_ADDRESS", "")]), false).is_empty(), "no session bus: no keyring to reach");
+        assert_eq!(storage_unset_for(None, env(&[("SSH_CLIENT", "1 2 3")]), true), SSH_VARS, "Windows Credential Manager needs no session bus");
+        assert!(storage_unset_for(Some(full), env(&[("SSH_CLIENT", "1 2 3")]), true).is_empty(), "a file that holds the token stays the store, on Windows too");
+        assert!(storage_unset_for(Some(meta), env(&[("DBUS_SESSION_BUS_ADDRESS", "unix:x")]), false).is_empty(), "no SSH session: agy already uses its keyring");
         assert_eq!(token_file(Path::new("/h")), Path::new("/h/.gemini/antigravity-cli/antigravity-oauth-token"));
+        let home = Path::new("/no/such/home");
+        assert!(!signed_in(home), "no file and no credential: not signed in");
+        with_test_keyring(true, 1_700_000_000, || {
+            assert!(signed_in(home) && keyring_has_login() && keyring_written() == Some(1_700_000_000), "the credential alone is a sign-in, and its secret is not read");
+        });
+        assert!(!keyring_has_login() && keyring_written().is_none(), "the test credential does not leak to the next check");
     }
     #[test] fn the_runner_takes_the_named_variables_out() {
         let d = super::super::muse::e2e::dir("agy-cli-unset"); let exe = d.join("agy"); std::fs::write(&exe, "#!/bin/sh\necho \"[$SSH_CONNECTION][$SSH_TTY][$BACKPLANE_AGY_UNSET][$KEEP] $*\"\n").unwrap();

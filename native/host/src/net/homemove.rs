@@ -508,6 +508,7 @@ async fn signed_here(hub: &Arc<Hub>, cli: &crate::agents::proc::Cli, provider: &
     let (mut signed, who) = match provider {
         "claude" => run(&prog, &["auth", "status"]).await.map_or(("unknown", String::new()), |r| crate::settings::onboard::claude_signed(r.0, &r.1)),
         "codex" => (run(&prog, &["login", "status"]).await.map_or("unknown", |r| crate::settings::onboard::codex_signed(r.0, &r.1, &r.2)), String::new()),
+        "antigravity" | "agy" => (if crate::agents::providers::agy_cli::signed_in(&std::path::PathBuf::from(crate::plat::dirs::home_or_empty())) { "yes" } else { "no" }, String::new()),
         _ => ("unknown", String::new()),
     };
     if !named.is_empty() { signed = "yes" }

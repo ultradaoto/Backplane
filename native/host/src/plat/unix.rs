@@ -157,6 +157,8 @@ pub mod proc {
 pub mod creds {
     pub fn get(_target: &str) -> Option<String> { None }
     pub fn put(_target: &str, _secret: &str) -> bool { false }
+    pub fn has(_target: &str) -> bool { false }
+    pub fn written_unix(_target: &str) -> Option<u64> { None }
 }
 
 /// The hub process itself.

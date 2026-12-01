@@ -17,7 +17,7 @@ pub struct Provider { pub id: &'static str, pub title: &'static str, pub login: 
 pub const PROVIDERS: &[Provider] = &[
     Provider { id: "claude", title: "Claude", login: &["auth", "login", "--claudeai"], hint: "Open the link, sign in, then paste the code the page shows." },
     Provider { id: "codex", title: "Codex", login: &["login", "--device-auth"], hint: "Open the link, sign in with ChatGPT and enter the code." },
-    Provider { id: "agy", title: "Antigravity", login: &[], hint: "agy asks you to sign in when it starts. Follow it here." },
+    Provider { id: "agy", title: "Antigravity", login: &["--login"], hint: "Google's sign-in opens in the browser. Finish it there." },
     Provider { id: "grok", title: "Grok", login: &["login"], hint: "" },
     Provider { id: "muse", title: "Muse", login: &["login"], hint: "" },
     Provider { id: "opencode", title: "OpenCode", login: &["auth", "login"], hint: "" },
@@ -156,6 +156,7 @@ async fn check_one(cli: &crate::agents::proc::Cli, p: &Provider) -> Value {
     let (signed, who) = match p.id {
         "claude" => run(&path, &["auth", "status"]).await.map_or(("unknown", String::new()), |r| claude_signed(r.0, &r.1)),
         "codex" => (run(&path, &["login", "status"]).await.map_or("unknown", |r| codex_signed(r.0, &r.1, &r.2)), String::new()),
+        "agy" => (if crate::agents::providers::agy_cli::signed_in(&std::path::PathBuf::from(crate::plat::dirs::home_or_empty())) { "yes" } else { "no" }, String::new()),
         _ => ("unknown", String::new()),
     };
     json!({"id": p.id, "path": path.to_string_lossy(), "version": version, "signed": signed, "who": who})

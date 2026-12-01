@@ -126,6 +126,7 @@ async fn agents(cli: &crate::agents::proc::Cli) -> Value {
             match a.id {
                 "claude" => run_with_path(Kind::Agent, p, &["auth", "status"], cp, TIMEOUT).await.map_or(("unknown", String::new()), |r| claude_signed(r.0, &r.1)),
                 "codex" => (run_with_path(Kind::Agent, p, &["login", "status"], cp, TIMEOUT).await.map_or("unknown", |r| codex_signed(r.0, &r.1, &r.2)), String::new()),
+                "agy" => (if crate::agents::providers::agy_cli::signed_in(&std::path::PathBuf::from(crate::plat::dirs::home_or_empty())) { "yes" } else { "no" }, String::new()),
                 _ => ("unknown", String::new()),
             }
         };

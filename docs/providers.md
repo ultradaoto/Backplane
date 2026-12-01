@@ -19,6 +19,10 @@ Backplane runs each agent through its vendor's own CLI. The hub keeps one table 
   An older one may still work, but it is not supported.
 - **Tested:** the newest version a release was checked with.
 
+Antigravity turns run `agy` in headless print mode (`--print= --input-format stream-json --output-format stream-json`) whenever that CLI is installed. Gemini 4 Neon is the model id `gemini-4-neon`. Its thinking levels are `low`, `medium`, `high` and `xhigh`, sent as `--model gemini-4-neon-xhigh`. The picker lists whatever `agy models` returns for the signed-in account. Neon is on Google AI Pro, Ultra and Enterprise. When `agy` is not installed, Backplane falls back to its pinned ACP server.
+
+Sign-in is Google's own program. `agy --login` opens it, and that is the command Settings uses. Backplane treats the account as signed in when `~/.gemini/antigravity-cli/antigravity-oauth-token` exists, or when the OS credential `gemini:antigravity` exists (agy 1.5.18 on Windows keeps the sign-in there and may write no file). Backplane does not read the token. The Windows install folder `%LOCALAPPDATA%\agy\bin` is on the search list, so a hub started before that folder was added to PATH still finds `agy.exe`.
+
 ## What you see
 
 The hub reads each CLI's `--version` in the same check that decides whether it is installed. The picker, Settings and setup all use that one result.

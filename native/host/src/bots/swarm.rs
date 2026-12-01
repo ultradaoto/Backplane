@@ -132,7 +132,7 @@ fn held_since_resume(posts: &[Value]) -> Vec<Value> {
     posts[start..].iter().filter(|e| e["guard"] != true && !gs(e, "held").is_empty() && gs(e, "held") != "backstop").cloned().collect()
 }
 /// The sign-in command a provider's CLI takes in a terminal (Sign in on a member that failed on its sign-in), when it has one.
-fn signin_cmd(provider: &str) -> Option<&'static str> { match provider { "antigravity" | "agy" => Some("agy"), "grok" => Some("grok login"), "codex" => Some("codex login"), "claude" => Some("claude /login"), _ => None } }
+fn signin_cmd(provider: &str) -> Option<&'static str> { match provider { "antigravity" | "agy" => Some("agy --login"), "grok" => Some("grok login"), "codex" => Some("codex login"), "claude" => Some("claude /login"), _ => None } }
 
 /// What `guard_pause` leaves to its caller, after the world lock.
 enum After { Nothing, Tell(String), Wake }
@@ -441,13 +441,14 @@ impl Bots {
         drop(w);
         for (th, prov) in back { let _ = self.inbox_ride(&th, &format!("room:{}:signin:{now}", r.id), &format!("[#{}] The {} sign-in works again: carry on from the board (room_read {{room: \"{}\"}}).", r.name, need::provider_say(&prov), r.id)).await; }
     }
-    /// Whether a member's provider sign-in works again since it failed (`f`: its failed record): Antigravity's token file was written after the failure (a sign-in
-    /// or a refresh; agy keeps it in `~/.gemini/antigravity-cli/antigravity-oauth-token`, its keyring store leaves the file's metadata written too), or the hub's own expired-sign-in record of a Claude or Codex account, there when it failed, is gone.
+    /// Whether a member's provider sign-in works again since it failed (`f`: its failed record): Antigravity's token file, or its OS credential
+    /// (`gemini:antigravity`, which agy 1.5.18 on Windows may use with no file), was written after the failure, or the hub's own expired-sign-in record of a Claude or Codex account, there when it failed, is gone.
     fn signin_back(&self, alert_now: bool, provider: &str, f: &Value) -> bool {
         let at = f["at"].as_u64().unwrap_or(0);
         match provider {
             "antigravity" | "agy" => { let home = std::path::PathBuf::from(crate::plat::dirs::home_or_empty());
-                std::fs::metadata(home.join(".gemini/antigravity-cli/antigravity-oauth-token")).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(false, |d| d.as_secs() > at) }
+                let file = std::fs::metadata(home.join(".gemini/antigravity-cli/antigravity-oauth-token")).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(false, |d| d.as_secs() > at);
+                file || crate::agents::providers::agy_cli::keyring_written().map_or(false, |t| t > at) }
             _ => f["alert"] == true && !alert_now,
         }
     }

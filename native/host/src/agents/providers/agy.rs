@@ -1,7 +1,8 @@
-//! Google Antigravity: Backplane runs Google's own agent, `agy_acp_server`, pinned by
-//! version, size and SHA-256 under `<home>/antigravity/<version>`, and speaks ACP to it like Grok, one process per turn, started through the runner
-//! script `<home>/antigravity/agy.sh` (the agent's profile is its GEMINI_HOME; only the method's own API key from the API keys file reaches it).
-//! Backplane never reads a Google token: the agent keeps its own in the profile, and nothing here opens a profile file.
+//! Google Antigravity. When the person's own `agy` is installed, a turn runs that CLI in headless print mode (`agy_cli.rs`): Google's unmodified
+//! harness, which is the supported way to wrap it, and the one that offers Gemini 4 Neon (`gemini-4-neon`, levels low / medium / high / xhigh).
+//! Otherwise Backplane runs Google's own agent, `agy_acp_server`, pinned by version, size and SHA-256 under `<home>/antigravity/<version>`, and speaks
+//! ACP to it like Grok, one process per turn, started through `<home>/antigravity/agy.sh` (the agent's profile is its GEMINI_HOME; only the method's
+//! own API key from the API keys file reaches it). Backplane never reads a Google token: the program keeps its own, and nothing here opens that file.
 //!
 //! Ported: the turn (initialize, authenticate, session new/resume, mode, model, prompt), the runner script, the pinned releases and install script,
 //! methods/accounts/settings, models cache, the probe's info, the sign-in state machine (`AgySign`) and the callback check.
@@ -99,7 +100,7 @@ pub fn label(m: &str) -> &'static str { ["API key", "Vertex AI", "Gemini Enterpr
 pub fn browser(m: &str) -> bool { method(m).starts_with("oauth-") }
 pub fn key_name(m: &str) -> &'static str { ["GEMINI_API_KEY", "GOOGLE_API_KEY", "", ""][pos(m)] }
 pub fn gcp(m: &str) -> bool { matches!(method(m), "oauth-business" | "agent-platform") }
-pub fn warn() -> &'static str { "Google's Antigravity terms restrict third-party clients: signing in with your Google account here could get it suspended. An API key is safer." }
+pub fn warn() -> &'static str { "Signs in with your Google account through Google's own Antigravity program. Backplane starts that program and does not read the token." }
 /// Agy.note.k (law agy_google_warns: note.k(3) == warn)
 pub fn note_k(i: usize) -> &'static str {
     match i { 0 => "Uses GEMINI_API_KEY from API keys. Google suggests a key for agents outside its own apps.", 1 => "Uses GOOGLE_API_KEY from API keys, or Application Default Credentials with a Google Cloud project and location.",
@@ -178,9 +179,9 @@ fn stop_reason_err(r: &Value) -> Option<&'static str> {
         _ => None,
     }
 }
-/// The setting by which the person opts in to the pinned agent signing in with their Google account ("yes"); off by default.
+/// Kept so a saved `agy.oauth.optin` still round-trips. Google's terms allow Backplane to run the unmodified `agy` CLI headless and to wrap
+/// Google's own agent over ACP, so a Google-account sign-in no longer waits on this setting. Backplane still never reads the token.
 pub const OAUTH_OPTIN: &str = "agy.oauth.optin";
-pub const OAUTH_REFUSED: &str = "Antigravity's pinned agent is set to sign in with a Google account, which Google's Antigravity terms forbid for other software and can get the account suspended. Use a Gemini API key or a Google Cloud project instead, or Google's own agy CLI (uninstall the pinned agent), or opt in knowingly with the setting agy.oauth.optin = yes";
 pub const SIGNIN_MSG: &str = "Antigravity is not signed in: sign in under Settings › Agents › Antigravity first.";
 pub const MISSING_MSG: &str = "Antigravity is not installed: install Google's Antigravity CLI (agy), or install it under Settings › Agents › Antigravity.";
 
@@ -422,12 +423,14 @@ pub fn info(out: &str) -> Info {
 pub fn info_json(a: &Info) -> Value { json!({"pin":VERSION,"have":a.have,"old":a.old,"plat":RELS.iter().any(|r| r.0 == a.plat),"accts":a.accts,"signed":a.signed,"cli":a.cli}) }
 /// Agy.info.models: the models a client lists (none until the agent is installed).
 pub fn info_models(a: &Info) -> Vec<String> {
-    if a.have.is_empty() { return fold(&a.cli_models).into_iter().map(|b| b.id).collect() }
+    // the CLI is what runs when it is installed, so its list (Gemini 4 Neon included) is what the picker shows, even if the pinned agent is there too
+    if !a.cli.is_empty() { return fold(&a.cli_models).into_iter().map(|b| b.id).collect() }
+    if a.have.is_empty() { return vec![] }
     serde_json::from_str::<Value>(&a.cache).ok().and_then(|c| c["models"].as_array().map(|m| m.iter().map(|x| gs(x, "id").to_string()).collect())).unwrap_or_default()
 }
 /// Agy.info.about: "about" for the picker.
 pub fn info_about(a: &Info) -> Value {
-    if a.have.is_empty() && !a.cli.is_empty() {
+    if !a.cli.is_empty() {
         // one row per base model; its variants are the effort picker's levels for it (none for agy's own default, whose variant is agy's)
         let (mut labels, mut efforts) = (serde_json::Map::new(), serde_json::Map::new()); labels.insert("default".into(), json!("Antigravity's own default")); efforts.insert("default".into(), json!([]));
         for b in fold(&a.cli_models) { labels.insert(b.id.clone(), json!(if b.name.is_empty() { b.id.clone() } else { b.name.clone() })); efforts.insert(b.id.clone(), json!(b.levels)); }
@@ -440,8 +443,8 @@ pub fn info_about(a: &Info) -> Value {
 }
 
 // ---- The driver ----
-/// Agt.go: the runner script with the sign-in the settings name (agy.auth, agy.account, agy.gcp.project, agy.gcp.location), when Backplane's pinned
-/// agent is installed; otherwise the person's own `agy` CLI (agy_cli.rs), signed in as they are in a terminal. `prepare` decides.
+/// Agt.go: the person's own `agy` CLI (agy_cli.rs) when it is installed, signed in as they are in a terminal; otherwise the runner script with the
+/// sign-in the settings name (agy.auth, agy.account, agy.gcp.project, agy.gcp.location). `prepare` decides.
 pub struct AgyDriver { turn: AgyTurn, st: Acp, cli: Option<std::path::PathBuf>, cs: super::agy_cli::St, bases: Vec<Base>, unset: Vec<&'static str> }
 impl AgyDriver {
     pub fn new() -> AgyDriver { AgyDriver { turn: AgyTurn::default(), st: Acp::default(), cli: None, cs: Default::default(), bases: vec![], unset: vec![] } }
@@ -455,20 +458,21 @@ impl Driver for AgyDriver {
     /// Agx.write before the run: the runner script, renamed into place, so a turn starting from it never sees half of it. Without the pinned agent,
     /// the person's agy CLI if there is one, with Backplane's MCP server kept in its mcp_config.json.
     fn prepare(&mut self, a: &TurnIn) -> Result<(), String> {
-        let standalone = !pinned(&a.home);
-        if let Some(path) = crate::mcpx::project::ambient_conflict(&a.cwd, "antigravity", standalone) {
-            return Err(format!("Antigravity can start project MCP servers outside Backplane’s approval. This runtime cannot safely open {}", path.display()))
-        }
-        if standalone { if let Some(p) = super::agy_cli::find() {
+        // `agy` on the machine is Google's harness. Headless print mode is a supported interface, and it is what lists Gemini 4 Neon, so it
+        // runs the turn even when the older pinned ACP server is also installed. The pinned server is the fallback when `agy` is absent.
+        if let Some(p) = super::agy_cli::find() {
+            if let Some(path) = crate::mcpx::project::ambient_conflict(&a.cwd, "antigravity", true) {
+                return Err(format!("Antigravity can start project MCP servers outside Backplane’s approval. This runtime cannot safely open {}", path.display()))
+            }
             let home = std::path::PathBuf::from(crate::plat::dirs::home_or_empty());
             if let super::agy_cli::Mcp::Skipped(why) = super::agy_cli::ensure_mcp(&super::agy_cli::mcp_config(&home), !a.pcbparts_url.is_empty(), &a.mcp.ids) { self.cs.note = format!("Backplane's tools are not available to Antigravity this turn: {why}.") }
             self.bases = bases_from(&std::fs::read_to_string(bases_path(&a.home)).unwrap_or_default()); // the probe's folded list: model + effort -> agy's variant
             self.unset = super::agy_cli::storage_unset_here(&home); // the sign-in's store, as it is at this turn's start
             self.cli = Some(p); return Ok(())
-        } }
-        // Google's terms forbid other software reaching Antigravity with a Google sign-in ("using OpenClaw with Antigravity OAuth"): the pinned agent's
-        // Google-account methods run only once the person opted in, knowing that; an API key or a Google Cloud project is the supported way.
-        if pinned(&a.home) && browser(a.setting("agy.auth")) && a.setting(OAUTH_OPTIN) != "yes" { return Err(OAUTH_REFUSED.into()) }
+        }
+        if let Some(path) = crate::mcpx::project::ambient_conflict(&a.cwd, "antigravity", false) {
+            return Err(format!("Antigravity can start project MCP servers outside Backplane’s approval. This runtime cannot safely open {}", path.display()))
+        }
         write_runner(&root(&a.home)).map_err(|e| e.to_string())
     }
     fn argv(&self, a: &TurnIn) -> Vec<String> {
@@ -502,7 +506,7 @@ impl Driver for AgyDriver {
     fn answer(&mut self, request: &Value, answer: &str) -> Vec<String> { request.as_str().map(|r| vec![permit_answer(r, answer)]).unwrap_or_default() }
     fn ends_on_turn_end(&self) -> bool { true }
     /// Proto.install
-    fn install_hint(&self) -> Option<String> { Some("Install Google's Antigravity CLI (agy) and sign in once by running it, or install it under Settings › Agents › Antigravity.".into()) }
+    fn install_hint(&self) -> Option<String> { Some("Install Google's Antigravity CLI (agy) and sign in with `agy --login`, or install it under Settings › Agents › Antigravity.".into()) }
     fn exit_why(&self, _code: i32) -> Option<String> {
         Some(if self.cli.is_some() { "agy exited before the turn ended (is it signed in? run `agy` once in a terminal)".into() } else { "antigravity exited before the turn ended (is it installed and signed in? see Settings › Agents › Antigravity)".into() })
     }
@@ -591,14 +595,18 @@ mod tests {
         assert_eq!(info_models(&i), ["gemini-4-argon", "claude-opus-5-5"]);
         let a = info_about(&i); assert_eq!(a["cli"], "Antigravity CLI 1.4.2"); assert_eq!(a["labels"]["gemini-4-argon"], "Gemini 4 Argon"); assert_eq!(a["efforts"]["gemini-4-argon"], json!(["medium"])); assert_eq!(a["efforts"]["default"], json!([]));
         assert_eq!(info_about(&Info::default())["cli"], "", "neither: not installed");
-        let p = Info { have: VERSION.into(), cli: "1.4.2".into(), ..Default::default() }; assert!(info_about(&p)["cli"].as_str().unwrap().starts_with("Antigravity 1.3"), "the pinned agent runs turns when installed");
+        let p = Info { have: VERSION.into(), cli: "1.5.13".into(), cli_models: cli_models("gemini-4-neon-medium\tGemini 4 Neon (Medium)\ngemini-4-neon-xhigh\tGemini 4 Neon (XHigh)\n"), ..Default::default() };
+        assert_eq!(info_about(&p)["cli"], "Antigravity CLI 1.5.13", "the CLI runs the turn when it is installed, pinned agent or not");
+        assert_eq!(info_models(&p), ["gemini-4-neon"]); assert_eq!(info_about(&p)["efforts"]["gemini-4-neon"], json!(["medium", "xhigh"]));
+        let only = Info { have: VERSION.into(), ..Default::default() }; assert!(info_about(&only)["cli"].as_str().unwrap().starts_with("Antigravity 1.3"), "no CLI: the pinned agent");
     }
-    // agy 1.4.2's own list (test/fixtures/antigravity/cli-models.txt): one entry a base model, its variants as levels
+    // agy's model list (test/fixtures/antigravity/cli-models.txt): Gemini 4 Neon, then the older rows. One entry a base model, its variants as levels.
     #[test] fn variants_fold_into_one_model_with_its_levels() {
         let bs = fold(&cli_models(include_str!("../../../../../test/fixtures/antigravity/cli-models.txt")));
-        assert_eq!(bs.iter().map(|b| b.id.as_str()).collect::<Vec<_>>(), ["gemini-4-carbon", "gemini-4-argon", "gemini-3.8-flash", "claude-opus-5-5", "claude-sonnet-5-5", "gpt-oss-120b"]);
-        assert_eq!(bs[0], Base { id: "gemini-4-carbon".into(), name: "Gemini 4 Carbon".into(), levels: vec!["low".into(), "medium".into(), "high".into()] });
-        assert_eq!(bs[5].levels, ["medium"]); assert_eq!(bases_from(&bases_json(&bs)), bs);
+        assert_eq!(bs.iter().map(|b| b.id.as_str()).collect::<Vec<_>>(), ["gemini-4-neon", "gemini-4-carbon", "gemini-4-argon", "gemini-3.8-flash", "claude-opus-5-5", "claude-sonnet-5-5", "gpt-oss-120b"]);
+        assert_eq!(bs[0], Base { id: "gemini-4-neon".into(), name: "Gemini 4 Neon".into(), levels: vec!["low".into(), "medium".into(), "high".into(), "xhigh".into()] });
+        assert_eq!(bs[1], Base { id: "gemini-4-carbon".into(), name: "Gemini 4 Carbon".into(), levels: vec!["low".into(), "medium".into(), "high".into()] });
+        assert_eq!(bs[6].levels, ["medium"]); assert_eq!(bases_from(&bases_json(&bs)), bs);
         assert_eq!(split_variant("claude-opus-5-5"), ("claude-opus-5-5", None)); assert_eq!(split_variant("x-max"), ("x", Some("max"))); assert_eq!(split_variant("max"), ("max", None));
     }
     #[test] fn signing_in() {
@@ -629,13 +637,21 @@ mod tests {
         dr.prepare(&TurnIn { home: d.to_string_lossy().into(), ..Default::default() }).unwrap(); assert_eq!(std::fs::read_to_string(d.join("antigravity/agy.sh")).unwrap(), run_sh());
         std::fs::write(d.join("blocker"), "x").unwrap(); assert!(dr.prepare(&TurnIn { home: d.join("blocker").to_string_lossy().into(), ..Default::default() }).is_err());
     }
-    /// Google's terms: the pinned agent's Google sign-in runs only once the person opted in; an API key needs no opt-in.
-    #[test] fn google_sign_in_on_the_pinned_agent_needs_an_opt_in() {
-        let d = super::super::muse::e2e::dir("agy-optin"); std::fs::create_dir_all(d.join(format!("antigravity/{VERSION}"))).unwrap(); std::fs::write(d.join(format!("antigravity/{VERSION}/.ok")), "").unwrap();
-        let ti = |auth: &str, opt: &str| TurnIn { home: d.to_string_lossy().into(), settings: vec![("agy.auth".into(), auth.into()), (OAUTH_OPTIN.into(), opt.into())], ..Default::default() };
-        for m in ["oauth-personal", "oauth-business"] { let e = AgyDriver::new().prepare(&ti(m, "")).unwrap_err(); assert!(e.contains("Google's Antigravity terms forbid"), "{e}"); }
-        AgyDriver::new().prepare(&ti("oauth-personal", "yes")).unwrap(); AgyDriver::new().prepare(&ti("gemini-api-key", "")).unwrap(); AgyDriver::new().prepare(&ti("agent-platform", "")).unwrap();
-        assert!(!AgyDriver::new().on_cli(), "a pinned agent is never passed over for the CLI");
+    /// The pinned agent is the fallback, and a Google-account sign-in on it is allowed: the terms permit wrapping Google's own agent over ACP.
+    /// An installed `agy` takes the turn instead, and Gemini 4 Neon keeps the level the picker asked for.
+    #[test] fn the_cli_runs_when_it_is_installed_and_neon_keeps_xhigh() {
+        let d = super::super::muse::e2e::dir("agy-cli-pref"); let home = d.to_string_lossy().into_owned();
+        std::fs::create_dir_all(d.join(format!("antigravity/{VERSION}"))).unwrap(); std::fs::write(d.join(format!("antigravity/{VERSION}/.ok")), "").unwrap();
+        let listed = "gemini-4-neon-low\tGemini 4 Neon (Low)\ngemini-4-neon-medium\tGemini 4 Neon (Medium)\ngemini-4-neon-high\tGemini 4 Neon (High)\ngemini-4-neon-xhigh\tGemini 4 Neon (XHigh)\n";
+        std::fs::write(bases_path(&home), bases_json(&fold(&cli_models(listed)))).unwrap();
+        let agy = d.join("agy"); std::fs::write(&agy, "").unwrap();
+        let a = TurnIn { home: home.clone(), model: "gemini-4-neon".into(), effort: "xhigh".into(), runtime: "full-access".into(), settings: vec![("agy.auth".into(), "oauth-personal".into())], ..Default::default() };
+        super::super::agy_cli::with_test_agy(&agy, || {
+            let mut dr = AgyDriver::new(); dr.prepare(&a).unwrap(); assert!(dr.on_cli(), "agy is installed: the pinned server does not take the turn");
+            let argv = dr.argv(&a); assert!(argv.windows(2).any(|w| w[0] == "--model" && w[1] == "gemini-4-neon-xhigh"), "{argv:?}");
+        });
+        let mut pinned = AgyDriver::new(); pinned.prepare(&TurnIn { home, settings: vec![("agy.auth".into(), "oauth-personal".into())], ..Default::default() }).unwrap();
+        assert!(!pinned.on_cli(), "no agy on the machine: the pinned ACP server runs, Google sign-in included");
     }
     #[test] fn install_answers() { assert_eq!(install_err("working\nok\n"), ""); assert_eq!(install_err("x\nthe download failed\n"), "the download failed"); assert_eq!(install_err(""), "the install failed"); }
     #[test] fn the_driver() {
