@@ -23,13 +23,20 @@ fn finding_key(section: &str, v: &Value) -> (String, Value) {
     }).unwrap_or_default();
     items.sort();
     let key = format!("{section}|{ty}|{sev}|{desc}|{}", items.join(";"));
-    let compact = json!({
+    let mut compact = json!({
         "section": section,
         "type": ty,
         "severity": sev,
         "description": desc,
         "items": items,
     });
+    if section == "parity" && ty == "missing_footprint" {
+        compact["suggested_actions"] = json!([
+            "delete_from_schematic",
+            "mark_dnp_exclude_from_board",
+            "accept_known_difference"
+        ]);
+    }
     (key, compact)
 }
 
@@ -210,6 +217,10 @@ mod tests {
         assert_eq!(d["new_vs_baseline_count"], 1);
         assert_eq!(d["gone_vs_baseline_count"], 1);
         assert_eq!(d["new_vs_baseline"][0]["type"], "missing_footprint");
+        assert_eq!(
+            d["new_vs_baseline"][0]["suggested_actions"],
+            json!(["delete_from_schematic", "mark_dnp_exclude_from_board", "accept_known_difference"])
+        );
         assert_eq!(d["gone_vs_baseline"][0]["items"][0], "J1");
     }
 }
