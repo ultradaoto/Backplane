@@ -587,12 +587,15 @@ impl Backplane {
                 self.screens.parts.tick(Backplane::timeline_part, crate::part::PULSE, cx);
                 let square = div().size(px(12.)).flex_shrink_0().flex().items_center().justify_center().child(div().size(px(5. + 7. * d)).opacity(0.45 + 0.55 * d).bg(c("accent")));
                 // the row ticks its clock (the hub's @working `at`/`tool`, unix seconds): "Working.. · 4m 12s · last tool 8s ago" —
-                // a quiet turn told from a stuck one, recomputed at the pulse's rate so the seconds move
+                // a quiet turn told from a stuck one, recomputed at the pulse's rate so the seconds move. `doing` is what the agent
+                // is doing this second (the hub's liveness reason): one dim line under the clock.
                 let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
                 let words = crate::part::working_line(dots, e["at"].as_u64().unwrap_or(0), e["tool"].as_u64().unwrap_or(0), now);
+                let doing = string(&e, "doing");
                 div().id(SharedString::from(format!("e-{id}"))).w_full().py_2().flex().items_center().gap_2().text_color(c("dim")).child(square)
                     // (a fixed width on the base word so the line does not jitter as the dots count)
-                    .child(div().min_w(px(86.)).child(words)).into_any_element()
+                    .child(div().min_w(px(86.)).child(words))
+                    .when(!doing.is_empty(), |d| d.child(div().min_w_0().max_w(px(560.)).overflow_hidden().whitespace_nowrap().text_ellipsis().text_size(crate::scale::tpx(11.)).text_color(c("faint")).child(doing))).into_any_element()
             }
             "assistant" => {
                 let mut col = div().id(SharedString::from(format!("e-{id}"))).w_full().py_2().flex().flex_col().gap_2();

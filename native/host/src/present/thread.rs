@@ -36,6 +36,21 @@ pub(crate) fn working_clock(es: &[Ent]) -> (u64, u64) {
     let tool_at = es.iter().rev().find(|e| tool(e)).map(|e| e.at).unwrap_or(0);
     (asked, tool_at)
 }
+/// Working.doing: what the agent is doing right now, from the liveness record's reason, as one short line for the Working row.
+/// A shell reason loses its folder (`cd <dir>; `), an MCP tool call is named by its own tool (`mcp__backplane__kicad_edit: …` ->
+/// `kicad_edit: …`); one line, at most 140 characters. Pure; tested.
+pub(crate) fn working_doing(reason: &str) -> String {
+    let mut r = reason.trim();
+    r = r.strip_prefix("shell: ").unwrap_or(r);
+    if let Some(rest) = r.strip_prefix("cd ") { if let Some(i) = rest.find("; ") { r = rest[i + 2..].trim_start() } }
+    let mut line = r.lines().next().unwrap_or("").trim().to_string();
+    if line.len() > 300 { line = line.chars().take(300).collect() }
+    if let Some((tool, rest)) = line.split_once(": ") {
+        if tool.starts_with("mcp__") { return format!("{}: {}", short(tool), rest) }
+    }
+    if line.chars().count() > 140 { line = format!("{}…", line.chars().take(139).collect::<String>()) }
+    line
+}
 fn steers_label(s: usize) -> String { format!("{} {}", s, if s == 1 { "steer" } else { "steers" }) }
 /// Run.detail: the most of one call's text an open run shows. The log keeps a call's summary (a command, a path, a steer's words), short by its writers'
 /// own cuts; an older or another provider's row may be any size, and a row is laid out whole, so what is past this is counted, not drawn.
@@ -741,11 +756,14 @@ pub fn thread_object_checked(st: &State, hub: &str, thread: &str, params: &Value
         let live = params["liveText"].as_str().unwrap_or("");
         if !live.trim().is_empty() { entries.push(json!({"id": format!("@stream:{thread}"), "kind": "assistant", "text": live, "blocks": md_fresh(live), "images": [], "stamp": "", "streaming": true})) }
         // Working.clock: when the ask went in (the newest person's row) and when the newest tool call ran, unix seconds: the desktop's
-        // Working row ticks them live ("Working… · 4m 12s · last tool 8s ago") so a quiet turn is told from a stuck one
+        // Working row ticks them live ("Working… · 4m 12s · last tool 8s ago") so a quiet turn is told from a stuck one.
+        // Working.doing: what the agent is doing this second (the liveness record's reason), one line under the clock
         let (asked, tool_at) = working_clock(&es);
         let mut w = json!({"id": format!("@working:{thread}"), "kind": "assistant", "text": "Working", "blocks": md_blocks("Working"), "images": [], "stamp": ""});
         if asked > 0 { w["at"] = json!(asked); }
         if tool_at > 0 { w["tool"] = json!(tool_at); }
+        let doing = st.settings.get(&format!("liveness.{thread}")).and_then(|v| serde_json::from_str::<Value>(v).ok()).and_then(|v| v["reason"].as_str().map(|r| working_doing(r))).unwrap_or_default();
+        if !doing.is_empty() { w["doing"] = json!(doing); }
         entries.push(w)
     }
     // Signal.why: the first error of the thread's last turn (newest first, stopping at the person's message), at most 400 characters
@@ -1116,6 +1134,16 @@ mod tests {
         assert_eq!(working_clock(&[tl("t1", "Bash", "ls", 1699999005)]), (0, 1699999005), "a page from before the ask: the tool only");
         assert_eq!(working_clock(&[]), (0, 0));
         assert_eq!(working_clock(&[m("a", "assistant", "hi", 1699999003)]), (0, 0), "a reply is neither the ask nor a tool");
+    }
+    // Working.doing: the liveness reason as one short line — the shell's folder dropped, an MCP tool named by its own name, one line only
+    #[test] fn the_working_row_says_what_the_agent_is_doing() {
+        assert_eq!(working_doing(r#"shell: cd C:\Temp\opencode\antenna_gen; python astar2.py "Net-(J1-Pad3)" 67.5"#), r#"python astar2.py "Net-(J1-Pad3)" 67.5"#);
+        assert_eq!(working_doing("mcp__backplane__kicad_edit: /p/b.kicad_pcb"), "kicad_edit: /p/b.kicad_pcb");
+        assert_eq!(working_doing("shell: cd D:\\x; @'\nimport math\nfrom shapely"), "@'", "one line of a heredoc");
+        assert_eq!(working_doing("agent output"), "agent output");
+        assert_eq!(working_doing(""), "");
+        let long = format!("python x.py {}", "a".repeat(200));
+        assert_eq!(working_doing(&long).chars().count(), 140, "capped"); assert!(working_doing(&long).ends_with('…'));
     }
     // the reply the agent is streaming shows as it is written, above "Working"; none without live text, none once the turn is over
     #[test] fn a_streaming_reply_shows_as_it_is_written() {
