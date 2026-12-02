@@ -21,6 +21,7 @@ pub mod knew;
 pub mod ksim_parts;
 pub mod ksim_tool;
 pub mod kroute;
+pub mod tscircuit;
 pub mod boards;
 pub mod pcb3d;
 pub mod plotgen;
