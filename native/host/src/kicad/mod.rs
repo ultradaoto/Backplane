@@ -22,6 +22,7 @@ pub mod ksim_parts;
 pub mod ksim_tool;
 pub mod kroute;
 pub mod boards;
+pub mod board_from_sch;
 pub mod pcb3d;
 pub mod plotgen;
 pub mod plotread;
