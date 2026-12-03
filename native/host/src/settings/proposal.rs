@@ -57,6 +57,7 @@ pub const SPECS: &[Spec] = &[
     Spec { key: "fallback.on", label: "Failover order", page: "Agents", default: "on", check: on_off },
     Spec { key: "fallback.chain", label: "Failover order", page: "Agents", default: fallback::DEFAULT_CHAIN, check: chain },
     Spec { key: "fine-tune.capture", label: "Fine-tune session capture", page: "Privacy", default: "off", check: on_off },
+    Spec { key: "fine-tune.capture.auto_build", label: "Auto-build training datasets", page: "Privacy", default: "on", check: on_off },
     Spec { key: "fine-tune.capture.redact", label: "Redact secrets in capture", page: "Privacy", default: "on", check: on_off },
 ];
 pub fn spec(key: &str) -> Option<&'static Spec> { SPECS.iter().find(|s| s.key == key) }
