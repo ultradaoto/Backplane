@@ -219,6 +219,41 @@ impl Mcp {
         s.shutdown().await.ok(); Ok(())
     }
 
+    /// Build the thread's active MCP tool definitions (shared by `tools/list` and opt-in fine-tune capture).
+    pub async fn tools_snapshot(&self, ag: &Arc<Agents>, thread: &str) -> Vec<Value> {
+        let mut tools = self.tools.clone();
+        tools.extend(crate::settings::order::listed(ag, thread).await);
+        for s in ag.tool_sets() { tools.extend(s.list(thread)) }
+        let cwd = ag.world().await.cwd(thread);
+        let alt_tools = if cwd.is_empty() {
+            AltiumTools::None
+        } else {
+            let main = crate::files::kicad::canonical::main_of(&cwd);
+            let altium_override = ag.host.altium_installed;
+            tokio::task::spawn_blocking(move || {
+                let cad = super::prompt::read_cad(&main);
+                let installed = altium_override.unwrap_or_else(crate::files::altium::live::installed);
+                altium_tools_for(cad.has_altium(), cad.has_kicad(), installed)
+            }).await.unwrap_or(AltiumTools::None)
+        };
+        match alt_tools {
+            AltiumTools::All => {}
+            AltiumTools::WriteOnly => tools.retain(|t| { let n = sv(t, "name"); !n.starts_with("altium_") || n == "altium_write" }),
+            AltiumTools::None => tools.retain(|t| !sv(t, "name").starts_with("altium_")),
+        }
+        // a thread of a project with a board or schematic has `kicad_edit` from its first request (Claude defers the other tools' definitions
+        // behind a tool search, a request of its own before the first edit)
+        if ag.has_design(thread).await {
+            always_load(&mut tools, "kicad_edit");
+            always_load(&mut tools, "viewer_render");
+            // and `kicad_sim` (kicad/ksim.rs) where the KiCad runtime simulates
+            if crate::files::kicad::ksim_tool::available(ag).await { tools.push(crate::files::kicad::ksim_tool::def()) }
+        }
+        // SolidCraft's tools (agents/solidcad.rs): all of them where the project has something mechanical (or nothing yet), else the two entry tools
+        if let Some(cad) = super::solidcad::get() { cad.filter(thread, &mut tools).await }
+        tools
+    }
+
     /// Mcp.text: one JSON-RPC message from an agent of `thread`; None: a notification (no reply).
     pub async fn handle(&self, thread: &str, gen: &str, body: &str, sock: &mut TcpStream) -> Option<Value> {
         let Ok(o) = serde_json::from_str::<Value>(body) else { return Some(error(&Value::Null, -32700, "parse error")) };
@@ -226,32 +261,11 @@ impl Mcp {
         let Some(ag) = self.ag.upgrade() else { return o.get("id").map(|_| error(&id, -32000, "the hub's agents are not running: nothing was done")) }; // a request is answered, never left empty
         match sv(&o, "method") {
             "initialize" => { let pv = if sv(&p, "protocolVersion").is_empty() { "2025-06-18" } else { sv(&p, "protocolVersion") }; Some(result(&id, json!({"protocolVersion":pv,"capabilities":{"tools":{}},"serverInfo":{"name":"backplane","version":ag.hub.cfg.version}}))) }
-            "tools/list" => { let mut tools = self.tools.clone(); tools.extend(crate::settings::order::listed(&ag, thread).await); for s in ag.tool_sets() { tools.extend(s.list(thread)) }
-                let cwd = ag.world().await.cwd(thread);
-                let alt_tools = if cwd.is_empty() {
-                    AltiumTools::None
-                } else {
-                    let main = crate::files::kicad::canonical::main_of(&cwd);
-                    let altium_override = ag.host.altium_installed;
-                    tokio::task::spawn_blocking(move || {
-                        let cad = super::prompt::read_cad(&main);
-                        let installed = altium_override.unwrap_or_else(crate::files::altium::live::installed);
-                        altium_tools_for(cad.has_altium(), cad.has_kicad(), installed)
-                    }).await.unwrap_or(AltiumTools::None)
-                };
-                match alt_tools {
-                    AltiumTools::All => {}
-                    AltiumTools::WriteOnly => tools.retain(|t| { let n = sv(t, "name"); !n.starts_with("altium_") || n == "altium_write" }),
-                    AltiumTools::None => tools.retain(|t| !sv(t, "name").starts_with("altium_")),
-                }
-                // a thread of a project with a board or schematic has `kicad_edit` from its first request (Claude defers the other tools' definitions
-                // behind a tool search, a request of its own before the first edit)
-                if ag.has_design(thread).await { always_load(&mut tools, "kicad_edit"); always_load(&mut tools, "viewer_render");
-                    // and `kicad_sim` (kicad/ksim.rs) where the KiCad runtime simulates
-                    if crate::files::kicad::ksim_tool::available(&ag).await { tools.push(crate::files::kicad::ksim_tool::def()) } }
-                // SolidCraft's tools (agents/solidcad.rs): all of them where the project has something mechanical (or nothing yet), else the two entry tools
-                if let Some(cad) = super::solidcad::get() { cad.filter(thread, &mut tools).await }
-                Some(result(&id, json!({"tools":tools}))) }
+            "tools/list" => {
+                let tools = self.tools_snapshot(&ag, thread).await;
+                ag.finetune.set_tools(thread, &tools);
+                Some(result(&id, json!({"tools":tools})))
+            }
             "tools/call" => self.call(&ag, thread, gen, &id, &p, sock).await,
             "ping" => Some(result(&id, json!({}))),
             // the stdio wrapper and Claude's headersHelper for the thread's own MCP servers (mcpx/run.rs): never listed as tools, answered only to this agent process
@@ -397,6 +411,25 @@ impl Mcp {
             }
             _ => fail("unknown tool"),
         };
+        // Opt-in fine-tune capture: record structured environment deltas (DRC/ERC checks, design reviews, review comments).
+        if ok {
+            let now = now_s();
+            if name == "kicad_edit" {
+                if let Some(chk) = body.get("check").filter(|v| v.is_object()) {
+                    let kind = if sv(&a, "path").ends_with(".kicad_sch") { "erc" } else { "drc" };
+                    ag.finetune.on_env_delta(thread, kind, chk.clone(), now);
+                }
+            } else if name == "design_review" && body.get("verdict").is_some() {
+                ag.finetune.on_env_delta(thread, "review", json!({
+                    "verdict": body["verdict"], "scope": body["scope"], "counts": body["counts"], "by_source": body["by_source"]
+                }), now);
+            } else if name == "review_comment" {
+                let op = sv(&a, "op");
+                let text = a.get("text").and_then(Value::as_str);
+                let ckpt = body.get("id").and_then(Value::as_str).unwrap_or("latest");
+                ag.finetune.on_review(thread, ckpt, Some(op), text, now);
+            }
+        }
         let mut res = result(id, shaped(ok, &body));
         if let Some(block) = ag.ride_take(thread).await { if let Some(a) = res.pointer_mut("/result/content").and_then(Value::as_array_mut) { a.push(json!({"type":"text","text":block})) } }
         Some(res)
