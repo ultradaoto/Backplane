@@ -70,6 +70,12 @@ extension DataClient {
     func viewerRail(_ thread: String, page: String = "", diff: Bool = false) async -> DViewerRailReply? {
         try? await call("viewer.rail", ["thread": thread, "page": page, "diff": diff])
     }
+    func viewerRailProject(_ project: String, page: String = "", diff: Bool = false, prefer: String = "", ensure: Bool = false) async -> DViewerRailReply? {
+        var p: [String: Any] = ["project": project, "page": page, "diff": diff]
+        if !prefer.isEmpty { p["prefer"] = prefer }
+        if ensure { p["ensure"] = true }
+        return try? await call("viewer.rail", p)
+    }
     /// A viewer (tab, file, thread) opens: the last one's plots go at once and late ones for it are dropped (PlotStore.begin/shown);
     /// a 3D view shows its own cached model once the hub names that model's file among the view's.
     func watch(_ thread: String, kind: String, path: String = "", board: String = "", tree: String = "") async throws {
@@ -147,6 +153,7 @@ struct DataViewerView: View {
     var openFile = ""
     var line = 0
     @State private var tab: String
+    @State private var lastDesignTab = "Board"
     @State private var target: (tab: String, path: String)?
     @State private var files: DProjectFiles?
     @State private var railState = ViewerRailState()
@@ -169,14 +176,18 @@ struct DataViewerView: View {
     }
     var body: some View {
         let hasRail = client.has("rail")
+        let hasProjectRail = client.has("rail.project")
         let hasGerbers = client.has("gerbers")
         let online = client.conn == .online
         let liveThread = client.threads.first { $0.id == thread.id }
         let strip = railState.strip(hasRail: hasRail, gerbersSupported: hasGerbers)
+        let splitToggle = railState.splitToggle(hasRail: hasRail, currentTab: tab)
+        let gerbersToggle = railState.gerbersToggle(hasRail: hasRail, gerbersSupported: hasGerbers, currentTab: tab)
         let railKey = [
             thread.id,
             online ? "1" : "0",
             hasRail ? "1" : "0",
+            hasProjectRail ? "1" : "0",
             hasGerbers ? "1" : "0",
             liveThread?.state ?? "",
             String(liveThread?.updatedAt ?? 0),
@@ -192,55 +203,126 @@ struct DataViewerView: View {
         ].joined(separator: "|")
         VStack(spacing: 0) {
             // the strip scrolls on a phone: the tab on show is brought into view (on open, on a change), and a fade at the end says there is more
-            ScrollViewReader { proxy in
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 0) {
-                    ForEach(strip) { item in
-                        let t = item.tab
-                        let active = !item.disabled && t == tab
-                        let label = Tr.t(item.label.isEmpty ? t : item.label)
-                        Button {
-                            let out = railState.tap(item, currentTab: tab)
-                            railState = out.state
-                            if out.tabChanged {
-                                if out.stopWatch {
-                                    Task {
-                                        try? await client.watch(thread.id, kind: "")
+            HStack(spacing: 0) {
+                ScrollViewReader { proxy in
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 0) {
+                        ForEach(Array(strip.enumerated()), id: \.element.id) { idx, item in
+                            if idx > 0 && !item.group.isEmpty && !strip[idx - 1].group.isEmpty && item.group != strip[idx - 1].group {
+                                Rectangle()
+                                    .fill(BackplaneDesign.line)
+                                    .frame(width: 1, height: 18)
+                                    .padding(.horizontal, 2)
+                            }
+                            let t = item.tab
+                            let active = ViewerRail.isTabLit(item, currentTab: tab, entries: railState.entries)
+                            let label = Tr.t(item.label.isEmpty ? t : item.label)
+                            Button {
+                                let out = railState.tap(item, currentTab: tab)
+                                railState = out.state
+                                if out.tabChanged {
+                                    if ViewerRail.isSplitDesignTab(out.tab) { lastDesignTab = out.tab }
+                                    if out.stopWatch {
+                                        Task {
+                                            try? await client.watch(thread.id, kind: "")
+                                            target = nil
+                                            tab = out.tab
+                                        }
+                                    } else {
                                         target = nil
                                         tab = out.tab
                                     }
-                                } else {
-                                    target = nil
-                                    tab = out.tab
                                 }
-                            }
-                        } label: {
-                            VStack(spacing: 0) {
-                                Text(label).dui(15, weight: active ? .semibold : .regular)
-                                    .foregroundStyle(active ? BackplaneDesign.accent : item.disabled ? BackplaneDesign.faint : BackplaneDesign.dim)
+                            } label: {
+                                VStack(spacing: 0) {
+                                    HStack(spacing: 5) {
+                                        Text(label).dui(15, weight: active ? .semibold : .regular)
+                                            .foregroundStyle(active ? BackplaneDesign.accent : item.disabled ? BackplaneDesign.faint : BackplaneDesign.dim)
+                                        if let badge = item.badge {
+                                            DViewerRailBadgeView(badge: badge)
+                                        }
+                                    }
                                     .padding(.horizontal, 14)
                                     .frame(minHeight: 42)
-                                Rectangle()
-                                    .fill(active ? BackplaneDesign.accent : Color.clear)
-                                    .frame(height: 2)
+                                    Rectangle()
+                                        .fill(active ? BackplaneDesign.accent : Color.clear)
+                                        .frame(height: 2)
+                                }
+                                .background(BackplaneDesign.panel)
                             }
-                            .background(BackplaneDesign.panel)
+                            .accessibilityIdentifier("data.vtab." + t)
+                            .accessibilityAddTraits(active ? [.isSelected] : [])
+                            .accessibilityValue(
+                                item.disabled
+                                    ? (item.why.isEmpty ? Tr.t("Disabled") : Tr.t("Disabled") + ": " + Tr.t(item.why))
+                                    : (item.badge.map { $0.isDot ? "" : $0.text } ?? "")
+                            )
+                            .accessibilityHint(item.disabled ? Tr.t(item.why) : "")
+                            .id(t)
                         }
-                        .accessibilityIdentifier("data.vtab." + t)
-                        .accessibilityAddTraits(active ? [.isSelected] : [])
-                        .accessibilityValue(item.disabled ? (item.why.isEmpty ? Tr.t("Disabled") : Tr.t("Disabled") + ": " + Tr.t(item.why)) : "")
-                        .accessibilityHint(item.disabled ? Tr.t(item.why) : "")
-                        .id(t)
                     }
                 }
-            }
-            .onChange(of: tab, initial: true) { _, t in withAnimation { proxy.scrollTo(t, anchor: .center) } }
+                .onChange(of: tab, initial: true) { _, t in
+                    if ViewerRail.isSplitDesignTab(t) { lastDesignTab = t }
+                    withAnimation { proxy.scrollTo(t, anchor: .center) }
+                }
+                }
+                .overlay(alignment: .trailing) {
+                    LinearGradient(colors: [BackplaneDesign.panel.opacity(0), BackplaneDesign.panel], startPoint: .leading, endPoint: .trailing).frame(width: 24).allowsHitTesting(false)
+                }
+                if gerbersToggle.visible {
+                    Rectangle().fill(BackplaneDesign.line).frame(width: 1, height: 22)
+                    Button {
+                        let out = railState.toggleGerbers(currentTab: tab)
+                        railState = out.state
+                        if out.tabChanged {
+                            target = nil
+                            tab = out.tab
+                        }
+                    } label: {
+                        VStack(spacing: 0) {
+                            Text(Tr.t("Gerbers"))
+                                .dui(13, weight: gerbersToggle.active ? .semibold : .regular)
+                                .foregroundStyle(gerbersToggle.active ? BackplaneDesign.accent : BackplaneDesign.dim)
+                                .padding(.horizontal, 10)
+                                .frame(minHeight: 42)
+                            Rectangle()
+                                .fill(gerbersToggle.active ? BackplaneDesign.accent : Color.clear)
+                                .frame(height: 2)
+                        }
+                        .background(BackplaneDesign.panel)
+                    }
+                    .accessibilityIdentifier("data.vtab.Gerbers")
+                    .accessibilityAddTraits(gerbersToggle.active ? [.isSelected] : [])
+                }
+                if splitToggle.visible {
+                    Rectangle().fill(BackplaneDesign.line).frame(width: 1, height: 22)
+                    Button {
+                        let out = railState.toggleSplit(currentTab: tab, lastDesignTab: lastDesignTab)
+                        railState = out.state
+                        if out.tabChanged {
+                            target = nil
+                            tab = out.tab
+                        }
+                    } label: {
+                        VStack(spacing: 0) {
+                            Image(systemName: "rectangle.split.2x1")
+                                .font(.system(size: 15, weight: splitToggle.active ? .semibold : .regular))
+                                .foregroundStyle(splitToggle.active ? BackplaneDesign.accent : BackplaneDesign.dim)
+                                .frame(width: 44, height: 42)
+                            Rectangle()
+                                .fill(splitToggle.active ? BackplaneDesign.accent : Color.clear)
+                                .frame(width: 44, height: 2)
+                        }
+                        .background(BackplaneDesign.panel)
+                    }
+                    .accessibilityIdentifier("data.vtab.Split")
+                    .accessibilityLabel(Tr.t("Split"))
+                    .accessibilityAddTraits(splitToggle.active ? [.isSelected] : [])
+                }
             }
             .background(BackplaneDesign.panel)
             .dChromeCap()
-            .overlay(alignment: .trailing) {
-                LinearGradient(colors: [BackplaneDesign.panel.opacity(0), BackplaneDesign.panel], startPoint: .leading, endPoint: .trailing).frame(width: 24).allowsHitTesting(false)
-            }
             if !railState.disabledWhy.isEmpty {
                 Text(Tr.t(railState.disabledWhy)).dmono(11).foregroundStyle(BackplaneDesign.dim).lineLimit(1)
                     .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 12).padding(.vertical, 6)
@@ -274,7 +356,7 @@ struct DataViewerView: View {
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                             .allowsHitTesting(mgmtOpen.isEmpty)
                         if client.has("mgmt") {
-                            DataMgmtHost(client: client, project: panelsOf, home: files?.root ?? "", open: $mgmtOpen)
+                            DataMgmtStrip(client: client, project: panelsOf, home: files?.root ?? "", thread: thread.id, open: $mgmtOpen)
                         }
                     }
                 case "Schematic":
@@ -283,7 +365,7 @@ struct DataViewerView: View {
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                             .allowsHitTesting(mgmtOpen.isEmpty)
                         if client.has("mgmt") {
-                            DataMgmtHost(client: client, project: panelsOf, home: files?.root ?? "", open: $mgmtOpen)
+                            DataMgmtStrip(client: client, project: panelsOf, home: files?.root ?? "", thread: thread.id, open: $mgmtOpen)
                         }
                     }
                 // unknown files (no hub yet) still open the 3D view: it shows the model it showed last
@@ -334,7 +416,18 @@ struct DataViewerView: View {
             guard online else { return }
             let (nextState, req) = railState.beginRequest(threadId: thread.id, hasRail: true)
             railState = nextState
-            if let got = await client.viewerRail(thread.id, page: ViewerRail.idForTab(tab), diff: tab == "Diff") {
+            let got: DViewerRailReply?
+            switch ViewerRail.railTarget(threadId: thread.id, hasProjectRail: hasProjectRail) {
+            case .project(let pid):
+                if let projReply = await client.viewerRailProject(pid, page: ViewerRail.idForTab(tab), diff: tab == "Diff") {
+                    got = projReply
+                } else {
+                    got = await client.viewerRail(thread.id, page: ViewerRail.idForTab(tab), diff: tab == "Diff")
+                }
+            case .thread(let tid):
+                got = await client.viewerRail(tid, page: ViewerRail.idForTab(tab), diff: tab == "Diff")
+            }
+            if let got {
                 let out = railState.onReply(
                     req,
                     entries: got.rail,
@@ -368,6 +461,60 @@ struct DataViewerView: View {
                 let onFile = (client.sheets.first { $0.file == cur } ?? client.sheets.first)?.file ?? ""
                 DataPickerList(title: Tr.t("Sheets"), search: client.sheets.count > 10, rows: client.sheets.enumerated().map { i, s in DataPickerRow(id: s.file, name: s.name, sub: (s.file as NSString).lastPathComponent, on: s.file == onFile, depth: s.depth, path: DSheet.path(client.sheets, i)) }) { v in sheetPick = v == client.sheets.first?.file ? "" : v; target = nil; choosing = nil }
             }
+        }
+    }
+}
+
+struct DViewerRailBadgeView: View {
+    let badge: DViewerRailBadge
+    var body: some View {
+        let toneColor: Color = {
+            switch badge.tone {
+            case "bad": return BackplaneDesign.bad
+            case "warn": return BackplaneDesign.warn
+            case "ok": return BackplaneDesign.ok
+            case "dim": return BackplaneDesign.dim
+            default: return BackplaneDesign.accent
+            }
+        }()
+        if badge.isDot {
+            Circle()
+                .fill(toneColor)
+                .frame(width: 6, height: 6)
+                .accessibilityHidden(true)
+        } else if badge.tone == "bad" || badge.tone == "ok" {
+            Text(verbatim: badge.text)
+                .dmono(10)
+                .foregroundStyle(Color.white)
+                .padding(.horizontal, 4)
+                .frame(minWidth: 16, minHeight: 15)
+                .background(RoundedRectangle(cornerRadius: 4).fill(toneColor))
+                .accessibilityHidden(true)
+        } else if badge.tone == "warn" {
+            // Outlined pill distinguishes warn from solid bad in greyscale
+            Text(verbatim: badge.text)
+                .dmono(10)
+                .foregroundStyle(toneColor)
+                .padding(.horizontal, 4)
+                .frame(minWidth: 16, minHeight: 15)
+                .background(
+                    RoundedRectangle(cornerRadius: 4)
+                        .fill(BackplaneDesign.panel)
+                        .overlay(RoundedRectangle(cornerRadius: 4).stroke(toneColor, lineWidth: 1.2))
+                )
+                .accessibilityHidden(true)
+        } else {
+            Text(verbatim: badge.text)
+                .dmono(10)
+                .foregroundStyle(toneColor)
+                .padding(.horizontal, 4)
+                .frame(minWidth: 16, minHeight: 15)
+                .background(
+                    RoundedRectangle(cornerRadius: 4)
+                        .fill(toneColor.opacity(0.16))
+                        .overlay(RoundedRectangle(cornerRadius: 4).stroke(toneColor.opacity(0.55), lineWidth: 1))
+                )
+                .accessibilityHidden(true)
         }
     }
 }
@@ -831,7 +978,7 @@ private struct DataSolidCraftWebSheet: View {
                 } else {
                     VStack(alignment: .leading, spacing: 12) {
                         Text(Tr.k("solidcraft.web.not.installed")).font(.system(.subheadline, design: .monospaced))
-                        let mb = String(max(1, Int((st.size > 0 ? st.size : 158_127_721) >> 20)))
+                        let mb = String(max(1, Int((st.size > 0 ? st.size : 88_196_915) >> 20)))
                         Text(Tr.solidcraft_web_install_prompt(n: mb)).font(.system(.footnote, design: .monospaced)).foregroundStyle(.secondary)
                         if st.installing {
                             let doneMb = st.install.map { String(Int($0.done >> 20)) } ?? "0"
