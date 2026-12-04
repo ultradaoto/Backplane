@@ -65,6 +65,8 @@ internal fun swarmMs(t: Long) = if (t in 1 until 100_000_000_000L) t * 1000 else
 private fun <T> JSONArray?.objs(f: (JSONObject) -> T): List<T> = if (this == null) emptyList() else (0 until length()).mapNotNull { optJSONObject(it) }.map(f)
 
 object SwarmParse {
+    /** Whether a room link opens a swarm's board: the hub's `link.resolve` says so (`swarm`), or the swarm list here knows the room. */
+    fun linkOpensBoard(swarm: Boolean, room: String, known: List<String>) = swarm || room in known
     fun swarm(o: JSONObject) = DSwarm(o.s("id"), o.s("name"), o.s("project"), o.s("goal"), o.s("state"), o.s("reason"), o.optInt("members", 0), swarmMs(o.optLong("last", 0)))
     fun list(o: JSONObject) = o.optJSONArray("swarms").objs(::swarm)
     fun board(o: JSONObject): DSwarmBoard {
@@ -254,7 +256,7 @@ private fun SwarmBody(room: String, back: () -> Unit, openThread: (String) -> Un
         }
         LazyColumn(Modifier.weight(1f).fillMaxWidth().testTag("swarm.board"), state = list, contentPadding = PaddingValues(vertical = 6.dp)) {
             if (b.posts.isEmpty()) item("none") { DMono(Msg.android_swarm_none, dfaint, 12, Modifier.padding(14.dp)) }
-            items(b.posts, key = { it.id }) { p -> SwarmPost(p, b.claims) }
+            items(b.posts, key = { it.id }) { p -> SwarmPost(p, b.claims, allowRelativePaths = b.room.project.isNotEmpty()) }
         }
         if (!SwarmUi.ended(b.room.state)) {
             DLine()
@@ -275,7 +277,7 @@ private fun SwarmBody(room: String, back: () -> Unit, openThread: (String) -> Un
 
 /** One post: its member's colour, its tags, a claim's files (a waiting one marked), a guard's post grey, a held one dimmed, a synthesis in a box of its own. */
 @Composable
-private fun SwarmPost(p: DSwarmPost, claims: List<DSwarmClaim>) {
+private fun SwarmPost(p: DSwarmPost, claims: List<DSwarmClaim>, allowRelativePaths: Boolean = false) {
     val syn = SwarmUi.synthesis(p)
     val bar = if (p.guard) Color.Transparent else hex(p.color, dcs.primary)
     val outer = if (syn) Modifier.padding(horizontal = 10.dp, vertical = 10.dp).clip(dShapeCard).border(BorderStroke(1.dp, dcs.primary), dShapeCard).background(dcs.surfaceContainerHigh).padding(10.dp) else Modifier.padding(horizontal = 12.dp, vertical = 5.dp)
@@ -291,7 +293,7 @@ private fun SwarmPost(p: DSwarmPost, claims: List<DSwarmClaim>) {
                 }
                 if (p.guard) SelectionContainer { Text(p.text, color = dfaint, fontFamily = BpMono, fontSize = 12.sp) }
                 else {
-                    MdText(p.text, thread = p.thread.ifEmpty { null }, copy = CopyLookup.of(p.copy, DataClient.has("copy")))
+                    MdText(p.text, thread = p.thread.ifEmpty { null }, copy = CopyLookup.of(p.copy, DataClient.has("copy")), allowRelativePaths = allowRelativePaths)
                     p.images.forEach { Spacer(Modifier.height(6.dp)); PicByReply(p.id, it, 240) }
                 }
                 if (p.files.isNotEmpty()) {
