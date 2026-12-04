@@ -117,18 +117,51 @@ impl State {
         // the Context panel's extra readings (present/tokstats.rs): the thread's day, its last turns (tokens/cost/context held after it), and a mailroom lane's day with
         // the account its last turn ran on; a day's key starts again on a new day, so each is one short string
         self.tok_today(&format!("{x}td.{th}"), &day, p, ck, kk, "");
+        // the thread's turns by agent and model (Tok.mix): the panel's breakdown by agent and the models it has no cost for
+        let mk = format!("{x}tm.{th}"); let v = mix_add(&self.get(&mk, ""), &pm, p, ck, kk, known.contains('e')); self.set(&mk, &v);
         let used = self.get(&format!("usage.{th}"), "").split('/').next().unwrap_or("0").parse::<u64>().unwrap_or(0);
         let rk = format!("{x}tr.{th}"); let ring = self.get(&rk, "");
         let me = format!("{}/{}/{used}", p[0] + p[1] + p[2] + p[3], p[5]);
         let mut r: Vec<&str> = ring.split(' ').filter(|x| !x.is_empty()).collect(); r.push(&me);
         let v = r[r.len().saturating_sub(24)..].join(" "); self.set(&rk, &v);
         let lane = if let Some(b) = self.runs.get(th).cloned() { Some((b, "runs")) } else { let o = self.get(&format!("mail.private.owner.{th}"), ""); if o.is_empty() { None } else { Some((o, "office")) } };
-        if let Some((bot, l)) = lane {
+        if let Some((bot, l)) = &lane {
             let acct = serde_json::from_str::<Value>(&self.get(&format!("account.thread.{th}.{pv}"), "")).ok().and_then(|b| b["id"].as_str().map(str::to_string)).unwrap_or_default();
             self.tok_today(&format!("{x}bl.{bot}|{l}"), &day, p, ck, kk, &format!("{pv}|{acct}"));
         }
+        // Whole-bot rollup: chat + routines + mailroom runs + back-office + delegated child threads all roll up under the owning bot.
+        let owner_bot = lane.as_ref().map(|(b, _)| b.clone()).or_else(|| self.owning_bot_of(th));
+        if let Some(bot) = owner_bot {
+            self.tok_sum(&format!("{x}bot.{bot}"), p, ck, kk);
+            self.tok_today(&format!("{x}bd.{bot}"), &day, p, ck, kk, "");
+            let bhk = format!("{x}bh.{bot}");
+            let ring = crate::agents::budget::push_bot_ring(&self.get(&bhk, ""), at, p[0] + p[1] + p[2] + p[3]);
+            self.set(&bhk, &ring);
+        }
         self.set(&format!("tok.key.{th}"), key); self.set(&format!("tok.basis.{th}"), basis);
         self.set(&format!("turn.last.{th}"), &format!("{}/{}/{}/{}/{}/{}/{at}/{known}/{pm}", p[0], p[1], p[2], p[3], p[4], p[5]));
+    }
+    /// Resolve the bot that owns `th`: its main chat thread, a mailroom run, a private back-office thread, or an ancestor thread (delegated child).
+    pub fn owning_bot_of(&self, th: &str) -> Option<String> {
+        let mut cur = th.to_string();
+        for _ in 0..6 {
+            if cur.is_empty() { return None }
+            if let Some(b) = self.bot_of_thread(&cur) { return Some(b) }
+            if let Some(b) = self.runs.get(&cur) { return Some(b.clone()) }
+            let o = self.get(&format!("mail.private.owner.{cur}"), "");
+            if !o.is_empty() { return Some(o) }
+            let next = {
+                let p = self.get(&format!("thread.parent.{cur}"), "");
+                if !p.is_empty() {
+                    p
+                } else {
+                    self.tasks.values().find(|(_, c, _, _)| c == &cur).map(|(p, _, _, _)| p.clone()).unwrap_or_default()
+                }
+            };
+            if next.is_empty() || next == cur { return None }
+            cur = next;
+        }
+        None
     }
 }
 
@@ -139,6 +172,19 @@ fn tok_add(old: &str, p: [u64; 6], ck: bool, kk: bool) -> String {
     for (i, x) in p.iter().enumerate() { v.push(part(i + 1) + x); }
     v.push(part(7) + ck as u64); v.push(part(8) + kk as u64);
     v.iter().map(|x| x.to_string()).collect::<Vec<_>>().join("/")
+}
+/// Tok.mix: a turn added to a thread's lines by agent and model, "<provider>|<model>\t<tok_add's nine>/<estimated turns>/<unpriced tokens>" each,
+/// in the order first seen. An estimated turn was priced by Backplane's table (`known` has `e`); an unpriced one counted tokens and no cost.
+pub fn mix_add(old: &str, pm: &str, p: [u64; 6], ck: bool, kk: bool, est: bool) -> String {
+    let unpriced = if ck { 0 } else { p[0] + p[1] + p[2] + p[3] };
+    let add = |v: &str| { let t = tok_add(&v.split('/').take(9).collect::<Vec<_>>().join("/"), p, ck, kk); let part = |i: usize| num(v.split('/').nth(i).unwrap_or("0"));
+        format!("{t}/{}/{}", part(9) + est as u64, part(10) + unpriced) };
+    let mut found = false;
+    let mut lines: Vec<String> = old.split('\n').filter(|l| !l.is_empty()).map(|l| match l.split_once('\t') {
+        Some((k, v)) if k == pm => { found = true; format!("{k}\t{}", add(v)) }
+        _ => l.to_string() }).collect();
+    if !found { lines.push(format!("{pm}\t{}", add(""))) }
+    lines.join("\n")
 }
 /// Tok.day: the UTC day of a moment, "2026-10-15" (H. Hinnant's civil_from_days)
 pub fn day_of(at: u64) -> String {
@@ -169,6 +215,19 @@ mod tests {
         assert_eq!(st.settings["tok.t.t1"], "2/2/4/6/8/10/12/2/2"); assert_eq!(st.settings["tok.d.2026-11-05"], "2/2/4/6/8/10/12/2/2");
         assert_eq!(st.settings["turn.last.t1"], "1/2/3/4/5/6/1793900000/co/claude|default"); assert_eq!(st.settings["tok.ml.2026-11"], "claude|default");
         assert_eq!(st.settings["tok.key.t1"], "b");
+    }
+    // a thread switched Claude → Antigravity → Codex: its totals, its project's and its day's add every agent's turns
+    #[test] fn a_thread_run_by_three_agents_counts_all_of_them() {
+        let pj = ev(json!({"$":"ThreadCreated","id":"t1","project":"p1","title":"T","provider":"claude","model":"","at":1}));
+        let claude = ev(json!({"$":"TurnUsage","thread":"t1","provider":"claude","model":"claude-opus-5-5","key":"u1","input":100,"cread":0,"cwrite":0,"output":10,"reasoning":0,"cost":1000,"known":"irwoc","basis":"c:1000","at":1_793_900_000}));
+        let agy = ev(json!({"$":"TurnUsage","thread":"t1","provider":"antigravity","model":"gemini-4-neon","key":"t:A:1:300/20","input":200,"cread":100,"cwrite":0,"output":20,"reasoning":5,"cost":2000,"known":"irwotce","at":1_793_900_100}));
+        let codex = ev(json!({"$":"TurnUsage","thread":"t1","provider":"codex","model":"gpt-5.6-codex","key":"x:S:50/5","input":50,"cread":0,"cwrite":0,"output":5,"reasoning":0,"cost":0,"known":"irwo","basis":"x:S:50/0/0/5/0/0","at":1_793_900_200}));
+        let st = fold_all(&[pj, claude, agy, codex]);
+        assert_eq!(st.settings["tok.t.t1"], "3/350/100/0/35/5/3000/2/3", "tokens of all three, the cost of the two priced");
+        assert_eq!(st.settings["tok.p.p1|2026-11"], "3/350/100/0/35/5/3000/2/3", "the project's month");
+        assert_eq!(st.settings["tok.d.2026-11-05"], "3/350/100/0/35/5/3000/2/3", "the day");
+        assert_eq!(st.settings["tok.tm.t1"], "claude|claude-opus-5-5\t1/100/0/0/10/0/1000/1/1/0/0\nantigravity|gemini-4-neon\t1/200/100/0/20/5/2000/1/1/1/0\ncodex|gpt-5.6-codex\t1/50/0/0/5/0/0/0/1/0/55",
+            "by agent and model: the estimated turn and the unpriced tokens");
     }
     #[test] fn the_context_panel_gets_its_day_its_last_turns_and_its_lanes() {
         let t = |th: &str, at: u64| ev(json!({"$":"TurnUsage","thread":th,"provider":"claude","model":"","key":"k","input":1,"cread":2,"cwrite":3,"output":4,"reasoning":0,"cost":6,"known":"co","basis":"b","at":at}));
@@ -202,5 +261,22 @@ mod tests {
         // rust reminded_files_an_act_under_its_thread
         let st = fold_all(&[ev(json!({"$":"Reminded","id":"r","bot":"b","thread":"t1","text":"x","at":7}))]);
         assert_eq!(st.entries["t1"], vec!["remind:r:7".to_string()]); assert_eq!(st.seq, 1);
+    }
+    #[test] fn whole_bot_rollup_aggregates_chat_mailroom_and_delegated_children() {
+        let u = |th: &str, inp: u64, cost: u64, at: u64| ev(json!({"$":"TurnUsage","thread":th,"provider":"opencode","model":"openrouter/deepseek/deepseek-r1","key":"k","input":inp,"cread":0,"cwrite":0,"output":10,"reasoning":0,"cost":cost,"known":"co","basis":"b","at":at}));
+        let st = fold_all(&[
+            ev(json!({"$":"ThreadCreated","id":"t-chat","project":"","title":"DRC","provider":"opencode","model":"","at":1})),
+            ev(json!({"$":"BotSet","id":"b1","name":"DRC","thread":"t-chat","look":1,"persona":"","at":1})),
+            ev(json!({"$":"RunSet","thread":"t-run","bot":"b1","conv":"c1","mail":"m1","at":2})),
+            ev(json!({"$":"ThreadCreated","id":"t-child","project":"","title":"sub","provider":"opencode","model":"","at":3})),
+            ev(json!({"$":"ThreadParentSet","id":"t-child","parent":"t-chat","at":3})),
+            u("t-chat", 100, 500, 1_793_900_000),
+            u("t-run", 200, 700, 1_793_900_060),
+            u("t-child", 300, 800, 1_793_900_120),
+        ]);
+        assert_eq!(st.settings["tok.bot.b1"], "3/600/0/0/30/0/2000/3/3", "all three lanes roll up to tok.bot.b1");
+        assert_eq!(st.settings["tok.bd.b1"], "2026-11-05|3/600/0/0/30/0/2000/3/3|");
+        let (turns_10m, toks_10m) = crate::agents::budget::turns_in_window(&st.settings["tok.bh.b1"], 1_793_900_200, 600);
+        assert_eq!((turns_10m, toks_10m), (3, 630));
     }
 }

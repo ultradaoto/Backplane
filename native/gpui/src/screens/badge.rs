@@ -10,18 +10,24 @@ const ICONS: [&str; 20] = ["folder", "circuit-board", "cpu", "zap", "radio", "bo
 /// The icon drawn for a name: itself when the client's icons.json has it, else the folder (a safety net: the build ships every listed icon).
 pub fn drawable(n: &'static str, has: impl Fn(&str) -> bool) -> &'static str { if has(n) { n } else { "folder" } }
 pub fn icon_name(n: &str) -> &'static str { ICONS.iter().copied().find(|i| *i == n).unwrap_or("folder") }
+/// The status glyphs the hub may name on a row or a section head (present/sections.rs `glyph`, `section_glyph`); anything else is the circle.
+const GLYPHS: [&str; 18] = ["circle", "circle-alert", "circle-x", "circle-pause", "circle-play", "circle-check", "user", "message-square", "radio", "clock",
+    "layers", "bell", "archive", "pin", "history", "moon", "folder", "check"];
+pub fn glyph_name(n: &str) -> &'static str { GLYPHS.iter().copied().find(|i| *i == n).unwrap_or("circle") }
 /// "#rrggbb" as a colour; None for anything else.
 pub fn parse_css(css: &str) -> Option<Rgba> {
     let h = css.strip_prefix('#').filter(|h| h.len() == 6)?;
     u32::from_str_radix(h, 16).ok().map(rgb)
 }
-/// The project's mark: its icon in its colour (the theme's `ok` while the hub names none).
-pub fn mark(light: bool, project: &Value) -> AnyElement {
+/// The project's mark at a given pixel size: its icon in its colour (the theme's `ok` while the hub names none).
+pub fn mark_sized(light: bool, project: &Value, size: f32) -> AnyElement {
     // a project named Backplane: the app's own logo (the hub's `backplane`, which no editor offers)
-    if logo(project) { return div().size(px(14.)).flex_shrink_0().child(art::logo(light, 14., "badge-logo")).into_any_element() }
+    if logo(project) { return div().size(px(size)).flex_shrink_0().child(art::logo(light, size, "badge-logo")).into_any_element() }
     // a name this client cannot draw (not in its list, or missing from its icons.json) is the folder: a project's mark is never blank
-    art::icon(drawable(icon_name(project["icon"].as_str().unwrap_or("")), art::has_icon), 14., parse_css(project["css"].as_str().unwrap_or("")).unwrap_or_else(|| theme::color(light, "ok")))
+    art::icon(drawable(icon_name(project["icon"].as_str().unwrap_or("")), art::has_icon), size, parse_css(project["css"].as_str().unwrap_or("")).unwrap_or_else(|| theme::color(light, "ok")))
 }
+/// The project's mark: its icon in its colour (the theme's `ok` while the hub names none).
+pub fn mark(light: bool, project: &Value) -> AnyElement { mark_sized(light, project, 14.) }
 /// The editor's choices as (label, value, on, css).
 pub fn choices(look: &Value, key: &str) -> Vec<(String, String, bool, String)> {
     look[key].as_array().into_iter().flatten().map(|c| (c["label"].as_str().unwrap_or("").to_string(), c["value"].as_str().unwrap_or("").to_string(), c["on"].as_bool().unwrap_or(false), c["css"].as_str().unwrap_or("").to_string())).collect()
@@ -101,6 +107,9 @@ mod tests {
     #[test] fn the_hubs_colour_and_icon_become_a_mark_and_unknown_ones_fall_back() {
         assert!(parse_css("#e06fb4").is_some() && parse_css("e06fb4").is_none() && parse_css("#fff").is_none() && parse_css("").is_none());
         assert_eq!((icon_name("cpu"), icon_name("skull"), icon_name("")), ("cpu", "folder", "folder"));
+        assert_eq!((glyph_name("circle-play"), glyph_name("skull"), glyph_name("")), ("circle-play", "circle", "circle"));
+        let icons: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/icons.json")).unwrap()).unwrap();
+        for g in GLYPHS { assert!(icons[g].is_array(), "glyph {g} is in assets/icons.json"); }
     }
     #[test] fn the_editor_lists_what_the_hub_sends() {
         let look: Value = serde_json::from_str(r##"{"colors":[{"label":"blue","css":"#5b9cf5","on":true,"value":"project.color.p=blue"}],"icons":[{"label":"cpu","on":false,"value":"project.icon.p=cpu"}]}"##).unwrap();

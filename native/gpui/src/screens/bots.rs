@@ -141,6 +141,13 @@ fn keep_room(id: &str) -> Command { act("room-keep", id) }
 fn close_bot_form(_: &str) -> Command { act("form-close", "@bnew") }
 fn close_room_form(_: &str) -> Command { act("form-close", "@rnew") }
 fn provider_cmd(v: &str) -> Command { Command::Action("bfield".into(), format!("provider{SEP}{v}")) }
+fn name_cmd(v: &str) -> Command { Command::Action("bfield".into(), format!("name{SEP}{v}")) }
+fn bmodel_cmd(v: &str) -> Command { Command::Action("bfield".into(), format!("bmodel{SEP}{v}")) }
+fn beffort_cmd(v: &str) -> Command { Command::Action("bfield".into(), format!("beffort{SEP}{v}")) }
+fn bdaily_cmd(v: &str) -> Command { Command::Action("bfield".into(), format!("bdaily{SEP}{v}")) }
+fn btokcap_cmd(v: &str) -> Command { Command::Action("bfield".into(), format!("btokcap{SEP}{v}")) }
+fn bloop_cmd(v: &str) -> Command { Command::Action("bfield".into(), format!("bloop{SEP}{v}")) }
+fn bot_runtime_cmd(v: &str) -> Command { act("bot-runtime", v) }
 
 /// A disabled control: drawn dimmed, no pointer, no handler, sends nothing.
 fn inert(light: bool, label: &str) -> AnyElement {
@@ -203,9 +210,50 @@ pub fn forms(cx: &mut Context<Backplane>, light: bool, fields: &HashMap<String, 
         let mut els: Vec<AnyElement> = Vec::new();
         for n in ["name", "persona"] { if let Some(b) = field_box(light, fields, n) { els.push(b); } }
         let provs = providers(nb);
-        // why the hub would not take the name (the form stays open with what was typed)
-        if let Some(e) = Some(string(nb, "error")).filter(|e| !e.is_empty()) { els.push(div().id("bot-form-error").text_size(crate::scale::tpx(12.)).text_color(c("bad")).child(trs(&e)).into_any_element()); }
-        if !provs.is_empty() { els.push(div().flex().flex_wrap().gap_2().children(provs.iter().enumerate().map(|(i, p)| btn(cx, light, format!("prov-{i}"), p.label.clone(), p.on, provider_cmd, p.provider.clone())).collect::<Vec<_>>()).into_any_element()); }
+        // why the hub would not take the name (the form stays open with what was typed); offer 1-click sanitized name if spaces were typed
+        if let Some(e) = Some(string(nb, "error")).filter(|e| !e.is_empty()) {
+            let sug = string(nb, "suggestedName");
+            let mut row = div().id("bot-form-error").flex().items_center().gap_2().flex_wrap()
+                .child(div().text_size(crate::scale::tpx(12.)).text_color(c("bad")).child(trs(&e)));
+            if !sug.is_empty() {
+                row = row.child(btn(cx, light, "bot-name-fix".into(), format!("Use {sug}"), false, name_cmd, sug));
+            }
+            els.push(row.into_any_element());
+        }
+        if !provs.is_empty() {
+            els.push(div().text_size(crate::scale::tpx(11.)).text_color(c("dim")).child(trs("Provider")).into_any_element());
+            els.push(div().flex().flex_wrap().gap_2().children(provs.iter().enumerate().map(|(i, p)| btn(cx, light, format!("prov-{i}"), p.label.clone(), p.on, provider_cmd, p.provider.clone())).collect::<Vec<_>>()).into_any_element());
+        }
+        let models: Vec<&Value> = arr(nb, "models").collect();
+        if !models.is_empty() {
+            els.push(div().text_size(crate::scale::tpx(11.)).text_color(c("dim")).child(trs("Model")).into_any_element());
+            els.push(div().flex().flex_wrap().gap_1().children(models.iter().enumerate().map(|(i, m)| {
+                btn(cx, light, format!("bmodel-{i}"), string(m, "label"), m["on"] == true, bmodel_cmd, string(m, "value"))
+            }).collect::<Vec<_>>()).into_any_element());
+        }
+        let efforts: Vec<&Value> = arr(nb, "efforts").collect();
+        if !efforts.is_empty() {
+            els.push(div().text_size(crate::scale::tpx(11.)).text_color(c("dim")).child(trs("Thinking level")).into_any_element());
+            els.push(div().flex().flex_wrap().gap_1().children(efforts.iter().enumerate().map(|(i, e)| {
+                btn(cx, light, format!("beffort-{i}"), string(e, "label"), e["on"] == true, beffort_cmd, string(e, "value"))
+            }).collect::<Vec<_>>()).into_any_element());
+        }
+        // Safety guardrails: daily USD cap, daily token backstop (for unpriced API/OpenCode models), and 10-min loop breaker
+        let cur_usd = string(nb, "dailyUsd");
+        let cur_tok = string(nb, "dailyTokens");
+        let cur_loop = string(nb, "maxTurns10m");
+        els.push(div().text_size(crate::scale::tpx(11.)).text_color(c("dim")).child(trs("Daily spend cap (USD)")).into_any_element());
+        els.push(div().flex().flex_wrap().gap_1().children([("", "Off"), ("2", "$2"), ("5", "$5"), ("10", "$10"), ("25", "$25")].into_iter().enumerate().map(|(i, (v, l))| {
+            btn(cx, light, format!("bdaily-{i}"), l.into(), cur_usd == v, bdaily_cmd, v.into())
+        }).collect::<Vec<_>>()).into_any_element());
+        els.push(div().text_size(crate::scale::tpx(11.)).text_color(c("dim")).child(trs("Daily token backstop")).into_any_element());
+        els.push(div().flex().flex_wrap().gap_1().children([("", "Off"), ("500k", "500k"), ("2M", "2M"), ("5M", "5M")].into_iter().enumerate().map(|(i, (v, l))| {
+            btn(cx, light, format!("btok-{i}"), l.into(), cur_tok == v, btokcap_cmd, v.into())
+        }).collect::<Vec<_>>()).into_any_element());
+        els.push(div().text_size(crate::scale::tpx(11.)).text_color(c("dim")).child(trs("Loop guard (turns / 10 min)")).into_any_element());
+        els.push(div().flex().flex_wrap().gap_1().children([("", "Off"), ("15", "15/10m"), ("30", "30/10m")].into_iter().enumerate().map(|(i, (v, l))| {
+            btn(cx, light, format!("bloop-{i}"), l.into(), cur_loop == v, bloop_cmd, v.into())
+        }).collect::<Vec<_>>()).into_any_element());
         /* i18n-ok: drawn through tr */ (title, body, close, go, go_label, ok) = ("New bot", els, close_bot_form, create_bot, "Create", fields.get("name").map_or(false, |s| !s.input.read(cx).content.trim().is_empty()));
     } else if nr.is_object() {
         let mut els: Vec<AnyElement> = Vec::new();
@@ -214,7 +262,7 @@ pub fn forms(cx: &mut Context<Backplane>, light: bool, fields: &HashMap<String, 
         els.push(div().flex().flex_wrap().gap_2().children(picks(nr).iter().enumerate().map(|(i, p)| btn(cx, light, format!("pick-{i}"), p.name.clone(), p.on, pick_cmd, p.id.clone())).collect::<Vec<_>>()).into_any_element());
         /* i18n-ok: drawn through tr */ (title, body, close, go, go_label, ok) = ("New room", els, close_room_form, save_room, "Save", picks(nr).iter().any(|p| p.on));
     } else { return None; }
-    Some(div().id("bot-form").absolute().inset_0().occlude().bg(c("bg")).flex().flex_col().p_4().gap_3()
+    Some(div().id("bot-form").absolute().inset_0().occlude().bg(c("bg")).overflow_y_scroll().flex().flex_col().p_4().gap_3()
         .child(div().font_weight(FontWeight::BOLD).text_size(crate::scale::tpx(15.)).child(trs(title)))
         .children(body)
         .child(div().flex().gap_2().child(btn(cx, light, "form-cancel".into(), trs("Cancel"), false, close, String::new()))
@@ -360,6 +408,79 @@ fn space_page(cx: &mut Context<Backplane>, light: bool, fields: &HashMap<String,
     div().flex().flex_col().gap_2().p_3().children((!string(sp, "title").is_empty()).then(|| div().font_weight(FontWeight::BOLD).text_size(crate::scale::tpx(18.)).child(string(sp, "title")))).children(blocks).into_any_element()
 }
 
+fn brain_and_budget_section(cx: &mut Context<Backplane>, light: bool, bot: &Value) -> Vec<AnyElement> {
+    let c = |n: &str| theme::color(light, n);
+    let mut out: Vec<AnyElement> = Vec::new();
+    let brain = &bot["brain"];
+    if brain.is_object() {
+        let mut sec = div().pt_2().border_t_1().border_color(c("line")).flex().flex_col().gap_2()
+            .child(div().font_weight(FontWeight::BOLD).text_size(crate::scale::tpx(13.)).child(trs("Model & thinking")));
+        let provs: Vec<&Value> = arr(brain, "providers").collect();
+        if !provs.is_empty() {
+            sec = sec.child(div().text_size(crate::scale::tpx(11.)).text_color(c("dim")).child(trs("Provider")))
+                .child(div().flex().flex_wrap().gap_1().children(provs.iter().enumerate().map(|(i, p)| {
+                    btn(cx, light, format!("bs-prov-{i}"), string(p, "label"), p["on"] == true, bot_runtime_cmd, format!("provider{SEP}{}", string(p, "value")))
+                }).collect::<Vec<_>>()));
+        }
+        let models: Vec<&Value> = arr(brain, "models").collect();
+        if !models.is_empty() {
+            sec = sec.child(div().text_size(crate::scale::tpx(11.)).text_color(c("dim")).child(trs("Model")))
+                .child(div().flex().flex_wrap().gap_1().children(models.iter().enumerate().map(|(i, m)| {
+                    btn(cx, light, format!("bs-mod-{i}"), string(m, "label"), m["on"] == true, bot_runtime_cmd, format!("model{SEP}{}", string(m, "value")))
+                }).collect::<Vec<_>>()));
+        }
+        let efforts: Vec<&Value> = arr(brain, "efforts").collect();
+        if !efforts.is_empty() {
+            sec = sec.child(div().text_size(crate::scale::tpx(11.)).text_color(c("dim")).child(trs("Thinking level")))
+                .child(div().flex().flex_wrap().gap_1().children(efforts.iter().enumerate().map(|(i, e)| {
+                    btn(cx, light, format!("bs-eff-{i}"), string(e, "label"), e["on"] == true, bot_runtime_cmd, format!("effort{SEP}{}", string(e, "value")))
+                }).collect::<Vec<_>>()));
+        }
+        out.push(sec.into_any_element());
+    }
+    let bdg = &bot["budget"];
+    if bdg.is_object() {
+        let today_tok = string(bdg, "todayTokensText");
+        let today_cost = string(bdg, "todayCostText");
+        let tot_tok = string(bdg, "totalTokensText");
+        let tot_cost = string(bdg, "totalCostText");
+        let recent_10m = bdg["recentTurns10m"].as_u64().unwrap_or(0);
+        let today_line = if today_cost.is_empty() {
+            format!("Today: {today_tok} tok · 10m: {recent_10m} turns · All time: {tot_tok} tok")
+        } else {
+            format!("Today: {today_cost} ({today_tok} tok) · 10m: {recent_10m} turns · All time: {tot_cost} ({tot_tok} tok)")
+        };
+        let paused = bdg["paused"] == true;
+        let cur_usd = string(bdg, "dailyUsd");
+        let cur_tok = string(bdg, "dailyTokens");
+        let cur_loop = string(bdg, "maxTurns10m");
+        let mut sec = div().pt_2().border_t_1().border_color(c("line")).flex().flex_col().gap_2()
+            .child(div().flex().items_center().gap_2()
+                .child(div().font_weight(FontWeight::BOLD).text_size(crate::scale::tpx(13.)).child(trs("Budget & loop guardrails")))
+                .child(btn(cx, light, "bs-pause".into(), if paused { trs("Resume bot") } else { trs("Pause bot") }, paused, bot_runtime_cmd, format!("pause{SEP}{}", if paused { "0" } else { "1" }))))
+            .child(div().text_size(crate::scale::tpx(12.)).text_color(c("dim")).child(today_line));
+        if paused {
+            let detail = string(bdg, "pausedDetail");
+            sec = sec.child(div().px_2().py_1().border_1().border_color(c("bad")).text_size(crate::scale::tpx(12.)).text_color(c("bad"))
+                .child(if detail.is_empty() { trs("Bot is paused.") } else { detail }));
+        }
+        sec = sec.child(div().text_size(crate::scale::tpx(11.)).text_color(c("dim")).child(trs("Daily spend cap (USD)")))
+            .child(div().flex().flex_wrap().gap_1().children([("", "Off"), ("2", "$2"), ("5", "$5"), ("10", "$10"), ("25", "$25")].into_iter().enumerate().map(|(i, (v, l))| {
+                btn(cx, light, format!("bs-usd-{i}"), l.into(), cur_usd == v, bot_runtime_cmd, format!("daily_usd{SEP}{v}"))
+            }).collect::<Vec<_>>()))
+            .child(div().text_size(crate::scale::tpx(11.)).text_color(c("dim")).child(trs("Daily token backstop")))
+            .child(div().flex().flex_wrap().gap_1().children([("", "Off"), ("500k", "500k"), ("2M", "2M"), ("5M", "5M")].into_iter().enumerate().map(|(i, (v, l))| {
+                btn(cx, light, format!("bs-tok-{i}"), l.into(), cur_tok == v, bot_runtime_cmd, format!("daily_tokens{SEP}{v}"))
+            }).collect::<Vec<_>>()))
+            .child(div().text_size(crate::scale::tpx(11.)).text_color(c("dim")).child(trs("Loop guard (turns / 10 min)")))
+            .child(div().flex().flex_wrap().gap_1().children([("", "Off"), ("15", "15/10m"), ("30", "30/10m")].into_iter().enumerate().map(|(i, (v, l))| {
+                btn(cx, light, format!("bs-loop-{i}"), l.into(), cur_loop == v, bot_runtime_cmd, format!("max_turns_10m{SEP}{v}"))
+            }).collect::<Vec<_>>()));
+        out.push(sec.into_any_element());
+    }
+    out
+}
+
 fn settings_page(cx: &mut Context<Backplane>, light: bool, fields: &HashMap<String, FieldSlot>, bot: &Value) -> AnyElement {
     let c = |n: &str| theme::color(light, n);
     let row = |k: &str, v: String| div().flex().flex_col().gap_1().child(div().text_size(crate::scale::tpx(11.)).text_color(c("dim")).child(k.to_string())).child(div().child(v));
@@ -370,6 +491,7 @@ fn settings_page(cx: &mut Context<Backplane>, light: bool, fields: &HashMap<Stri
         .child(div().flex().flex_col().gap_1().child(div().text_size(crate::scale::tpx(11.)).text_color(c("dim")).child(trs("Persona"))).children(field_box_h(light, fields, &field, 96.)))
         .child(div().flex().gap_2().child(div().id("bot-save").px_2().py_1().text_size(crate::scale::tpx(12.)).cursor_pointer().border_1().bg(c("accent")).text_color(c("on-accent")).border_color(c("accent")).child(trs("Save"))
             .on_click(cx.listener(move |this, _, _, cx| save_persona(this, &id, cx)))))
+        .children(brain_and_budget_section(cx, light, bot))
         .children(bot["recall"].is_object().then(|| recall_row(cx, light, &bot["recall"]))) // only with the flag on (Settings > Agents)
         .child(row(&trs("Created"), string(bot, "created")))
         .children(delete_button(cx, light, bot)).into_any_element()
@@ -552,9 +674,11 @@ fn hooks_page(cx: &mut Context<Backplane>, light: bool, fields: &HashMap<String,
     }).collect::<Vec<_>>()).into_any_element()
 }
 
-fn talk_page(cx: &mut Context<Backplane>, light: bool, fields: &HashMap<String, FieldSlot>, bot: &Value, field: &'static str, action: &'static str, reg: &super::timeline::Reg, parsed: &mut super::timeline::ParseCache) -> AnyElement {
+fn talk_page(cx: &mut Context<Backplane>, light: bool, fields: &HashMap<String, FieldSlot>, bot: &Value, field: &'static str, action: &'static str, reg: &super::timeline::Reg, parsed: &mut super::timeline::ParseCache, imgs: &super::images::Images, target: Option<&super::attach::Target>, ask: &str) -> AnyElement {
     let c = |n: &str| theme::color(light, n);
     let ps = posts(bot);
+    // Delete on a room's posts (msgdel.rs): the person's and the bots', in a room of this machine
+    let room = if bot["kind"] == "room" { string(bot, "id") } else { String::new() };
     let mut list = div().id("posts").flex_1().min_h_0().overflow_y_scroll().flex().flex_col().gap_2().p_3()
         .on_mouse_down(MouseButton::Left, cx.listener(|this, e, w, cx| this.timeline_down(e, w, cx)))
         .on_mouse_down(MouseButton::Right, cx.listener(|this, e, w, cx| this.timeline_down(e, w, cx)))
@@ -569,10 +693,13 @@ fn talk_page(cx: &mut Context<Backplane>, light: bool, fields: &HashMap<String, 
         reg.borrow_mut().enter(i, &pid);
         let blocks_rc = match raw_posts.get(i).and_then(|x| x["blocks"].as_array()) {
             Some(b) if !b.is_empty() => parsed.get(&pid, &p.text, b),
-            _ => std::rc::Rc::new(super::md::plain_fallback(&p.text)),
+            _ => std::rc::Rc::new(super::md::plain_fallback_scoped(&p.text, false)),
         };
-        let body_els = super::timeline::blocks(cx, reg, light, &blocks_rc, &pid);
-        list = list.child(div().flex().flex_col().gap_1().child(div().flex().gap_2().child(div().font_weight(FontWeight::BOLD).child(who)).child(div().text_size(crate::scale::tpx(11.)).text_color(c("faint")).child(p.ago.clone()))).child(div().flex().flex_col().gap_1().children(body_els)));
+        let body_els = super::timeline::chat_blocks(cx, reg, light, &blocks_rc, &pid, imgs, target);
+        let post_id = raw_posts.get(i).map(|x| string(x, "id")).unwrap_or_default();
+        let group = SharedString::from(format!("post-{i}"));
+        let del = super::msgdel::post_deletable(&room, &post_id, &p.from).then(|| crate::ui::delete_tool(cx, light, ask, super::msgdel::Target::Post { room: room.clone(), id: post_id.clone() }, group.clone()));
+        list = list.child(div().group(group).flex().flex_col().gap_1().child(div().flex().items_center().gap_2().child(div().font_weight(FontWeight::BOLD).child(who)).child(div().text_size(crate::scale::tpx(11.)).text_color(c("faint")).child(p.ago.clone())).children(del)).child(div().flex().flex_col().gap_1().children(body_els)));
     }
     let hover = reg.borrow().hover.clone();
     let feed = div().flex_1().min_h_0().relative().flex().flex_col().child(list)
@@ -584,7 +711,7 @@ fn talk_page(cx: &mut Context<Backplane>, light: bool, fields: &HashMap<String, 
 }
 
 /// The page under a bot's tab strip, or a room's or remote bot's whole page; None for a bot's chat (the thread view) and for no bot.
-pub fn page(cx: &mut Context<Backplane>, light: bool, fields: &HashMap<String, FieldSlot>, bot: &Value, browser: Option<&Entity<crate::viewers::browser::BrowserPage>>, reg: &super::timeline::Reg, parsed: &mut super::timeline::ParseCache) -> Option<AnyElement> {
+pub fn page(cx: &mut Context<Backplane>, light: bool, fields: &HashMap<String, FieldSlot>, bot: &Value, browser: Option<&Entity<crate::viewers::browser::BrowserPage>>, reg: &super::timeline::Reg, parsed: &mut super::timeline::ParseCache, imgs: &super::images::Images, target: Option<&super::attach::Target>, ask: &str) -> Option<AnyElement> {
     let c = |n: &str| theme::color(light, n);
     let kind = bot["kind"].as_str().unwrap_or("");
     let header = |t: String| div().h(crate::scale::tpx(36.)).flex_shrink_0().px_3().flex().items_center().border_b_1().border_color(c("line")).font_weight(FontWeight::BOLD).child(t);
@@ -596,9 +723,10 @@ pub fn page(cx: &mut Context<Backplane>, light: bool, fields: &HashMap<String, F
             // a bots' exchange opened by its id: Keep this room makes it permanent (`roomPage.keep`); a closed one says so
             let keep = (bot["keep"] == true).then(|| div().ml_auto().font_weight(FontWeight::NORMAL).child(btn(cx, light, "room-keep".into(), trs("Keep this room"), false, keep_room, string(bot, "id"))));
             let closed = (bot["closed"] == true).then(|| div().px_3().py_1().text_size(crate::scale::tpx(12.)).text_color(c("dim")).border_b_1().border_color(c("line")).child(trs("This exchange between bots is over. It is kept for reference.")));
-            Some(div().id("room-page").absolute().inset_0().occlude().bg(c("bg")).flex().flex_col().child(header(bot["title"].as_str().map(str::to_string).unwrap_or_else(|| string(bot, "name"))).gap_2().children(super::badge::place(light, &bot["mark"], "", "room-head")).children(keep)).children(closed).child(div().flex_1().min_h_0().child(talk_page(cx, light, fields, bot, "rpost", "room-post", reg, parsed))).into_any_element())
+            // (the header's right end is the rail's Terminal button on this page, ui.rs `rail_tools_only`: the header's controls stop before it)
+            Some(div().id("room-page").absolute().inset_0().occlude().bg(c("bg")).flex().flex_col().child(header(bot["title"].as_str().map(str::to_string).unwrap_or_else(|| string(bot, "name"))).pr(crate::scale::tpx(crate::ui::RAIL_TOOL_ROOM)).gap_2().children(super::badge::place(light, &bot["mark"], "", "room-head")).children(keep)).children(closed).child(div().flex_1().min_h_0().child(talk_page(cx, light, fields, bot, "rpost", "room-post", reg, parsed, imgs, target, ask))).into_any_element())
         }
-        "remote" => Some(div().id("remote-page").absolute().inset_0().occlude().bg(c("bg")).flex().flex_col().child(header(bot["title"].as_str().map(str::to_string).unwrap_or_else(|| string(bot, "name")))).child(div().flex_1().min_h_0().child(talk_page(cx, light, fields, bot, "rtext", "remote-send", reg, parsed))).into_any_element()),
+        "remote" => Some(div().id("remote-page").absolute().inset_0().occlude().bg(c("bg")).flex().flex_col().child(header(bot["title"].as_str().map(str::to_string).unwrap_or_else(|| string(bot, "name"))).pr(crate::scale::tpx(crate::ui::RAIL_TOOL_ROOM))).child(div().flex_1().min_h_0().child(talk_page(cx, light, fields, bot, "rtext", "remote-send", reg, parsed, imgs, target, ask))).into_any_element()),
         "bot" => {
             let tab = bot["tab"].as_str().unwrap_or("chat");
             let inner = match tab {

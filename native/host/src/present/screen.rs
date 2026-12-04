@@ -31,7 +31,7 @@ impl super::Screen for Recent {
         // a revoked device gone); opening the page reads it too (the page in the session is still the one before the press)
         let devpage=super::settings::page(&params["session"])=="devices" || (text(params,"action")=="settings-page" && super::settings::canon(text(params,"value"))=="devices");
         let acted; let params=if devpage && text(params,"action").starts_with("device-") { match super::settings::device_act(text(params,"action"),text(params,"value")) { Some(patch)=>{ let mut c=params.clone(); crate::session::patch::merge(&mut c["session"],&patch); c["action"]=json!(""); c["value"]=json!(""); acted=c; &acted } None=>params } } else { params };
-        let withinfo; let params=if super::settings::is_open(&params["session"]) || shows_thread(params) || shows_swarm_models(params) || setup { let mut c=params.clone(); c["hubInfo"]=_hub.info_now(); c["hubInfo"]["client"]=params["client"].clone(); c["hubInfo"]["modelsProbedHere"]=json!(crate::settings::models::probed_here()); if devpage { if let Some(r)=crate::net::start::routes() { c["hubInfo"]["devices"]=r.devices(); } c["hubInfo"]["shares"]=json!(crate::files::share::listed_now()); } if setup || super::settings::page(&params["session"])=="machines" { if let Some(p)=crate::net::start::peering() { c["hubInfo"]["machines"]=p.page_data(); } } withinfo=c; &withinfo } else { let mut c=params.clone(); c["hubInfo"]=json!({"models":crate::settings::models::info(),"modelsProbedHere":crate::settings::models::probed_here()}); withinfo=c; &withinfo };
+        let withinfo; let params=if super::settings::is_open(&params["session"]) || shows_thread(params) || shows_swarm_models(params) || setup { let mut c=params.clone(); c["hubInfo"]=_hub.info_now(); c["hubInfo"]["client"]=params["client"].clone(); c["hubInfo"]["modelsProbedHere"]=json!(crate::settings::models::probed_here()); if devpage { if let Some(r)=crate::net::start::routes() { c["hubInfo"]["devices"]=r.devices(); } c["hubInfo"]["shares"]=json!(crate::files::share::listed_now()); } if setup || super::settings::page(&params["session"])=="machines" { if let Some(p)=crate::net::start::peering() { c["hubInfo"]["machines"]=crate::net::machinespage::with_presence(&_hub, p.page_data()); } } withinfo=c; &withinfo } else { let mut c=params.clone(); c["hubInfo"]=json!({"models":crate::settings::models::info(),"modelsProbedHere":crate::settings::models::probed_here()}); withinfo=c; &withinfo };
         // a 0.14 import of this hub: its card goes over any page (present/onboard.rs import_overlay)
         let withmig; let params=match crate::import014::last_published(&_hub.cfg.home) { Some(v) => { let mut c=params.clone(); c["importV014"]=v; withmig=c; &withmig } None => params };
         let m=_hub.mirrors();
@@ -74,7 +74,7 @@ fn bot_rows(st: &State, hub: &str, now: u64, uber: &str, mark: &Value) -> Vec<Va
     bots.iter().map(|(id,b)| {
         let name=if bots.iter().filter(|(_,other)|other.name.eq_ignore_ascii_case(&b.name)).count()>1 { format!("{} ({})",b.name,crate::net::far::local(id)) }else{b.name.clone()};
         let t=st.threads.get(&b.thread);
-        let (mood,note)=if st.asks.values().any(|(th,open)| th==&b.thread && *open) || t.map_or(false,|t|t.pending>0) { ("wait","needs you") }
+        let (mood,note)=if crate::state::visible::wants_person(st, &b.thread) { ("wait","needs you") }
             else if t.map_or(false,|t|t.turn==crate::state::Turn::Running) || st.queue.get(&b.thread).map_or(false,|q|!q.is_empty()) {
                 if now<=b.talked.saturating_add(60) { ("talk","talking") }else{("work","working")}
             } else if t.map_or(false,|t|t.turn==crate::state::Turn::Failed) { ("error","failed") }
@@ -111,6 +111,19 @@ fn room_menu(id: &str, mine: bool) -> Value {
 }
 
 /// Pure root, shared by the oracle and the hub's bound Screen. Session/local are per view, never kept here.
+/// A project's page rail and its host (`viewer.rail {project}` answers the same for the phones and the web, data/ext.rs): the entries of the
+/// project's own folder, never the thread's that was on show before the page, and the project's thread that carries the page's panes (the one
+/// selected while it is the project's, else its most recent; "" when it has none) with that thread's live signals.
+fn page_rail(st: &State,pid: &str,root: &str,sel: &str,info: &Value) -> (Value,String) {
+    let host=super::rail::host(st.threads.iter().filter(|(_,t)|t.project==pid && !t.archived && !t.deleted).map(|(id,t)|(id.as_str(),t.activity)),sel);
+    let root=crate::files::kicad::canonical::design_root(root);
+    let src=super::viewer::rail_sources(&root);
+    let mut rail=super::rail::rail(super::rail::RailInput { board:src.board, schematic:src.schematic, mech:src.mech, gerbers:src.gerbers, altium:src.altium,
+        findings:if src.board || src.schematic { crate::files::kicad::checkrun::open_findings(&root) } else { (0,false) }, ..Default::default() });
+    if !host.is_empty() { let (_,url)=super::identity_context::browser(info,&host);
+        super::rail::live(&mut rail,super::rail::diff_files(info,&host),!url.is_empty() && url!="about:blank",&super::rail::terminal(info,&host)); }
+    (rail,host)
+}
 /// Enter in the search (Find.go): the first project shown, its top thread. The query is dropped; a project with no thread goes nowhere (a new thread is the + beside it).
 fn find_go(st: &State,p: &Value) -> Option<Value> {
     let q=text(&p["session"]["drafts"],"@f.pq").trim().to_string();
@@ -212,7 +225,7 @@ pub fn picker_on(project: &mut Value,row: &Value,here: &str,chosen: &str) {
     let here_has=row["machineChips"].as_array().map_or(false,|c|c.iter().any(|c|c["here"]==true));
     let origin=text(row,"origin");
     if !origin.is_empty() && !here_has { on.push(json!({"value":origin,"label":"Clone it here","away":false,"kind":"clone","action":"proj-clone"})); }
-    if !origin.is_empty() { on.push(json!({"value":origin,"label":"A Boat (fresh clone)","away":false,"kind":"boat","action":"proj-boat","disabled":!crate::net::registry::boat_ready()})); }
+    if !origin.is_empty() { on.push(json!({"value":origin,"label":"A Cloud VM (fresh clone)","away":false,"kind":"boat","action":"proj-boat","disabled":!crate::net::registry::boat_ready()})); }
     let first=on.first().cloned().unwrap_or(Value::Null);
     if let Some(f)=on.first_mut() { if matches!(f["kind"].as_str(),Some("machine")|Some("wait")) { f["on"]=json!(true); } }
     // the machine the first entry is on: a linked copy's id is `<link>~<id>`; its chip says which machine that is
@@ -309,13 +322,21 @@ fn link_file_of(st: &State,p: &Value,href: &str) -> LinkFile {
     let hub=text(p,"hub").to_string();
     let mut session=p.get("session").filter(|s|s.is_object()).cloned().unwrap_or(json!({}));
     for k in ["open","drafts"] { if !session[k].is_object() { session[k]=json!({}); } }
-    let shown=if p["target"]["kind"]=="thread" { text(&p["target"],"id").to_string() } else { text(&session,"sel").to_string() };
+    let shown=match p["target"]["kind"].as_str() {
+        Some("thread") => text(&p["target"],"id").to_string(),
+        Some("bot") => {
+            let chat=text(&p["botPage"],"chat");
+            if !chat.is_empty() { chat.to_string() } else { st.bots_nav.get(text(&p["target"],"id")).map(|b|b.thread.clone()).unwrap_or_default() }
+        }
+        Some("room") => super::swarmform::viewer_thread(&p["roomPage"]),
+        _ => String::new(),
+    };
     let shown=shown.rsplit_once('|').map_or(shown.as_str(),|(_,r)|r).to_string();
     let home=crate::plat::dirs::home_or_empty();
     // a design file named alone (`main.kicad_sch`) that is not at the thread's root: the one of that name below it
     let base=super::filelink::root_of(st,&shown);
     let bare=crate::data::link::split_line(href.trim()).0.to_string();
-    let found=if !bare.contains('/') && !std::path::Path::new(&format!("{base}/{bare}")).is_file() { super::filelink::find_named(&base,&bare) } else { None };
+    let found=if !base.is_empty() && !bare.contains('/') && !std::path::Path::new(&format!("{base}/{bare}")).is_file() { super::filelink::find_named(&base,&bare) } else { None };
     let href=found.as_deref().unwrap_or(href);
     let (thread,out)=match plan(st,&shown,href,&home,&|x| std::path::Path::new(x).is_file()) {
         Plan::Note(n) => return LinkFile::Note(n),
@@ -346,7 +367,7 @@ fn link_file(st: &State,far: &[(String,&State)],un: &Unified,p: &Value,href: &st
             if let Some(a)=v["cmds"].as_array_mut() { a.push(json!({"type":"send","hub":hub,"text":json!({"id":rid,"m":"file.open","p":{"path":path,"how":"open"}}).to_string()})); }
             v["session"]["rid"]=json!(rid+1); Some(v)
         }
-        LinkFile::Open { thread, shown, session, cmds } if thread!=shown =>
+        LinkFile::Open { thread, shown, session, cmds } if p["target"]["kind"]!="thread" || thread!=shown =>
             Some(json!({"remoteReady":false,"nextTarget":{"kind":"thread","id":thread},"session":session,"cmds":cmds,"local":p.get("local").cloned().unwrap_or(json!({"local.native.sidebar.pages":"","local.native.sidebar.context":"","local.native.sidebar.key":"","local.native.sidebar.budget":""}))})),
         LinkFile::Open { session, cmds: first, .. } => {
             c["session"]=session;
@@ -514,8 +535,8 @@ pub fn recent_unified(st: &State,far: &[(String,&State)],un: &Unified,p: &Value)
         "link-note" => cmds.push(json!({"type":"say","tone":"note","text":value})),
         // the machine switcher over the sidebar: "" every machine, "@here" this one, else a linked machine by name (not `machine-*`: those are the Machines page's)
         "side-machine" => { session["drafts"]["@machine"]=json!(value); },
-        // the sidebar's sections (present/sections.rs): a fold, a project's page, a project pin, a group's name, a project moved to a group
-        "side-section" | "project-page" | "project-pin" | "project-fold" | "thread-hide" | "swarm-settle" | "group-rename" | "group-rename-start" | "group-move" | "group-new-start" | "project-archive" => {
+        // the sidebar's sections (present/sections.rs): a fold, a project's page, a project pin, a group's name, a project moved to a group, task folders
+        "side-section" | "project-page" | "project-pin" | "project-fold" | "thread-hide" | "swarm-settle" | "group-rename" | "group-rename-start" | "group-move" | "group-new-start" | "project-archive" | "project-wait" | "projects-settle" | "projects-unsettle" | "recent-read-all" | "tabs-order" | "pane-fold" | "pane-size" | "folder-new" | "folder-new-start" | "folder-rename" | "folder-rename-start" | "folder-delete" | "folder-fold" | "thread-file" => {
             let rows=merged_here(st,far,un);
             let Some(a)=super::sections::act(st,&rows,action,value,&session["drafts"],p["now"].as_u64().unwrap_or(0)/1000) else { return refused("action.sidebar-section") };
             if let Some(k)=a.open_toggle { if !session["open"].is_object() { session["open"]=json!({}); } let was=flag(&session,&k); session["open"][k]=json!(!was); }
@@ -678,6 +699,24 @@ pub fn recent_unified(st: &State,far: &[(String,&State)],un: &Unified,p: &Value)
                 "auto" => json!({"bot":bot,"auto":true}),
                 "go" if !v.trim().is_empty() => json!({"bot":bot,"name":v.trim()}),
                 _ => return refused("action.bot-cat-unknown"),
+            };
+            let rid=session["rid"].as_u64().unwrap_or(0);
+            cmds.push(json!({"type":"send","hub":hub,"text":json!({"id":rid,"m":"bots.edit","p":q}).to_string()}));
+            session["rid"]=json!(rid+1);
+        },
+        // Bot Settings -> Brain (provider/model/effort) & Budget/Loop guardrails (`<field>\u{1f}<value>`) -> `bots.edit`
+        "bot-runtime" if bot_page.is_object() => {
+            let bot=text(&p["target"],"id"); if bot.is_empty() { return refused("action.bot-runtime-unoffered") }
+            let (k,v)=value.split_once('\u{1f}').unwrap_or((value,""));
+            let q=match k {
+                "provider" => json!({"bot":bot,"provider":v}),
+                "model" => json!({"bot":bot,"model":v}),
+                "effort" => json!({"bot":bot,"effort":v}),
+                "daily_usd" => json!({"bot":bot,"daily_usd":v}),
+                "daily_tokens" => json!({"bot":bot,"daily_tokens":v}),
+                "max_turns_10m" => json!({"bot":bot,"max_turns_10m":v}),
+                "pause" => json!({"bot":bot,"pause":v=="1"||v=="true"}),
+                _ => return refused("action.bot-runtime-unknown"),
             };
             let rid=session["rid"].as_u64().unwrap_or(0);
             cmds.push(json!({"type":"send","hub":hub,"text":json!({"id":rid,"m":"bots.edit","p":q}).to_string()}));
@@ -939,14 +978,15 @@ pub fn recent_unified(st: &State,far: &[(String,&State)],un: &Unified,p: &Value)
     // the machine switcher filters the merged rows: the rows that machine has a copy of, with that machine's threads only
     if !mpick.is_empty() { projects=pick_filter(projects,&mpick); }
     let ren=text(&session["drafts"],"@ren");
-    let ren_kind=match text(&session["drafts"],"@ren.kind") { "project"=>"project", "group"=>"group", "group-new"=>"group-new", "room"=>"room", _=>"thread" };
-    // New group… (a project's menu) asks the new group's name in the same bar
-    let renaming=if ren.is_empty() || text(&session["drafts"],"@ren.inline")=="1" { Value::Null }else{json!({"id":format!("{hub}|{ren}"),"kind":ren_kind,"title":match ren_kind { "project"=>"Rename project", "group"=>"Rename group", "group-new"=>"New group", "room"=>"Rename room", _=>"Rename thread" },"text":text(&session["drafts"],"@f.title"),"yes":if ren_kind=="group-new" { "Create" } else { "Rename" },"no":"Cancel"})};
+    let ren_kind=match text(&session["drafts"],"@ren.kind") { "project"=>"project", "group"=>"group", "group-new"=>"group-new", "folder"=>"folder", "folder-new"=>"folder-new", "room"=>"room", _=>"thread" };
+    // New group… / New folder… ask the new name in the same bar
+    let renaming=if ren.is_empty() || text(&session["drafts"],"@ren.inline")=="1" { Value::Null }else{json!({"id":format!("{hub}|{ren}"),"kind":ren_kind,"title":match ren_kind { "project"=>"Rename project", "group"=>"Rename group", "group-new"=>"New group", "folder"=>"Rename folder", "folder-new"=>"New folder", "room"=>"Rename room", _=>"Rename thread" },"text":text(&session["drafts"],"@f.title"),"yes":if matches!(ren_kind,"group-new"|"folder-new") { "Create" } else { "Rename" },"no":"Cancel"})};
     let del=text(&session["drafts"],"@del");
     let deleting=if del.is_empty() { Value::Null }else{json!({"id":if del.contains('|'){del.to_string()}else{format!("{hub}|{del}")},"title":"Delete thread","body":st.threads.get(del.strip_prefix(&format!("{hub}|" )).unwrap_or(del)).map(|t|t.title.as_str()).unwrap_or(""),"yes":"Delete","no":"Cancel"})};
     let pages=json!([{"version":1,"hub":hub,"projects":projects_page,"active":null,"legacy":null}]);
+    let (nb_models, nb_agents) = super::keys::picker_agents_of(p["hubInfo"]["models"].as_str());
     let shown=json!({"projects":projects,"sidebarPages":pages,"nativeSidebar":1,"active":[],"legacy":[],"thread":shown_thread,"rooms":rooms(st,far,un,hub),"bots":bots(st,far,un,hub,opts.now),"theme":setting(st,"ui.theme"),"mouse":json!({"2d":setting(st,"mouse.2d"),"3d":setting(st,"mouse.3d"),"invert":setting(st,"mouse.invert")}),"browserStart":crate::settings::browser_start::url(setting(st,crate::settings::browser_start::KEY)),
-        "renaming":renaming,"deleting":deleting,"bot":null,"settings":if super::settings::is_open(&session) { super::settings::view(st,&session,p.get("hubInfo").unwrap_or(&Value::Null)) }else{Value::Null},"newRoom":super::botforms::new_room(st,hub,&session).unwrap_or(Value::Null),"newBot":super::botforms::new_bot(&session).unwrap_or(Value::Null),"projectHome":null});
+        "renaming":renaming,"deleting":deleting,"bot":null,"settings":if super::settings::is_open(&session) { super::settings::view(st,&session,p.get("hubInfo").unwrap_or(&Value::Null)) }else{Value::Null},"newRoom":super::botforms::new_room(st,hub,&session).unwrap_or(Value::Null),"newBot":super::botforms::new_bot_with(&session, nb_models.as_deref(), &nb_agents).unwrap_or(Value::Null),"projectHome":null});
     let mut shown=shown;
     shown["settingsPages"]=super::settings::palette_pages(); // Ctrl+K finds a Settings page by its name or another one while Settings is shut
     let no_provider=crate::settings::provider_notice::from_screen(p.get("hubInfo").and_then(|h|h["models"].as_str()), p.get("hubInfo").and_then(|h|h["modelsProbedHere"].as_bool()), setting(st,"accounts.inventory"));
@@ -957,10 +997,16 @@ pub fn recent_unified(st: &State,far: &[(String,&State)],un: &Unified,p: &Value)
       let c=super::sections::Ctx{ hub,now:opts.now,query:&query,open:&open,selected:side_sel };
       let bub=shown["bots"].as_array().and_then(|b|b.iter().find(|r|r["uber"]==json!(true))).cloned().unwrap_or(Value::Null);
       shown["sections"]=super::sections::build(st,&rows,&bub,&c);
+      // the sidebar's tabs (Focus, Projects, Crew) and their counts; Crew counts the bots that ask or failed
+      let crew_asks=shown["bots"].as_array().map_or(0,|b|b.iter().filter(|r|matches!(r["mood"].as_str(),Some("wait"|"error"))).count() as u64);
+      shown["sideTabs"]=super::sections::tabs_for(st,&shown["sections"],crew_asks);
       shown["jump"]=super::sections::jump(st,&rows,&c);
       shown["groupsTo"]=super::sections::move_targets(st,&rows);
       let key=text(&session["drafts"],"@ppage");
-      if !key.is_empty() { shown["projectPage"]=super::sections::page(st,&rows,key,&c,open.contains("page-done")); } }
+      if !key.is_empty() { shown["projectPage"]=super::sections::page(st,&rows,key,&c,open.contains("page-done"));
+        // the page's own rail (present/rail.rs `page`): this project's entries and the thread that carries its panes, whatever thread was on show before
+        let pid=text(&shown["projectPage"]["project"],"newThread").to_string();
+        if let Some(pr)=st.projects.get(&pid).filter(|pr|!pr.removed) { let (rail,host)=page_rail(st,&pid,&pr.root,side_sel,p.get("hubInfo").unwrap_or(&Value::Null)); shown["projectPage"]["hostQuiet"]=json!(super::sections::page_host_quiet(st,&host)); shown["projectPage"]["rail"]=rail; shown["projectPage"]["host"]=json!(host); } } }
     // the Active view: what needs the person first, then the recently settled folded under "Settled N" (a search shows them)
     if mode=="active" {
         let keep=|title:&str,proj:&str| query.is_empty() || fuzzy_hit(title,&query) || fuzzy_hit(proj,&query);
@@ -1002,6 +1048,9 @@ pub fn recent_unified(st: &State,far: &[(String,&State)],un: &Unified,p: &Value)
         shown["bot"]=b;
     }
     if room_page.is_object() { shown["bot"]=room_page.clone();
+        // a room's or a linked machine's bot page has no thread: the rail's entries that need one fold (present/rail.rs), for every client alike
+        if matches!(room_page["kind"].as_str(), Some("room" | "remote")) { let term=super::rail::terminal(p.get("hubInfo").unwrap_or(&Value::Null),&format!("room:{}",text(&room_page,"id")));
+            if let Some(rail)=shown.pointer_mut("/thread/viewer/rail") { super::rail::room(rail,room_page["swarm"].is_object(),&term); } }
         // a swarm's page: its add-member picker (present/swarmform.rs), from the composer's model lists
         if room_page["swarm"].is_object() { let agents=super::keys::picker_agents_of(p["hubInfo"]["models"].as_str()).1;
             if let Some(a)=super::swarmform::add_block(&session,&room_page["swarm"],&agents) { shown["bot"]["swarm"]["add"]=a; } } }
@@ -1012,10 +1061,12 @@ pub fn recent_unified(st: &State,far: &[(String,&State)],un: &Unified,p: &Value)
     // a 0.14 home coming across: over everything, setup included (import014)
     let mi=p.get("importV014").filter(|v| v.is_object()).map(|v| json!({"import.v014": v.to_string()})).unwrap_or(Value::Null);
     if let Some(m)=super::onboard::import_overlay(st,&session,&mi) { shown["migrate"]=m; }
+    let window=if thread.is_empty() { json!({"contextMessages":[],"messageIds":[],"historyUnits":[],"partial":[],"ids":[],"anchor":{"id":"","offset":0},"older":"","olderNext":"","hasMore":false,"remaining":0,"newer":0,"total":0}) } else { p["window"].clone() };
+    if p["noOverlay"] == json!(true) {
+        return Some(json!({"remoteReady":true,"shown":shown,"session":session,"cmds":cmds,"window":window,"local":ns.local()}));
+    }
     let mut overlay=shown.clone();
     for project in overlay["projects"].as_array_mut().unwrap() { project.as_object_mut().unwrap().remove("machine"); }
-    let window=json!({"contextMessages":[],"messageIds":[],"historyUnits":[],"partial":[],"ids":[],"anchor":{"id":"","offset":0},"older":"","olderNext":"","hasMore":false,"remaining":0,"newer":0,"total":0});
-    let window=if thread.is_empty() { window }else{p["window"].clone()};
     Some(json!({"remoteReady":true,"shown":shown,"session":session,"cmds":cmds,"overlay":{"j":overlay,"key":hub,"name":hub.split(':').next().unwrap_or("")},"window":window,"local":ns.local()}))
 }
 
@@ -1062,7 +1113,7 @@ mod tests {
             // and a red row's want word (sidebar::want), drawn where its age goes
             for k in ["threads","settled","snoozed","archived"] { for r in o.get_mut(k).and_then(|v| v.as_array_mut()).into_iter().flatten() { if let Some(r)=r.as_object_mut() { r.remove("want"); } } } } } }
         // approved additions: the sidebar's sections, Ctrl+K's list, the groups a project moves to, a project's page (present/sections.rs), the Browser's start page (settings/browser_start.rs), the Settings pages for Ctrl+K (present/settings.rs `palette_pages`), which 0.14 has none of
-        for path in ["/shown","/overlay/j"] { if let Some(o)=actual.pointer_mut(path).and_then(|v|v.as_object_mut()) { for k in ["sections","jump","groupsTo","projectPage","mouse","browserStart","settingsPages"] { o.remove(k); } } }
+        for path in ["/shown","/overlay/j"] { if let Some(o)=actual.pointer_mut(path).and_then(|v|v.as_object_mut()) { for k in ["sections","sideTabs","jump","groupsTo","projectPage","mouse","browserStart","settingsPages"] { o.remove(k); } } }
         let mut shown=expected["shown"].clone(); retain_root(&mut shown,OMITTED);
         assert_eq!(actual["shown"],shown,"retained GPUI shown fields differ (no value normalisations)");
         let mut overlay=expected["overlay"].clone(); retain_root(&mut overlay["j"],OVERLAY_OMITTED);
@@ -1213,6 +1264,24 @@ mod state_tests {
         // a backplane://file link is the same as its path
         let mut q=params(); q["target"]=json!({"kind":"thread","id":"to"}); q["action"]=json!("link-open"); q["value"]=json!("backplane://file/pa/boards/main/main.kicad_pcb");
         let v=recent_unified(&st,&[],&un,&q).unwrap(); assert_eq!(v["nextTarget"]["id"],"ta"); assert_eq!(v["session"]["drafts"]["@view:ta"],"board");
+        // from a bot screen (even when session["sel"] previously held "ta"): clicking an absolute project file switches target to the owning thread
+        event(&mut st,json!({"$":"ThreadCreated","id":"tb","project":"","title":"Bub","env":"local","branch":"","worktree":"/home/user/.backplane/bots/b1","provider":"claude","model":"","at":7}));
+        event(&mut st,json!({"$":"BotSet","id":"b1","name":"Bub","thread":"tb","look":0,"persona":"","at":8}));
+        let mut q=params();
+        q["target"]=json!({"kind":"bot","id":"b1"});
+        q["botPage"]=json!({"chat":"tb"});
+        q["session"]=json!({"sel":"ta","open":{},"drafts":{}});
+        q["action"]=json!("link-file");
+        q["value"]=json!(format!("file://{amp}/boards/main/main.kicad_pcb"));
+        let v=recent_unified(&st,&[],&un,&q).unwrap();
+        assert_eq!(v["nextTarget"],json!({"kind":"thread","id":"ta"}),"{v}");
+        assert_eq!(v["session"]["drafts"]["@view:ta"],"board");
+        // relative path from a bot screen does not resolve against stale session["sel"]
+        let mut q_rel=params();
+        q_rel["target"]=json!({"kind":"bot","id":"b1"});
+        q_rel["botPage"]=json!({"chat":"tb"});
+        q_rel["session"]=json!({"sel":"ta","open":{},"drafts":{}});
+        assert!(matches!(link_file_of(&st,&q_rel,"boards/main/main.kicad_pcb"),LinkFile::Note("That link does not open here.")));
         let _=std::fs::remove_dir_all(&d);
     }
     #[test] fn one_repository_on_two_machines_is_one_project() {
