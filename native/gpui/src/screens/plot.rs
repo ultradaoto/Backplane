@@ -372,9 +372,11 @@ impl View {
     /// Plot micrometres to viewport pixels (y down, as the board's y does).
     pub fn to_px(&self, x: f32, y: f32, w: f32, h: f32) -> (f32, f32) { (w / 2. + (x - self.cx) * self.scale, h / 2. + (y - self.cy) * self.scale) }
     pub fn to_plot(&self, px: f32, py: f32, w: f32, h: f32) -> (f32, f32) { (self.cx + (px - w / 2.) / self.scale, self.cy + (py - h / 2.) / self.scale) }
-    /// Zoom by `factor` keeping the plot point under the pointer fixed; bounded to 1/60 .. 20 of the fitted scale.
+    /// Maximum zoom-in multiple over the whole-board fitted scale (80x allows inspecting 0.1 mm BGA escape traces and via annular rings cleanly).
+    pub const MAX_ZOOM: f32 = 80.;
+    /// Zoom by `factor` keeping the plot point under the pointer fixed; bounded to 1/60 .. MAX_ZOOM (80x) of the fitted scale.
     pub fn zoom(&self, factor: f32, px: f32, py: f32, w: f32, h: f32, fitted: f32) -> View {
-        let scale = (self.scale * factor).clamp(fitted / 60., fitted * 20.);
+        let scale = (self.scale * factor).clamp(fitted / 60., fitted * Self::MAX_ZOOM);
         let (x, y) = self.to_plot(px, py, w, h);
         View { cx: x - (px - w / 2.) / scale, cy: y - (py - h / 2.) / scale, scale }
     }
@@ -541,7 +543,9 @@ mod tests {
         let z = v.zoom(2., 100., 80., 940., 500., v.scale);
         let (x2, y2) = z.to_plot(100., 80., 940., 500.);
         assert!((x - x2).abs() < 1e-2 && (y - y2).abs() < 1e-2);
-        assert!(v.zoom(1e9, 0., 0., 940., 500., v.scale).scale <= v.scale * 20.001); assert!(v.zoom(1e-9, 0., 0., 940., 500., v.scale).scale >= v.scale / 60.001);
+        assert!(v.zoom(1e9, 0., 0., 940., 500., v.scale).scale <= v.scale * (View::MAX_ZOOM + 0.001));
+        assert!(v.zoom(1e9, 0., 0., 940., 500., v.scale).scale >= v.scale * (View::MAX_ZOOM - 0.001));
+        assert!(v.zoom(1e-9, 0., 0., 940., 500., v.scale).scale >= v.scale / 60.001);
         let p = v.pan(10., 0.); assert!(p.cx < v.cx);
     }
 
