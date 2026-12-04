@@ -3,7 +3,26 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
 mock.module("virtual:i18n", () => ({ CATALOGS: {} }));
-const { statusPillOf, isSwarmVisibleUnderProject, moveTargets, homeBannerState, CHATS, SIDEBAR_CACHE_KEY, loadSidebarCache, saveSidebarCache, clearSidebarCache } = await import("../src/sidebar");
+const {
+  statusPillOf,
+  isSwarmVisibleUnderProject,
+  moveTargets,
+  homeBannerState,
+  inboxMetaParts,
+  agendaMetaText,
+  sectionTabOf,
+  deriveSideTabs,
+  botMoodWord,
+  botEffectiveMood,
+  botNeedsAttention,
+  crewDockSummary,
+  crewTopPlan,
+  CHATS,
+  SIDEBAR_CACHE_KEY,
+  loadSidebarCache,
+  saveSidebarCache,
+  clearSidebarCache,
+} = await import("../src/sidebar");
 
 const root = join(import.meta.dir, "..");
 const sidebarSrc = readFileSync(join(root, "src/sidebar.ts"), "utf8");
@@ -37,10 +56,70 @@ describe("SidebarView Crew / Inbox / Bench + Status Pills + Snooze", () => {
     expect(got.map((p) => p.id)).toEqual(["p1", "p2"]);
   });
 
-  test("Crew band is mounted outside scrollable list and never appended after projects", () => {
-    expect(sidebarSrc).toContain('this.crewEl.className = "bp-crew-band bp-hidden"');
-    expect(sidebarSrc).toContain("this.el.append(hostRow, head, this.homeBanner, this.crewEl, this.listEl, footer)");
+  test("The crew lives in the top bar (not the sidebar's foot) and tabs sit directly under search", () => {
+    expect(sidebarSrc).toContain('this.crewEl.className = "bp-crew-top bp-hidden"');
+    expect(sidebarSrc).toContain("this.el.append(hostRow, head, this.tabsEl, this.homeBanner, this.listEl, footer)");
+    expect(sidebarSrc).not.toContain("bp-crew-dock");
     expect(sidebarSrc).not.toContain("bp-bots-group");
+    // app.ts hands SidebarView the top bar's slot, first in the right group, and can unfold the sidebar for "Crew ›"
+    expect(appSrc).toContain("topRight.append(crewHost, impBtn, cmdBox, settingsBtn)");
+    expect(appSrc).toContain("}, crewHost);");
+    expect(appSrc).toContain("onShowSidebar:");
+  });
+
+  test("The top bar's crew pill shows whoever asks, then whoever works, and counts the rest (GPUI crewbar.rs top_plan)", () => {
+    expect(crewTopPlan([])).toEqual({ faces: [], more: 0, hiddenAsks: false });
+    expect(crewTopPlan(["idle", "work"])).toEqual({ faces: [1, 0], more: 0, hiddenAsks: false });
+    expect(crewTopPlan(["idle", "sleep", "wait", "work", "idle", "idle"])).toEqual({ faces: [2, 3, 0], more: 3, hiddenAsks: false });
+    expect(crewTopPlan(["wait", "error", "wait", "wait", "idle"])).toEqual({ faces: [0, 1, 2], more: 2, hiddenAsks: true });
+    expect(crewTopPlan(["wait", "idle"], 1)).toEqual({ faces: [0], more: 1, hiddenAsks: false });
+  });
+
+  test("Mode tabs (Focus | Projects | Crew), sectionTabOf, and worded crew dock summary work cleanly", () => {
+    expect(sectionTabOf({ id: "needs" })).toBe("focus");
+    expect(sectionTabOf({ id: "running" })).toBe("focus");
+    expect(sectionTabOf({ id: "waiting" })).toBe("focus");
+    expect(sectionTabOf({ id: "recent" })).toBe("focus");
+    expect(sectionTabOf({ id: "agenda" })).toBe("focus");
+    expect(sectionTabOf({ id: "stale" })).toBe("focus");
+    expect(sectionTabOf({ id: "bub" })).toBe("");
+    expect(sectionTabOf({ id: "pinned" })).toBe("projects");
+    expect(sectionTabOf({ id: "active" })).toBe("projects");
+    expect(sectionTabOf({ id: "custom", tab: "focus" })).toBe("focus");
+
+    const derived = deriveSideTabs(
+      [
+        { id: "needs", kind: "threads", title: "Needs you", count: 7, rows: [] },
+        { id: "running", kind: "threads", title: "Running", count: 4, rows: [] },
+        { id: "active", kind: "projects", title: "Recent", count: 10, rows: [] },
+        { id: "all", kind: "projects", title: "All projects", count: 31, rows: [] },
+      ],
+      [
+        { id: "b0", name: "Bub", thread: "t0", uber: true, mood: "sleep" },
+        { id: "b1", name: "ada", thread: "t1", mood: "wait" },
+        { id: "b2", name: "mochi", thread: "t2", mood: "idle" },
+      ],
+    );
+    expect(derived).toEqual([
+      { id: "focus", title: "Focus", count: 7, tone: "bad" },
+      { id: "projects", title: "Projects", count: 41, tone: "" },
+      { id: "crew", title: "Crew", count: 1, tone: "bad" },
+    ]);
+
+    expect(botMoodWord("wait")).toEqual({ word: "asks", tone: "bad" });
+    expect(botMoodWord("work")).toEqual({ word: "working", tone: "run" });
+    expect(botMoodWord("sleep")).toEqual({ word: "asleep", tone: "dim" });
+    expect(crewDockSummary([
+      { id: "b0", name: "Bub", thread: "t0", uber: true, mood: "sleep" },
+      { id: "b1", name: "ada", thread: "t1", mood: "wait" },
+      { id: "b2", name: "mochi", thread: "t2", mood: "idle" },
+    ])).toEqual({ text: "ada asks", tone: "bad" });
+    expect(crewDockSummary([
+      { id: "b0", name: "Bub", thread: "t0", uber: true, mood: "sleep" },
+      { id: "b1", name: "ada", thread: "t1", mood: "idle" },
+      { id: "b2", name: "mochi", thread: "t2", mood: "idle" },
+      { id: "b3", name: "pcb-cat", thread: "t3", mood: "idle" },
+    ])).toEqual({ text: "+3 bots", tone: "dim" });
   });
 
   test("Supports Running + foldable Snoozed sections, hover Snooze/Wake/Settle, and hardware icons", () => {
@@ -82,18 +161,18 @@ describe("SidebarView Crew / Inbox / Bench + Status Pills + Snooze", () => {
     expect(homeBannerState({
       kind: "peer", id: "m2", name: "boat", online: true, queuedCount: 0, canMoveHere: false,
       moving: { to: "boat", state: "moving", step: "copying" },
-    })).toEqual({ text: "Moving home to boat: copying", isError: false, dismissible: false });
+    })).toEqual({ text: "Moving Uberbot to boat: copying", isError: false, dismissible: false });
     expect(homeBannerState({
       kind: "peer", id: "m2", name: "boat", online: true, queuedCount: 0, canMoveHere: true,
       moving: { to: "boat", state: "failed", note: "that machine is away" },
-    })).toEqual({ text: "Home move failed: that machine is away", isError: true, dismissible: true });
+    })).toEqual({ text: "Uberbot did not move: that machine is away", isError: true, dismissible: true });
     expect(homeBannerState({
       kind: "peer", id: "m2", name: "boat", online: true, queuedCount: 0, canMoveHere: true,
       moving: { to: "boat", state: "failed" },
-    })).toEqual({ text: "Home move failed", isError: true, dismissible: true });
+    })).toEqual({ text: "Uberbot did not move", isError: true, dismissible: true });
     expect(homeBannerState({
       kind: "peer", id: "m2", name: "boat", online: false, queuedCount: 2, canMoveHere: false,
-    })).toEqual({ text: "Home (boat) is away · 2 queued", isError: false, dismissible: false });
+    })).toEqual({ text: "Uberbot is on boat, which does not answer · 2 queued", isError: false, dismissible: false });
     expect(sidebarSrc).toContain('"home-move-dismiss"');
     expect(sidebarSrc).toContain("this.cb.onDismissHomeMove?.()");
     expect(appSrc).toContain('"home.move.dismiss"');
@@ -131,5 +210,54 @@ describe("SidebarView Crew / Inbox / Bench + Status Pills + Snooze", () => {
     expect(loadSidebarCache(storage)).toBeNull();
     expect(appSrc).toContain("loadSidebarCache(");
     expect(appSrc).toContain("clearSidebarCache(");
+  });
+
+  test("Rich Inbox rows render detail, refs, checks, next, model/swarm meta, and agenda sections", () => {
+    expect(inboxMetaParts({ id: "t1", title: "Fix USB", project: "Mainboard", model: "claude-sonnet-4" }))
+      .toEqual(["Mainboard", "claude-sonnet-4"]);
+    expect(inboxMetaParts({ id: "s1", title: "Inbox Swarm", kind: "swarm", project: "Backplane", members: 4, working: 2 }))
+      .toEqual(["Backplane", "2/4"]);
+    expect(inboxMetaParts({ id: "c1", title: "Quick chat", chat: true, project: "Chats" }))
+      .toEqual([]);
+    expect(agendaMetaText({ id: "r1", kind: "reminder", title: "Check quote", status: "upcoming", project: "Mainboard" }))
+      .toEqual("upcoming · Mainboard");
+    expect(agendaMetaText({ id: "k1", kind: "task", title: "Verify thermal", status: "open" }))
+      .toEqual("open");
+
+    expect(sidebarSrc).toContain("bp-inbox-detail");
+    expect(sidebarSrc).toContain("bp-focus-proj-badge");
+    expect(sidebarSrc).toContain("bp-proj-link");
+    expect(sidebarSrc).not.toContain("bp-inbox-checks");
+    expect(sidebarSrc).toContain("bp-inbox-ref");
+    expect(sidebarSrc).toContain("bp-inbox-next");
+    expect(sidebarSrc).toContain('sec.kind === "agenda"');
+    expect(sidebarSrc).toContain("renderAgendaRow");
+    expect(shellCss).toContain(".bp-inbox-detail");
+    expect(shellCss).toContain(".bp-agenda-row");
+  });
+
+  test("Top-bar crew switcher and gentle needs-you cat bounce respect attention state and reduced motion", () => {
+    const lifecycleCss = readFileSync(join(root, "src/sidebar-lifecycle.css"), "utf8");
+    expect(botNeedsAttention({ thread: "t1", mood: "wait" })).toBe(true);
+    expect(botNeedsAttention({ thread: "t1", mood: "error" })).toBe(true);
+    expect(botNeedsAttention({ thread: "t1", mood: "work" })).toBe(false);
+    expect(botNeedsAttention({ thread: "t1", mood: "idle" })).toBe(false);
+    expect(botNeedsAttention({ thread: "t1", mood: "sleep" })).toBe(false);
+
+    // Derives attention from matching thread waiting/failed or hub needs section
+    expect(botNeedsAttention({ thread: "t2" }, [{ id: "t2", project: "", title: "Bub", state: "idle", updatedAt: 1, waiting: 1 }])).toBe(true);
+    expect(botNeedsAttention({ thread: "t2" }, [{ id: "t2", project: "", title: "Bub", state: "failed", updatedAt: 1 }])).toBe(true);
+    expect(botNeedsAttention({ thread: "t2" }, [{ id: "t2", project: "", title: "Bub", state: "working", updatedAt: 1 }])).toBe(false);
+    expect(botEffectiveMood({ thread: "t2" }, [{ id: "t2", project: "", title: "Bub", state: "working", updatedAt: 1 }])).toBe("work");
+    expect(botNeedsAttention({ thread: "t3", mood: "idle" }, [], [{ id: "needs", kind: "threads", title: "Needs you", rows: [{ id: "t3", title: "Bub" }] }])).toBe(true);
+
+    // Pill toggle & switcher + reduced-motion bounce guard
+    expect(sidebarSrc).toContain('data-testid", "crew-pill-toggle"');
+    expect(sidebarSrc).toContain('data-testid", "crew-pop"');
+    expect(sidebarSrc).toContain("bp-cat-bounce");
+    expect(lifecycleCss).toContain("@keyframes bp-cat-needs-bounce");
+    expect(lifecycleCss).toContain(".bp-crew-pop {");
+    expect(lifecycleCss).not.toContain(".bp-crew-dock");
+    expect(lifecycleCss).toContain("@media (prefers-reduced-motion: reduce)");
   });
 });
