@@ -16,7 +16,9 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
@@ -59,11 +61,13 @@ import org.json.JSONObject
 @Composable
 fun ActionSheet(title: String, actions: List<Pair<String, () -> Unit>>, close: () -> Unit) {
     Dialog(onDismissRequest = close) {
-        Column(Modifier.fillMaxWidth().clip(dShapeDialog).background(dcs.surfaceVariant).border(BorderStroke(1.dp, dcs.outlineVariant), dShapeDialog).testTag("sheet")) {
+        Column(Modifier.fillMaxWidth().clip(dShapeDialog).background(dcs.surfaceVariant).border(BorderStroke(1.dp, dcs.outlineVariant), dShapeDialog).verticalScroll(rememberScrollState()).testTag("sheet")) {
             DText(title.ifEmpty { Msg.thread_new }, dcs.onSurfaceVariant, 13, Modifier.padding(12.dp), lines = 4)
             DLine()
             actions.forEach { (label, run) ->
-                Text(Tr.t(label), Modifier.fillMaxWidth().clickable { close(); run() }.padding(14.dp).testTag("sheet.$label"), color = if (label.startsWith("Delete") || label.startsWith("Remove")) dcs.error else dcs.onSurface, fontFamily = BpUi, fontSize = 15.sp)
+                Box(Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable { close(); run() }.padding(horizontal = 14.dp, vertical = 12.dp).testTag("sheet.$label"), contentAlignment = Alignment.CenterStart) {
+                    Text(Tr.t(label), color = if (label.startsWith("Delete") || label.startsWith("Remove")) dcs.error else dcs.onSurface, fontFamily = BpUi, fontSize = 15.sp)
+                }
                 DLine()
             }
         }
@@ -320,16 +324,25 @@ fun RoomScreen(room: DataClient.Room, back: () -> Unit) {
 }
 
 @Composable
+@OptIn(ExperimentalFoundationApi::class)
 private fun RoomBody(room: DataClient.Room, back: () -> Unit, chatTerm: ChatTerm?) {
     val scope = rememberCoroutineScope()
     var posts by remember { mutableStateOf<List<DataClient.Post>>(emptyList()) }
     var draft by remember { mutableStateOf("") }
     suspend fun load() { posts = runCatching { DataClient.roomPosts(room.id) }.getOrDefault(posts) }
     LaunchedEffect(room.id) { while (true) { load(); kotlinx.coroutines.delay(2500) } }
+    // Delete post (feature `delete`): a long-press on the person's or a bot's post, asked first; the hub's `room.post.removed` reads the posts again
+    LaunchedEffect(DataClient.roomPostsMoved) { if (DataClient.roomPostsMoved > 0) load() }
+    var deleting by remember { mutableStateOf<DataClient.Post?>(null) }
+    deleting?.let { p -> AlertDialog(shape = dShapeDialog, onDismissRequest = { deleting = null }, title = { Text(Msg.room_post_delete_ask) }, text = { Text(Msg.thread_msg_delete_note, fontSize = 13.sp) },
+        confirmButton = { TextButton({ deleting = null; scope.launch { DataClient.roomPostDelete(room.id, p.id); load() } }, Modifier.testTag("room.post.delete.yes")) { Text(Msg.common_delete, color = dcs.error) } },
+        dismissButton = { TextButton({ deleting = null }) { Text(Msg.common_cancel) } }) }
+    val canDel = DataClient.has("delete")
     Column(Modifier.fillMaxSize()) {
         DBar("#${room.name}", back) { ChatTermButton(chatTerm) }
         LazyColumn(Modifier.weight(1f).fillMaxWidth().testTag("room.list"), contentPadding = PaddingValues(vertical = 8.dp)) {
-            items(posts.size) { i -> val p = posts[i]; Column(Modifier.padding(horizontal = 12.dp, vertical = 5.dp)) { DMono(p.from.ifEmpty { Msg.android_you }, dcs.primary, 11, bold = true); MdText(p.text, copy = CopyLookup.of(p.copy, DataClient.has("copy"))) } }
+            items(posts.size) { i -> val p = posts[i]; val press = if (canDel && MessageDelete.post(room.id, p.id, p.from)) Modifier.combinedClickable(onClick = {}, onLongClick = { deleting = p }) else Modifier
+                Column(Modifier.fillMaxWidth().then(press).padding(horizontal = 12.dp, vertical = 5.dp).testTag("room.post.row")) { DMono(p.from.ifEmpty { Msg.android_you }, dcs.primary, 11, bold = true); MdText(p.text, copy = CopyLookup.of(p.copy, DataClient.has("copy")), allowRelativePaths = false) } }
         }
         DLine()
         Row(Modifier.fillMaxWidth().padding(8.dp), verticalAlignment = Alignment.Bottom) {
