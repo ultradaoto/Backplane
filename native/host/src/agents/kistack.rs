@@ -7,7 +7,7 @@
 //! personal one. `BACKPLANE_KISTACK` (a folder of the same shape) replaces it for a developer trying another KiStack.
 use std::path::{Path, PathBuf};
 
-include!(concat!(env!("OUT_DIR"), "/kistack_files.rs"));
+pub use bp_bundled::kistack::{FILES, REV, TREE};
 
 /// Backplane's own manifest (scripts/kistack.py MANIFEST): never the repository's, whose hooks would run in every Claude.
 pub const MANIFEST: &str = "{\"name\":\"kistack\",\"description\":\"KiStack KiCad skills by American Embedded\"}\n";
@@ -67,6 +67,7 @@ mod tests {
     fn tmp(n: &str) -> crate::plat::tmp::TempDir { crate::plat::tmp::dir(&format!("kistack-{n}")) }
 
     #[test] fn the_compiled_copy_is_the_pinned_tree() {
+        assert!(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/kistack").is_dir());
         assert_eq!(tree_of(FILES), TREE, "deploy/kistack is not the tree deploy/kistack.lock pins (scripts/kistack.py verify)");
         assert!(FILES.iter().any(|(r, _, _)| *r == "skills/schematic/SKILL.md") && FILES.iter().any(|(r, _, _)| *r == "LICENSE"));
     }
@@ -113,6 +114,15 @@ mod tests {
             assert!(picked.kistack && picked.path.replace('\\', "/").contains("hub/kistack/skills/schematic/SKILL.md"), "{prov} picked {}", picked.path);
         }
         assert!(crate::agents::skills::prepare("$kicad-schematic draw it", &ss, "codex", false).replace('\\', "/").contains("hub/kistack/skills/schematic/SKILL.md"), "Codex is told the pinned KiStack file");
+        // a home reached through a link (macOS /var, a linked /home) is still the home: its copy stays the person's, under the pinned one
+        #[cfg(unix)] {
+            let link = h.join("linked-home"); std::os::unix::fs::symlink(&home, &link).unwrap();
+            let env = crate::agents::skills::Env { home: link.to_string_lossy().into(), hub_home: h.join("hub"), kistack: env.kistack.clone(), codex_home: None };
+            let ss = crate::agents::skills::scan_all(&env, &link.to_string_lossy());
+            let f = crate::agents::skills::lookup(&ss, "kicad-schematic").expect("listed");
+            assert_eq!((f.group.as_str(), f.kind, f.kistack), ("Backplane", crate::agents::skills::Kind::Hub, true), "a linked home is no project");
+            assert!(ss.iter().all(|f| f.group != "Agents · project"), "the home's skills are the person's, not a project's");
+        }
         // a project-scoped override still wins over pinned KiStack when cwd is inside that project
         let proj = h.join("proj"); let ovr = proj.join(".backplane/skills/schematic/SKILL.md");
         std::fs::create_dir_all(ovr.parent().unwrap()).unwrap();
