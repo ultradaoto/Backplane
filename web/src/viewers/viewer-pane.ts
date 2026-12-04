@@ -3,8 +3,9 @@
 // Panel-C header: `page · file`, Layers, Fit, Follow agent, Close. No KiCad toggle, no Split pane, no compare kinds.
 // Shared empty/loading/error states honor the hub's `retryable` flag and send `force: true` on Retry.
 
-import { onLocaleChange, t } from "../i18n";
+import { onLocaleChange, t, trs } from "../i18n";
 import type { ViewerHostApi } from "../app";
+import type { RailEntry } from "../rail";
 import { decodeCbor, decodePlot2DFrame, isPlotFrame, type CborValue, type PlotChunk } from "./cbor";
 import { mountBrowserPane } from "./browser";
 import { mountDiffPane, mountFilesPane, mountReviewPane, type PaneHandle } from "./panes";
@@ -67,6 +68,8 @@ function pageHasBacking(page: string, has: RailHas): boolean {
       return has.board !== false;
     case "schematic":
       return has.schematic !== false;
+    case "split":
+      return has.board !== false && has.schematic !== false;
     case "mech":
       return has.mech !== false;
     case "gerbers":
@@ -74,6 +77,69 @@ function pageHasBacking(page: string, has: RailHas): boolean {
     default:
       return true;
   }
+}
+
+export interface SplitControlState {
+  active: boolean;
+  disabled: boolean;
+  label: string;
+  title: string;
+}
+
+/** Pure header state for the Split layout-toggle icon button (driven by the hub's `group == "layout"` rail row). */
+export interface GerbersControlState {
+  active: boolean;
+  label: string;
+  title: string;
+}
+
+/** Board-header Gerbers toggle state: shown on Board / Gerbers whenever fabrication Gerbers exist. */
+export function gerbersControlState(hasGerbers: boolean, activePage: string): GerbersControlState | null {
+  if (!hasGerbers && activePage !== "gerbers") return null;
+  if (activePage !== "board" && activePage !== "gerbers") return null;
+  const label = t("gpui.gerbers", "Gerbers");
+  return {
+    active: activePage === "gerbers",
+    label,
+    title: `${label} (G)`,
+  };
+}
+
+export function splitControlState(entry: RailEntry | undefined, activePage: string): SplitControlState | null {
+  if (!entry) return null;
+  if (activePage !== "board" && activePage !== "schematic" && activePage !== "3d" && activePage !== "split") {
+    return null;
+  }
+  const active = activePage === "split" || entry.state === "on";
+  const disabled = !active && entry.state === "disabled";
+  const label = trs(entry.label || "Split");
+  const why = entry.why ? trs(entry.why) : "";
+  const title = disabled
+    ? why || label
+    : entry.key
+      ? `${label} (${entry.key.toUpperCase()})`
+      : label;
+  return { active, disabled, label, title };
+}
+
+function makeSplitIcon(): SVGSVGElement {
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("width", "14");
+  svg.setAttribute("height", "14");
+  svg.setAttribute("fill", "none");
+  svg.setAttribute("stroke", "currentColor");
+  svg.setAttribute("stroke-width", "1.8");
+  svg.setAttribute("stroke-linecap", "square");
+  svg.setAttribute("stroke-linejoin", "miter");
+  svg.setAttribute("aria-hidden", "true");
+  for (const d of ["M3 3h18v18H3z", "M10 3v18"]) {
+    const p = document.createElementNS(ns, "path");
+    p.setAttribute("d", d);
+    svg.appendChild(p);
+  }
+  return svg;
 }
 
 function basename(path: string | undefined): string {
@@ -89,6 +155,7 @@ function pageLabel(page: string): string {
     case "schematic": return t("viewer.schematic", "Schematic");
     case "3d": return t("viewer.solid", "3D");
     case "gerbers": return t("gpui.gerbers", "Gerbers");
+    case "split": return t("gpui.split", "Split");
     case "mech": return t("viewer.mech", "Mech");
     case "files": return t("viewer.files", "Files");
     case "diff": return t("viewer.diff", "Diff");
@@ -127,7 +194,20 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
   const fileNameEl = document.createElement("span");
   fileNameEl.className = "bp-vh-file";
   fileNameEl.hidden = true;
-  titleWrap.append(pageNameEl, fileSepEl, fileNameEl);
+  const hostSepEl = document.createElement("span");
+  hostSepEl.className = "bp-vh-sep";
+  hostSepEl.textContent = "·";
+  hostSepEl.hidden = true;
+  const hostBtnEl = document.createElement("button");
+  hostBtnEl.type = "button";
+  hostBtnEl.className = "bp-vh-host";
+  hostBtnEl.setAttribute("data-testid", "viewer-host-thread");
+  hostBtnEl.hidden = true;
+  hostBtnEl.addEventListener("click", () => {
+    const info = api.getHostThread?.();
+    if (info?.id) api.onOpenThread?.(info.id);
+  });
+  titleWrap.append(pageNameEl, fileSepEl, fileNameEl, hostSepEl, hostBtnEl);
 
   const controlsEl = document.createElement("div");
   controlsEl.className = "bp-vh-actions";
@@ -188,7 +268,6 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
   let mechParts: string[] = [];
   let selectedMech = "";
   let selectedPath = "";
-  let selectedLine = 0;
   let filesTarget: { path?: string; line?: number } | undefined;
 
   // Follow agent state
@@ -292,7 +371,7 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
     }
     const msg = document.createElement("span");
     msg.className = "bp-sc-install-msg";
-    const sizeMb = Math.max(1, Math.round((scWebStatus.size || 158_127_721) / (1 << 20)));
+    const sizeMb = Math.max(1, Math.round((scWebStatus.size || 88_196_915) / (1 << 20)));
     if (scWebStatus.installing) {
       const doneMb = Math.round((scWebStatus.install?.done || 0) / (1 << 20));
       const step = doneMb > 0 ? `${doneMb}/${sizeMb} MB` : (scWebStatus.install?.note || "");
@@ -544,8 +623,9 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
     labelEl.textContent = active
       ? active.label || active.commit.slice(0, 7)
       : history.refs.length > 0
-      ? `Live (${history.refs.length} saved)`
-      : "Live";
+      ? `${history.refs.length} saved`
+      : "";
+    labelEl.hidden = !labelEl.textContent;
 
     left.append(prevBtn, playBtn, nextBtn, liveBtn, labelEl);
 
@@ -707,6 +787,15 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
     fileNameEl.hidden = !fname;
     fileNameEl.textContent = fname;
 
+    const hostInfo = api.getHostThread?.() ?? null;
+    const showHost = Boolean(hostInfo && hostInfo.id && hostInfo.title);
+    hostSepEl.hidden = !showHost;
+    hostBtnEl.hidden = !showHost;
+    if (showHost && hostInfo) {
+      hostBtnEl.textContent = hostInfo.title;
+      hostBtnEl.title = `${t("web.open.thread", "Open thread")}: ${hostInfo.title}`;
+    }
+
     controlsEl.replaceChildren();
 
     if (page === "mech" && mechParts.length > 1) {
@@ -824,6 +913,46 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
         renderHeader();
       });
       controlsEl.append(fsBtn);
+    }
+
+    const gerbersState = gerbersControlState(Boolean(filesInfo.hasGerbers), page);
+    if (gerbersState) {
+      const gBtn = document.createElement("button");
+      gBtn.type = "button";
+      gBtn.className = "bp-v-btn" + (gerbersState.active ? " is-on" : "");
+      gBtn.textContent = gerbersState.label;
+      gBtn.title = gerbersState.title;
+      gBtn.setAttribute("aria-pressed", gerbersState.active ? "true" : "false");
+      gBtn.setAttribute("data-testid", "viewer-gerbers-btn");
+      gBtn.addEventListener("click", () => {
+        const next = page === "gerbers" ? "board" : "gerbers";
+        stopHistoryPlay();
+        history.goLive();
+        layerOwn = 0;
+        layerFocus = "";
+        layerPresent = 0;
+        lastLayers = null;
+        page = next;
+        void startWatch(false);
+      });
+      controlsEl.append(gBtn);
+    }
+
+    const splitState = api.toggleSplit ? splitControlState(api.getSplitEntry?.(), page) : null;
+    if (splitState) {
+      const splitBtn = document.createElement("button");
+      splitBtn.type = "button";
+      splitBtn.className = "bp-v-btn bp-v-icon" + (splitState.active ? " is-on" : "");
+      splitBtn.disabled = splitState.disabled;
+      splitBtn.title = splitState.title;
+      splitBtn.setAttribute("aria-label", splitState.label);
+      splitBtn.setAttribute("aria-pressed", splitState.active ? "true" : "false");
+      splitBtn.setAttribute("data-testid", "viewer-split-btn");
+      splitBtn.appendChild(makeSplitIcon());
+      if (!splitState.disabled) {
+        splitBtn.addEventListener("click", () => api.toggleSplit?.());
+      }
+      controlsEl.append(splitBtn);
     }
 
     const closeBtn = document.createElement("button");
@@ -1104,7 +1233,6 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
           (kind, relPath) => {
             page = kind;
             selectedPath = relPath;
-            selectedLine = 0;
             if (kind === "mech") selectedMech = relPath;
             void startWatch(false);
           },
@@ -1475,7 +1603,6 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
       // Rule (3): switching pages sends the destination page's viewer.watch directly (no separate stop first).
       page = kind;
       selectedPath = target?.path ?? "";
-      selectedLine = target?.line ?? 0;
       filesTarget = kind === "files" && target?.path ? { path: target.path, line: target.line } : undefined;
       if (kind === "mech" && selectedPath) selectedMech = selectedPath;
       void startWatch(false);
@@ -1508,7 +1635,6 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
       }
       page = "";
       selectedPath = "";
-      selectedLine = 0;
       filesTarget = undefined;
       activeKeys.clear();
       clearStage();
