@@ -1882,6 +1882,60 @@ pub async fn open_hidden(gui: &GuiRoute, kind: &str, doc: &str) -> Result<(), St
     if r["ok"] != true { return Err(format!("the editor's KiCad did not open it: {}", r["error"].as_str().unwrap_or(""))) }
     Ok(())
 }
+/// How long an agent's command waits for the person's KiCad to open a document for it: inside `kicad_edit`'s per-step IPC bound (45 s).
+pub const AGENT_OPEN_WAIT: Duration = Duration::from_secs(40);
+/// An agent's command on a document that the person's KiCad, which has the project, has not opened (only the board editor open, and the
+/// agent edits the schematic): Backplane opens that editor itself, never the person. Out of sight where the runtime can (`open_hidden`, as
+/// the BOM edit does: the frame the person sees is not switched), else as the editor's own tab would (`show_for`: the desktop KiCad's
+/// action, or the fork's frame). Then it waits, up to `wait`, until KiCad's IPC reports the document. Ok(the document's specifier).
+pub async fn open_for_agent(gui: &GuiRoute, path: &str, wait: Duration) -> Result<Value, String> {
+    let (kind, doc_kind) = if path.ends_with(".kicad_pcb") { ("PCB", "DOCTYPE_PCB") } else if path.ends_with(".kicad_sch") { ("SCH", "DOCTYPE_SCHEMATIC") }
+        else { return Err(format!("{path} is not a board or a schematic")) };
+    let doc = super::canonical::route(path);
+    let open_doc = || async { let r = gui_call(gui, "kiapi.common.commands.GetOpenDocuments", json!({"type": doc_kind})).await;
+        if r["ok"] == true { r["message"]["documents"].get(0).cloned() } else { None } };
+    if let Some(d) = open_doc().await { return Ok(d) }
+    let hidden = gui.mode == "fork" && !gui.desc.is_empty() && proto::load(&gui.desc).has_field("kiapi.backplane.embed.ShowFrame", "prewarm");
+    if hidden { open_hidden(gui, kind, &doc).await? } else {
+        if !Path::new(&doc).is_file() { return Err(format!("{doc} does not exist: KiCad was not asked to open it")) }
+        show_for(&gui.pro, kind, "").await?;
+    }
+    let until = tokio::time::Instant::now() + wait;
+    loop {
+        if let Some(d) = open_doc().await { return Ok(d) }
+        if tokio::time::Instant::now() >= until { break }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    Err(format!("the KiCad that has this project did not report {} open within {} s", Path::new(&doc).file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default(), wait.as_secs()))
+}
+/// Whether an agent's edit of `path` may go to the file (the project's headless KiCad beside the editor's, which then writes and saves it)
+/// when the editor's KiCad could not open it: refused (Some(why)) while that KiCad holds unsaved edits of a document of its kind (a
+/// schematic's sheets are one editor's), or another live KiCad has the file open. None: safe.
+pub fn file_edit_refused(pro: &str, path: &str) -> Option<String> {
+    let doc = super::canonical::route(path);
+    let name = Path::new(&doc).file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default();
+    let ext = Path::new(&doc).extension().map(|x| x.to_string_lossy().to_string()).unwrap_or_default();
+    if let Some(u) = unsaved_docs_for(pro).into_iter().find(|u| u.ends_with(&name) || (!ext.is_empty() && u.ends_with(&format!(".{ext}")))) {
+        return Some(format!("the KiCad that has this project holds unsaved edits of {u}: {name} was not changed in the file, which would lose them"))
+    }
+    match lock_verdict(&doc) {
+        v @ super::locks::Verdict::Foreign { .. } => Some(format!("{name} is open in {}: not changed", super::locks::holder_words(&v))),
+        _ => None,
+    }
+}
+/// What an agent's command on a document the person's KiCad has not opened is given (kicad_edit, kicad_ipc, kicad_sim): Ok(Some(the
+/// document)) once that KiCad opened it (`open_for_agent`); Ok(None) when it could not and `file_ok` (kicad_edit), the edit then going to the
+/// file (`file_edit_refused` says when it may not); else Err, in words for the agent that never send it to the person: Backplane opens
+/// documents itself.
+pub async fn agent_open(gui: &GuiRoute, path: &str, wait: Duration, file_ok: bool) -> Result<Option<Value>, String> {
+    let e = match open_for_agent(gui, path, wait).await { Ok(d) => return Ok(Some(d)), Err(e) => e };
+    let name = Path::new(path).file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default();
+    if !file_ok { return Err(format!("Backplane could not open {name} in the KiCad that has this project ({e}): nothing was done. Try the call again in a moment (Backplane opens the editor itself; kicad_edit makes the change in the file when KiCad cannot open it)")) }
+    match file_edit_refused(&gui.pro, path) {
+        Some(why) => Err(format!("Backplane could not open {name} in the KiCad that has this project ({e}), and {why}. Try the call again in a moment")),
+        None => Ok(None),
+    }
+}
 /// The same, as `client` (an agent's actor, `agent:<thread>`): the fork's co-editing attributes, groups and undoes its changes by it.
 /// The hub's commands that never change KiCad's selection: they do not make a later selection the hub's.
 const NEVER_SELECTS: &[&str] = &["SetAgentActivity", "SetHostMarkers", "RunChecks", "HideFrame", "AttachToParent", "Shutdown", "SaveDocument", "SetVisibleLayers", "SetActiveLayer"];
@@ -1951,8 +2005,11 @@ pub(crate) fn mock_gui_route_for_test(
     let handler = std::sync::Arc::new(handler);
     tokio::spawn(async move {
         while let Some(msg) = rx.recv().await {
-            if let Msg::Raw { ty, msg, reply, .. } = msg {
-                handler(ty, msg, reply);
+            match msg {
+                Msg::Raw { ty, msg, reply, .. } => handler(ty, msg, reply),
+                // a show (an editor opened for an agent): the handler sees `show:<frame>`, and the show is answered as done
+                Msg::Show { frame, reply, .. } => { let (t, _r) = oneshot::channel(); handler(format!("show:{frame}"), json!({}), t); let _ = reply.send(Ok(json!({}))); }
+                _ => {}
             }
         }
     });
@@ -2573,28 +2630,45 @@ impl Actor {
                 }
                 if snap.mode == "fork" {
                     let me = self.me.clone(); let cid = client;
+                    let seq = next_show(&snap.sock);
+                    // Register an early reply just like `show`: if AttachToParent or ShowFrame/HideFrame waits on a running
+                    // KiCad task (e.g. DRC), the client gets an immediate reply so it receives `task_wait` info updates
+                    // instead of stalling on "Starting KiCad…".
+                    early_replies().lock().unwrap().insert((snap.sock.clone(), seq), reply);
                     tokio::spawn(async move {
+                        let take = || early_replies().lock().unwrap().remove(&(snap.sock.clone(), seq));
                         let attach_holder = if container > 0 {
-                            let at = raw_on(&me, &snap.sock, &snap.desc, "kiapi.backplane.embed.AttachToParent",
-                                json!({"window": container, "toplevel": snap.toplevel, "scale": 1.0}), 15000).await;
+                            let at = raw_gated(&me, &snap.sock, &snap.desc, "kiapi.backplane.embed.AttachToParent",
+                                json!({"window": container, "toplevel": snap.toplevel, "scale": 1.0}), 15000, "", Some(seq)).await;
+                            if at["superseded"] == true {
+                                if let Some(r) = take() { let _ = r.send(Ok(snap.info_json())); }
+                                return;
+                            }
                             u64_of(&at["message"]["holder"])
                         } else {
                             0
                         };
-                        match switch_fork_frame(&me, &snap.sock, &snap.desc, &snap.active, "", "", false, false).await {
+                        match switch_fork_frame_n(&me, &snap.sock, &snap.desc, &snap.active, "", "", false, false, Some(seq)).await {
                             Ok(Some((holder, _, frames)))
                                 if !cfg!(windows) || container == 0 || container == prev_cont || frames.iter().any(|f| f.shown && f.xid > 0) =>
                             {
                                 let eff_holder = (holder > 0).then_some(holder).or_else(|| (attach_holder > 0).then_some(attach_holder));
-                                let _ = me.send(Msg::FramesUpdated { pro: snap.pro.clone(), gen: snap.gen, holder: eff_holder, frames, reply: Some((cid, reply)) });
+                                let reply = take().map(|r| (cid, r));
+                                let _ = me.send(Msg::FramesUpdated { pro: snap.pro.clone(), gen: snap.gen, holder: eff_holder, frames, reply });
+                            }
+                            Err(e) if e == SUPERSEDED => {
+                                if let Some(r) = take() { let _ = r.send(Ok(snap.info_json())); }
                             }
                             _ if cfg!(windows) && container > 0 && prev_cont > 0 && container != prev_cont => {
                                 // On Windows, if the previous client crashed and the OS destroyed `prev_cont` (tearing down `bp.8` `WS_CHILD` frames),
                                 // automatically restart the session into the new client's container.
-                                let _ = me.send(Msg::Restart { client: cid, pro: snap.pro.clone(), env, reply });
+                                if let Some(r) = take() {
+                                    let _ = me.send(Msg::Restart { client: cid, pro: snap.pro.clone(), env, reply: r });
+                                }
                             }
                             _ => {
-                                let _ = me.send(Msg::FramesUpdated { pro: snap.pro.clone(), gen: snap.gen, holder: None, frames: snap.frames.clone(), reply: Some((cid, reply)) });
+                                let reply = take().map(|r| (cid, r));
+                                let _ = me.send(Msg::FramesUpdated { pro: snap.pro.clone(), gen: snap.gen, holder: None, frames: snap.frames.clone(), reply });
                             }
                         }
                     });
@@ -2827,6 +2901,16 @@ impl Actor {
                         return;
                     }
                 }
+                // On remount with a live container (e.g. a Windows frame parked/unparented after a DRC-gated hide or container swap),
+                // re-assert AttachToParent under the same show sequence before hiding/re-showing the frame so it lands back inside the pane.
+                let remount_holder = if remount && snap.container > 0 {
+                    let at = raw_gated(&me, &snap.sock, &snap.desc, "kiapi.backplane.embed.AttachToParent",
+                        json!({"window": snap.container, "toplevel": snap.toplevel, "scale": 1.0}), 15000, "", Some(seq)).await;
+                    if at["superseded"] == true { if let Some(r) = take() { let _ = r.send(Ok(snap.info_json())); } return; }
+                    u64_of(&at["message"]["holder"])
+                } else {
+                    0
+                };
                 let synced = match switch_fork_frame_n(&me, &snap.sock, &snap.desc, &snap.active, &doc, &item, remount, focus, Some(seq)).await {
                     Ok(v) => v,
                     Err(e) if e == SUPERSEDED => { if let Some(r) = take() { let _ = r.send(Ok(snap.info_json())); } return; }
@@ -2834,9 +2918,10 @@ impl Actor {
                 };
                 let reply = take().map(|r| (cid, r));
                 if let Some((holder, _, frames)) = synced {
-                    let _ = me.send(Msg::FramesUpdated { pro: snap.pro.clone(), gen: snap.gen, holder: (holder > 0).then_some(holder), frames, reply });
+                    let eff_holder = (holder > 0).then_some(holder).or_else(|| (remount_holder > 0).then_some(remount_holder));
+                    let _ = me.send(Msg::FramesUpdated { pro: snap.pro.clone(), gen: snap.gen, holder: eff_holder, frames, reply });
                 } else {
-                    let _ = me.send(Msg::FramesUpdated { pro: snap.pro.clone(), gen: snap.gen, holder: None, frames: snap.frames.clone(), reply });
+                    let _ = me.send(Msg::FramesUpdated { pro: snap.pro.clone(), gen: snap.gen, holder: (remount_holder > 0).then_some(remount_holder), frames: snap.frames.clone(), reply });
                 }
             });
         } else {
@@ -3385,16 +3470,18 @@ impl Actor {
                 if snap.mode == "fork" && (snap.container != spawn_container || snap.active != spawn_active) {
                     let me = self.me.clone();
                     let s2 = snap.clone();
+                    let seq = next_show(&s2.sock);
                     tokio::spawn(async move {
                         let attach_holder = if s2.container != spawn_container {
-                            let at = raw_on(&me, &s2.sock, &s2.desc, "kiapi.backplane.embed.AttachToParent",
-                                json!({"window": s2.container, "toplevel": if s2.container > 0 { s2.toplevel } else { 0 }, "scale": 1.0}), 15000).await;
+                            let at = raw_gated(&me, &s2.sock, &s2.desc, "kiapi.backplane.embed.AttachToParent",
+                                json!({"window": s2.container, "toplevel": if s2.container > 0 { s2.toplevel } else { 0 }, "scale": 1.0}), 15000, "", Some(seq)).await;
+                            if at["superseded"] == true { return; }
                             if s2.container > 0 { u64_of(&at["message"]["holder"]) } else { 0 }
                         } else {
                             0
                         };
                         if s2.container > 0 {
-                            if let Ok(Some((h, _, f))) = switch_fork_frame(&me, &s2.sock, &s2.desc, &s2.active, "", "", false, false).await {
+                            if let Ok(Some((h, _, f))) = switch_fork_frame_n(&me, &s2.sock, &s2.desc, &s2.active, "", "", false, false, Some(seq)).await {
                                 let eff_holder = (h > 0).then_some(h).or_else(|| (attach_holder > 0).then_some(attach_holder));
                                 let _ = me.send(Msg::FramesUpdated { pro: s2.pro, gen: s2.gen, holder: eff_holder, frames: f, reply: None });
                             }
@@ -3896,8 +3983,9 @@ async fn show_fork_frame_n(me: &mpsc::UnboundedSender<Msg>, sock: &str, desc: &s
     // layers; `doc` lists them a line each), which shows its frame; ShowFrame shows it again after
     if canon_frame(kind) == "GERBVIEW" && !doc.is_empty() {
         let files: Vec<&str> = doc.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
-        let o = raw_on(me, sock, desc, "kiapi.backplane.embed.OpenGerbers", json!({ "files": files, "show": true }), 60000).await;
+        let o = raw_gated(me, sock, desc, "kiapi.backplane.embed.OpenGerbers", json!({ "files": files, "show": true }), 60000, "", seq).await;
         if o["ok"].as_bool().unwrap_or(false) { return Ok(o) }
+        if o["superseded"] == true { return Err(SUPERSEDED.into()) }
         return Err(format!("OpenGerbers: {}", o["error"].as_str().unwrap_or("failed")));
     }
     let mut body = json!({ "kind": fk_of(kind), "focus": focus });
@@ -3986,7 +4074,8 @@ async fn switch_fork_frame_n(
         if gf0["ok"].as_bool().unwrap_or(false) {
             let (_, _, f0) = parse_get_frames(&gf0["message"]);
             for f in f0.into_iter().filter(|f| f.kind == target_kind && f.xid > 0) {
-                let _ = raw_on(me, sock, desc, "kiapi.backplane.embed.HideFrame", json!({ "window": f.xid }), 5000).await;
+                let hr = raw_gated(me, sock, desc, "kiapi.backplane.embed.HideFrame", json!({ "window": f.xid }), 5000, "", seq).await;
+                if hr["superseded"] == true { return Err(SUPERSEDED.into()) }
             }
         }
     }
@@ -4008,7 +4097,8 @@ async fn switch_fork_frame_n(
         .collect() };
     if !others.is_empty() {
         for win in others {
-            let _ = raw_gated(me, sock, desc, "kiapi.backplane.embed.HideFrame", json!({ "window": win }), 5000, "", seq).await;
+            let hr = raw_gated(me, sock, desc, "kiapi.backplane.embed.HideFrame", json!({ "window": win }), 5000, "", seq).await;
+            if hr["superseded"] == true { return Err(SUPERSEDED.into()) }
         }
         let gf2 = raw_on(me, sock, desc, "kiapi.backplane.embed.GetFrames", json!({}), 10000).await;
         if gf2["ok"].as_bool().unwrap_or(false) {
@@ -5199,6 +5289,57 @@ mod tests {
         routes().lock().unwrap().remove(&norm_pro_key(&pro));
         let _ = std::fs::remove_file(&link); let _ = std::fs::remove_dir_all(&real);
     }
+    /// Bug: with only the PCB Editor open in the person's KiCad, an agent's schematic edit was refused ("not open in the person's KiCad")
+    /// and the agent asked the person to open the Schematic tab. Backplane opens the editor itself, waits until IPC reports the
+    /// schematic, and the edit goes on; when it cannot be opened the edit goes to the file, unless KiCad holds unsaved edits of it.
+    #[tokio::test] async fn an_agent_edit_opens_the_schematic_the_persons_kicad_has_not_opened() {
+        use std::sync::{Arc, Mutex};
+        let dir = crate::plat::tmp::uncreated("agent-open"); std::fs::create_dir_all(&dir).unwrap();
+        let pro = format!("{}/board.kicad_pro", dir.display()); std::fs::write(&pro, "{}").unwrap();
+        let sch = format!("{}/power_usb_mcu.kicad_sch", dir.display()); std::fs::write(&sch, "(kicad_sch)").unwrap();
+        let doc = json!({"type": "DOCTYPE_SCHEMATIC", "project": {"name": "board", "path": dir.display().to_string()}});
+        // the stand-in KiCad: the board editor alone is open; a show of SCH opens the schematic after two more polls (`opens`)
+        let stand_in = |opens: bool| {
+            let seen = Arc::new(Mutex::new(Vec::<String>::new())); let polls = Arc::new(Mutex::new(None::<u32>));
+            let (s2, p2, d2) = (seen.clone(), polls.clone(), doc.clone());
+            let route = mock_gui_route_for_test(&pro, move |ty, _m, reply| {
+                let short = ty.rsplit('.').next().unwrap_or("").to_string(); s2.lock().unwrap().push(short.clone());
+                if short == "show:SCH" && opens { *p2.lock().unwrap() = Some(2) }
+                if short == "GetOpenDocuments" { let mut p = p2.lock().unwrap();
+                    let docs = match p.as_mut() { Some(0) => vec![d2.clone()], Some(n) => { *n -= 1; vec![] } None => vec![] };
+                    let _ = reply.send(json!({"ok": true, "message": {"documents": docs}})); }
+            });
+            routes().lock().unwrap().insert(norm_pro_key(&pro), route.clone());
+            (route, seen)
+        };
+        // opened by Backplane, then reported: the document, with no word for the person
+        let (route, seen) = stand_in(true);
+        let got = agent_open(&route, &sch, Duration::from_secs(5), true).await;
+        assert_eq!(got, Ok(Some(doc.clone())), "the schematic is opened for the agent and its edit goes on");
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen.first().map(String::as_str), Some("GetOpenDocuments"), "{seen:?}");
+        assert_eq!(seen.iter().filter(|s| *s == "show:SCH").count(), 1, "the schematic editor is opened once: {seen:?}");
+        assert_eq!(seen.last().map(String::as_str), Some("GetOpenDocuments"), "it waits until IPC reports the document: {seen:?}");
+        // it never opens: the edit goes to the file (nothing unsaved there)
+        let (route, _) = stand_in(false);
+        set_unsaved_docs_for_test(&pro, vec![]);
+        assert_eq!(agent_open(&route, &sch, Duration::from_millis(600), true).await, Ok(None), "the file edit, when KiCad cannot open it");
+        // ... but never over unsaved edits of a schematic there, and kicad_ipc/kicad_sim are told to try again: never to ask the person
+        set_unsaved_docs_for_test(&pro, vec!["power_usb_mcu.kicad_sch".into()]);
+        let e = agent_open(&route, &sch, Duration::from_millis(300), true).await.unwrap_err();
+        assert!(e.contains("unsaved edits of power_usb_mcu.kicad_sch") && e.contains("Try the call again"), "{e}");
+        set_unsaved_docs_for_test(&pro, vec!["board.kicad_pcb".into()]);
+        assert_eq!(agent_open(&route, &sch, Duration::from_millis(300), true).await, Ok(None), "the board's unsaved edits are not the schematic's");
+        set_unsaved_docs_for_test(&pro, vec![]);
+        let e = agent_open(&route, &sch, Duration::from_millis(300), false).await.unwrap_err();
+        assert!(e.contains("Backplane could not open power_usb_mcu.kicad_sch") && e.contains("Try the call again"), "{e}");
+        for e in [e] { let l = e.to_lowercase(); assert!(!l.contains("ask them") && !l.contains("ask the person") && !l.contains("open it there"), "{e}") }
+        // a document that is not there is never opened (KiCad would ask to create it)
+        let e = open_for_agent(&route, &format!("{}/gone.kicad_sch", dir.display()), Duration::from_millis(100)).await.unwrap_err();
+        assert!(e.contains("does not exist"), "{e}");
+        routes().lock().unwrap().remove(&norm_pro_key(&pro));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
     /// A named client's request holds the checks while in flight and a moment after; the hub's unnamed reads only while in flight.
     #[tokio::test] async fn others_busy_counts_named_clients_after_and_polls_only_during() {
         let (route, mut rx) = stand_in_route("/p/busy.kicad_pro");
@@ -6206,6 +6347,47 @@ mod tests {
         assert_eq!((o["ok"].clone(), o["status"].clone(), o["task"].clone()), (json!(false), json!("AS_BUSY"), json!("DRC")), "{o}");
         let e = o["error"].as_str().unwrap();
         assert!(e.contains("KiCad is busy with DRC") && e.contains("Nothing was done") && e.contains("ask again") && !e.contains("token"), "{e}");
+    }
+    /// A remount's HideFrame refused AS_BUSY during DRC must release `early_replies` immediately (so the client displays
+    /// `task_wait` instead of hanging on "Starting KiCad…") and abort cleanly with SUPERSEDED if a newer show arrives.
+    #[tokio::test] async fn remount_hide_refused_for_a_task_releases_early_reply_and_respects_supersede() {
+        let (tx, mut rx) = mpsc::unbounded_channel::<Msg>();
+        let sock = "/stand-in-remount-gate".to_string();
+        note_task_gate(&sock, &["task-gate-reads".to_string()]);
+        let hide_calls = Arc::new(Mutex::new(0usize));
+        let hc2 = hide_calls.clone();
+        tokio::spawn(async move {
+            while let Some(m) = rx.recv().await {
+                if let Msg::Raw { ty, reply, .. } = m {
+                    let o = if ty.ends_with("GetFrames") {
+                        json!({"ok": true, "message": {"holder": 10, "events_socket": "", "frames": [{"kind": "FK_PCB_EDITOR", "window": 42, "shown": true}]}})
+                    } else if ty.ends_with("HideFrame") {
+                        *hc2.lock().unwrap() += 1;
+                        json!({"ok": false, "status": "AS_BUSY", "error": "a task is running: DRC (token tk_remount, for 2.0 s); waits"})
+                    } else if ty.ends_with("GetTaskStatus") {
+                        json!({"ok": true, "message": {"state": "TS_RUNNING"}})
+                    } else {
+                        json!({"ok": true, "message": {}})
+                    };
+                    let _ = reply.send(o);
+                }
+            }
+        });
+        let seq = next_show(&sock);
+        let (etx, erx) = oneshot::channel::<Result<Value, String>>();
+        early_replies().lock().unwrap().insert((sock.clone(), seq), etx);
+        let sock2 = sock.clone();
+        let h = tokio::spawn(async move {
+            switch_fork_frame_n(&tx, &sock2, "", "PCB", "", "", true, false, Some(seq)).await
+        });
+        let early = tokio::time::timeout(Duration::from_secs(2), erx).await.expect("early reply must arrive while HideFrame waits on DRC").unwrap().unwrap();
+        assert_eq!(early["waiting"], true);
+        assert_eq!(early["task_wait"], "DRC");
+        // A newer show arrives while remount's HideFrame is waiting on DRC -> remount must yield SUPERSEDED without sending a second HideFrame.
+        let _newer = next_show(&sock);
+        let res = tokio::time::timeout(Duration::from_secs(2), h).await.expect("superseded remount must exit promptly").unwrap();
+        assert_eq!(res, Err(SUPERSEDED.to_string()));
+        assert_eq!(*hide_calls.lock().unwrap(), 1, "superseded remount must never retry HideFrame after task ends");
     }
     /// An agent's read (plan_get's GetPlan with derived data) refused AS_BUSY by KiCad's task gate during a 0.5 s DRC: the hub asks the
     /// task's status until it ends and reads again; the agent gets the plan, never the refusal (lane K's clean-box run on bp.13).
