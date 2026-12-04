@@ -4,6 +4,7 @@
 // updates), sticky-bottom scroll with a "Latest" jump button, member chips,
 // synthesis cards, claim file chips, and image previews.
 import { t } from "./i18n";
+import { DeleteAsk, postDeletable, withoutEntry } from "./message-delete";
 import { renderMarkdown } from "./md";
 import { formatAge } from "./sidebar";
 
@@ -63,6 +64,9 @@ export interface SwarmBoardData {
 export interface SwarmViewCallbacks {
   onLoad: (roomId: string, since?: string) => Promise<SwarmBoardData>;
   onPost: (roomId: string, text: string) => Promise<void>;
+  /** feature `delete`: the confirmed Delete of a post (the hub's `room.post.delete`); it rejects when the hub refuses */
+  onDeletePost?: (roomId: string, postId: string) => Promise<void>;
+  canDeletePosts?: () => boolean;
   onAct: (roomId: string, action: string, thread?: string) => Promise<void>;
   onOpenThread: (threadId: string) => void;
   onLoadImage: (entryId: string, path: string) => Promise<{ url?: string; mime?: string; data?: string } | null>;
@@ -242,6 +246,19 @@ export class SwarmView {
   private roomId = "";
   private gen = 0;
   private board: SwarmBoardData | null = null;
+  private readonly deleteAsk = new DeleteAsk();
+  /** puts the post whose Delete was pressed once back to its trash state (its row is drawn in place) */
+  private deleteAskReset: (() => void) | null = null;
+
+  /** The hub deleted a post of this room (`room.post.removed`, or this view's own delete answered): it leaves the board. */
+  public removePost(roomId: string, postId: string): void {
+    const b = this.board;
+    if (!b || b.room?.id !== roomId) return;
+    const posts = withoutEntry(b.posts, postId);
+    if (posts === b.posts) return;
+    this.board = { ...b, posts };
+    this.renderBoard();
+  }
   private postEls = new Map<string, { sig: string; el: HTMLElement }>();
   private imageCache = new Map<string, string>();
   private pinnedToBottom = true;
@@ -599,8 +616,48 @@ export class SwarmView {
     });
     head.appendChild(copyBtn);
 
+    // Delete post (message-delete.ts): shown on the post's hover like Copy; one press asks in place (Delete, Cancel: as under a thread's
+    // message and on the desktop, one post at a time), the second sends
+    const room = this.board?.room?.id ?? "";
+    if (this.cb.onDeletePost && this.cb.canDeletePosts?.() !== false && postDeletable(room, { id: p.id, from: p.from, guard: p.guard })) {
+      const asking = this.deleteAsk.slot(p.id) === "confirm";
+      const delBtn = el("button", "bp-btn-ghost bp-swarm-del", t("common.delete", "Delete"));
+      delBtn.type = "button";
+      delBtn.setAttribute("data-testid", `swarm-post-delete-${p.id}`);
+      const noBtn = el("button", "bp-btn-ghost bp-swarm-del asking", t("common.cancel", "Cancel"));
+      noBtn.type = "button";
+      noBtn.style.color = "inherit";
+      noBtn.setAttribute("data-testid", `swarm-post-delete-cancel-${p.id}`);
+      const show = (ask: boolean): void => {
+        delBtn.classList.toggle("asking", ask);
+        delBtn.title = ask ? t("room.post.delete.ask", "Delete this post?") : "";
+        noBtn.style.display = ask ? "" : "none";
+      };
+      show(asking);
+      if (asking) this.deleteAskReset = () => show(false);
+      delBtn.addEventListener("click", () => {
+        if (this.deleteAsk.slot(p.id) !== "confirm") {
+          // asking about this one drops the confirm of another
+          this.deleteAskReset?.();
+          this.deleteAsk.press(p.id);
+          this.deleteAskReset = () => show(false);
+          show(true);
+          return;
+        }
+        this.deleteAsk.clear();
+        this.deleteAskReset = null;
+        show(false);
+        void this.cb.onDeletePost?.(room, p.id).then(() => this.removePost(room, p.id)).catch(() => {});
+      });
+      noBtn.addEventListener("click", () => {
+        if (this.deleteAsk.slot(p.id) === "confirm") { this.deleteAsk.clear(); this.deleteAskReset = null; }
+        show(false);
+      });
+      head.append(delBtn, noBtn);
+    }
+
     const body = el("div", "bp-swarm-post-body bp-msg-md");
-    body.appendChild(renderMarkdown(p.text));
+    body.appendChild(renderMarkdown(p.text, { allowRelativePaths: Boolean(this.board?.room?.project) }));
     highlightSwarmMentions(body, p.mentions, memberMap);
 
     inner.append(head, body);
