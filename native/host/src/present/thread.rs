@@ -270,9 +270,12 @@ pub fn backend_replies<'a>(rows: impl IntoIterator<Item = (&'a str, bool, &'a st
 /// The state of that walk: whether the turn being written is a backend one, and whether a reply came since its last input.
 pub struct Turnk { pub backend: bool, pub fresh: bool }
 impl Turnk {
-    /// one message; answers whether the turn is a backend one after it
+    /// one message; answers whether the turn is a backend one after it. The restart's carry (agents::carry_on) starts no turn of its own: it goes on
+    /// with the turn the restart cut, so that turn stays whose it was (Dec 2: a person's turn that had already replied once was cut by a restart, and
+    /// the carried turn's reply was hidden from Bub's chat as a backend one).
     pub fn step(&mut self, id: &str, role: &str, text: &str) -> bool {
-        if role == "user" || role == "system" { let b = input_backend(id, role, text); self.backend = if self.fresh { b } else { self.backend && b }; self.fresh = false }
+        if role == "user" && text.starts_with(CARRY) { self.fresh = false }
+        else if role == "user" || role == "system" { let b = input_backend(id, role, text); self.backend = if self.fresh { b } else { self.backend && b }; self.fresh = false }
         else if role == "assistant" { self.fresh = true }
         self.backend
     }
@@ -739,9 +742,15 @@ pub fn thread_object_checked(st: &State, hub: &str, thread: &str, params: &Value
     let why: String = es.iter().rev().take_while(|e| !(e.msg && e.role == "user")).find(|e| !e.msg && e.role == "error").map(|e| e.text.trim().chars().take(400).collect()).unwrap_or_default();
     let state_keys = super::keys::keys(st, thread, now_ms / 1000, &why, params["hubInfo"]["models"].as_str()).ok_or_else(||state_keys_refusal(st,thread))?;
     let t = st.threads.get(thread).ok_or("thread.missing")?;
-    let mut o: serde_json::Map<String, Value> = serde_json::from_str(STATIC).map_err(|_|"thread.template")?;
+    static STATIC_MAP: std::sync::LazyLock<serde_json::Map<String, Value>> = std::sync::LazyLock::new(|| serde_json::from_str(STATIC).expect("thread_static.json"));
+    let mut o: serde_json::Map<String, Value> = STATIC_MAP.clone();
     // the viewer panel the thread has open (Board, Schematic, 3D; other pages are not ported)
     let mut viewer = super::viewer::viewer_json(st, &o["viewer"], &params["session"]).ok_or("viewer.page-not-ported")?;
+    // the rail's live signals that the hub's info carries: the files the thread changed, a loaded browser page, its terminals (present/rail.rs)
+    if viewer["rail"].is_array() {
+        let (_, url) = super::identity_context::browser(&params["hubInfo"], thread);
+        super::rail::live(&mut viewer["rail"], super::rail::diff_files(&params["hubInfo"], thread), !url.is_empty() && url != "about:blank", &super::rail::terminal(&params["hubInfo"], thread));
+    }
     // Placeholder until embed::runtime_picture(root, board_file) is available.
     viewer["runtime"] = json!({"support":"unknown"});
     if viewer["identity"]["page"] == "browser" {
@@ -769,7 +778,36 @@ pub fn thread_object_checked(st: &State, hub: &str, thread: &str, params: &Value
     let mut entries = entries;
     // `#123` and `OWNER/REPO#123` in the messages' text link to GitHub's issues, in the project's repository on GitHub, or the default one for a project with none and a bot's conversation (md/issues.rs)
     let repo = if st.bot_threads_has(thread) || is_chat { String::new() } else { st.projects.get(&t.project).and_then(|p| md::issues::repo_of(&crate::mirror::origin_of_root(&p.root))).unwrap_or_default() };
-    { for e in entries.iter_mut() { if let Some(Value::Array(b)) = e.get_mut("blocks") { md::issues::link_nodes(b, &repo) } } }
+    let unbound = bot || is_chat || t.project == crate::sidebar::SCRATCH || t.project.is_empty() || st.runs.contains_key(thread);
+    let proj_root = if unbound { "" } else { st.projects.get(&t.project).filter(|p| !p.removed).map(|p| p.root.as_str()).unwrap_or("") };
+    let mut rel_roots: Vec<&str> = Vec::new();
+    if !t.worktree.is_empty() { rel_roots.push(t.worktree.as_str()); }
+    if !proj_root.is_empty() && !rel_roots.contains(&proj_root) { rel_roots.push(proj_root); }
+    fn has_file_link(nodes: &[Value]) -> bool {
+        nodes.iter().any(|n| {
+            (n.get("tag").and_then(Value::as_str) == Some("a")
+                && n.get("file").and_then(Value::as_bool) == Some(true)
+                && n.get("ref").is_none())
+                || n.get("kids").and_then(Value::as_array).is_some_and(|k| has_file_link(k))
+        })
+    }
+    let filter_blocks = |b: &mut Vec<Value>| {
+        if !has_file_link(b) { return }
+        if unbound || proj_root.is_empty() {
+            md::links::filter_file_links(b, &|_| false);
+        } else if !thread.contains('~') {
+            md::links::filter_file_links(b, &|href| md::links::rel_exists_in_roots(&rel_roots, href));
+        }
+    };
+    {
+        for e in entries.iter_mut() {
+            let has_hash = e["text"].as_str().map_or(true, |t| t.contains('#'));
+            if let Some(Value::Array(b)) = e.get_mut("blocks") {
+                if has_hash { md::issues::link_nodes(b, &repo); }
+                filter_blocks(b);
+            }
+        }
+    }
     // halt cards (agents/halt.rs): a turn ended out of memory or out of context, its row drawn as a card with its actions
     for e in entries.iter_mut() { if e["kind"] == "act" { let id = e["id"].as_str().unwrap_or("").to_string();
         if let Some(c) = st.settings.get(&crate::agents::halt::key(thread, &id)).and_then(|c| serde_json::from_str::<Value>(c).ok()) { *e = crate::agents::halt::entry(&id, e["text"].as_str().unwrap_or(""), &c) } } }
@@ -812,9 +850,11 @@ pub fn thread_object_checked(st: &State, hub: &str, thread: &str, params: &Value
     let c = crate::session::composer::fields_at(draft, caret, running, !atts.is_empty(), t.provider == "claude", &refs, lang).ok_or("composer.language")?;
     for (k, v) in state_keys { o.insert(k, v); }
     if caret != draft.len() { o.insert("draftCaret".into(), json!(caret)); }
-    o.insert("asks".into(), Value::Array(asks_json(st, thread, draft)?));
-    // #1304: the person's mid-turn message the agent has not answered after a minute (agents/unanswered.rs): a notice over the composer, Interrupt or Send again
-    o.insert("unanswered".into(), crate::agents::unanswered::picture(st.settings.get(&crate::agents::unanswered::key(thread)).map(String::as_str).unwrap_or(""), running));
+    let mut asks = asks_json(st, thread, draft)?;
+    for a in asks.iter_mut() {
+        if let Some(Value::Array(b)) = a.get_mut("blocks") { filter_blocks(b); }
+    }
+    o.insert("asks".into(), Value::Array(asks));
     // Optional per-task spend budget (agents/budget.rs; off by default): non-destructive prompt when paused at the cap, null otherwise
     let tok_pre = { let ep = format!("{}{}", st.settings.get("tok.epoch").map(String::as_str).unwrap_or(""), st.settings.get("tok.recount").map(String::as_str).unwrap_or("")); if ep.is_empty() { "tok.".to_string() } else { format!("tok.{ep}.") } };
     let spent_nano = super::tokstats::totals(st.settings.get(&format!("{tok_pre}t.{thread}")).map(String::as_str).unwrap_or("")).1;
@@ -917,7 +957,7 @@ mod tests {
         let got = as_helper(&got);
         for (k, w) in want.as_object().unwrap() { if k == "picker" { assert_eq!(&super::super::keys::as_helper(&got[k]), w); continue } assert_eq!(got.get(k), Some(w), "key {k}"); }
         // the Allowance chip's text (keys.rs `allowance`), the one chip (`combo`), the picker's other agents (`pickerAgents`) and the header's project (`project`) are Backplane's own: the recorded helper reply has no such keys
-        assert_eq!(got.as_object().unwrap().keys().filter(|k| !matches!(k.as_str(), "allowance" | "combo" | "pickerAgents" | "secretBox" | "commands" | "project" | "subView" | "planOnce" | "planMode" | "review" | "unanswered" | "budget" | "quota" | "mechView")).count(), want.as_object().unwrap().len());
+        assert_eq!(got.as_object().unwrap().keys().filter(|k| !matches!(k.as_str(), "allowance" | "combo" | "pickerAgents" | "secretBox" | "commands" | "project" | "subView" | "planOnce" | "planMode" | "review" | "budget" | "quota" | "mechView")).count(), want.as_object().unwrap().len());
     }
     // Diff opened on thread A leaves the session's panel on; a view of thread B (the + makes it and goes there) is accepted, not refused as an unported page
     #[test] fn a_view_of_another_thread_after_diff_on_one_is_accepted() {
@@ -1270,5 +1310,78 @@ mod tests {
         assert_eq!((bs[0]["label"].as_str(), bs[0]["description"].as_str(), bs[0]["selected"].as_bool()), (Some("I2C"), Some("Sensors"), Some(true)));
         assert_eq!((bs[1]["label"].as_str(), bs[1]["selected"].as_bool()), (Some("SPI"), Some(false)));
         assert_eq!((bs[2]["label"].as_str(), bs[2]["value"].as_str(), bs[2]["primary"].as_bool()), (Some("Submit"), Some("q9|submit"), Some(true)));
+    }
+    #[test] fn relative_file_links_are_stripped_in_bots_and_chats_and_checked_in_projects() {
+        let dir = crate::plat::tmp::canonical("thread-rel-links");
+        let proj = dir.join("proj");
+        let bot_dir = dir.join("bots/b1");
+        std::fs::create_dir_all(proj.join("docs")).unwrap();
+        std::fs::create_dir_all(bot_dir.join("mech")).unwrap();
+        std::fs::write(proj.join("docs/EXISTS.md"), "ok").unwrap();
+        // Even if the bot's own directory happens to have a file at the relative path, it must NOT be linkified.
+        std::fs::write(bot_dir.join("mech/case_top.stl"), "solid").unwrap();
+
+        let mut st = State::new();
+        for l in [
+            json!({"$":"ProjectCreated","id":"p1","title":"Proj","root":proj.to_string_lossy(),"at":1}),
+            json!({"$":"ThreadCreated","id":"tp","project":"p1","title":"ProjTh","env":"local","branch":"","worktree":"","provider":"claude","model":"","at":2}),
+            json!({"$":"ThreadCreated","id":"tb","project":"","title":"Bot","env":"local","branch":"","worktree":bot_dir.to_string_lossy(),"provider":"claude","model":"","at":3}),
+            json!({"$":"BotSet","id":"b1","name":"Bub","thread":"tb","look":0,"persona":"","at":4}),
+            json!({"$":"ThreadCreated","id":"tc","project":"chats","title":"Chat","env":"local","branch":"","worktree":"","provider":"claude","model":"","at":5}),
+        ] {
+            assert!(st.apply(&l));
+        }
+
+        let abs_ok = format!("{}/docs/EXISTS.md", proj.to_string_lossy());
+        let bot_text = format!(
+            "Check `mech/case_top.stl` and `docs/PLACEMENT_GUIDE.md` or mech/case_base.stl, plus `{abs_ok}` and [Guide](file://{abs_ok})."
+        );
+        let mk_page = |th: &str, text: &str| json!({
+            "page": {"thread": th, "rows": [[1, 0, "m1", th, "", "msg", "assistant", "", text, 10]]},
+            "session": {"sel": th},
+            "now": 5000,
+        });
+
+        let bot_obj = thread_object(&st, "h", "tb", &mk_page("tb", &bot_text), "").unwrap();
+        let bot_blocks = bot_obj["entries"][0]["blocks"].to_string();
+        assert!(!bot_blocks.contains(r#""href":"mech/case_top.stl""#), "{bot_blocks}");
+        assert!(!bot_blocks.contains(r#""href":"docs/PLACEMENT_GUIDE.md""#), "{bot_blocks}");
+        assert!(!bot_blocks.contains(r#""href":"mech/case_base.stl""#), "{bot_blocks}");
+        assert!(bot_blocks.contains(r#"{"tag":"code","kids":[{"text":"mech/case_top.stl"}],"copy":"path"}"#), "{bot_blocks}");
+        assert!(bot_blocks.contains(&format!(r#""href":"{abs_ok}","file":true"#)), "{bot_blocks}");
+
+        let chat_obj = thread_object(&st, "h", "tc", &mk_page("tc", &bot_text), "").unwrap();
+        let chat_blocks = chat_obj["entries"][0]["blocks"].to_string();
+        assert!(!chat_blocks.contains(r#""href":"mech/case_top.stl""#), "{chat_blocks}");
+        assert!(chat_blocks.contains(&format!(r#""href":"{abs_ok}","file":true"#)), "{chat_blocks}");
+
+        let proj_text = format!("See `docs/EXISTS.md` and `docs/MISSING.md` and `{abs_ok}`.");
+        let proj_obj = thread_object(&st, "h", "tp", &mk_page("tp", &proj_text), "").unwrap();
+        let proj_blocks = proj_obj["entries"][0]["blocks"].to_string();
+        assert!(proj_blocks.contains(r#""href":"docs/EXISTS.md","file":true"#), "{proj_blocks}");
+        assert!(!proj_blocks.contains(r#""href":"docs/MISSING.md""#), "{proj_blocks}");
+        assert!(proj_blocks.contains(&format!(r#""href":"{abs_ok}","file":true"#)), "{proj_blocks}");
+    }
+    // Dec 2: Bub's turn (the person's) had replied once when a restart cut it; the carried turn's reply was hidden as a backend one, and the private
+    // restart check-in that followed hid nothing more than its own
+    #[test] fn a_turn_the_restart_carries_on_stays_the_persons_and_its_reply_shows() {
+        use super::{backend_replies, turn_of, CARRY};
+        let carry = format!("{CARRY} If a tool call was running when it stopped, its result was lost.");
+        let private = "You were restarted. Read the plane. This turn is private: nothing you write here reaches the person.";
+        let rows = [("cgpui-1-2", "user", "ok i logged in but nothing happened"), ("c10-5-5", "assistant", "Found the reason, re-cutting it now."), ("c11-8", "user", carry.as_str()),
+            ("c12-2-2", "assistant", "It is live and connected."), ("m13-9", "system", private), ("c14-2-2", "assistant", "Plane checked, nothing needs the person.")];
+        let hid = backend_replies(rows.iter().map(|(id, role, text)| (*id, true, *role, *text)), false);
+        assert_eq!(hid, ["c14-2-2".to_string()].into(), "only the private check-in's reply is left out");
+        // a page that begins at the carry reads whose turn it was from the rows before it
+        assert!(backend_replies(rows[2..4].iter().map(|(id, role, text)| (*id, true, *role, *text)), false).is_empty());
+        // a backend turn the restart carries on stays a backend one
+        let back = [("c0-1", "assistant", "an earlier reply"), ("m1-1", "system", private), ("c2-1", "assistant", "checking"), ("c3-8", "user", carry.as_str()), ("c4-1", "assistant", "nothing to say")];
+        assert_eq!(backend_replies(back.iter().map(|(id, role, text)| (*id, true, *role, *text)), false).len(), 2);
+        assert_eq!(backend_replies(back[3..].iter().map(|(id, role, text)| (*id, true, *role, *text)), true).len(), 1);
+        // the walk over the newest rows (the alert at a turn's end, the page's `backendBefore`) agrees
+        let row = |i: usize, (id, role, text): &(&str, &str, &str)| crate::model::Row { seq: i as u64, ord: i as u64, id: id.to_string(), thread: "t1".into(), src: String::new(), kind: "msg", role: role.to_string(), akind: String::new(), text: text.to_string(), at: i as u64 };
+        let newest = |n: usize| -> Vec<crate::model::Row> { rows[..n].iter().enumerate().map(|(i, r)| row(i, r)).rev().collect() };
+        assert!(!turn_of(&newest(4)).backend, "the carried turn's end alerts the person");
+        assert!(turn_of(&newest(6)).backend);
     }
 }

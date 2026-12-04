@@ -11,16 +11,26 @@ for id in ["pinned", "active", "group:owner:github.com/acme", "all", "quiet"] { 
 check(Home.tab(section: "bub", kind: "bub") == .crew, "Bub's row is the Crew's")
 check(Home.tab(section: "later", kind: "threads") == .inbox, "a list of threads a newer hub adds is in the Inbox, never lost")
 check(Home.tab(section: "x", kind: "chart") == nil, "an unknown kind is not drawn")
-// Chats (the threads in no project) are a list of threads: the Inbox, and they do not end All clear
+// Chats, recently finished and reminders/tasks belong in the Inbox and do not end All clear
 check(Home.tab(section: "chats", kind: "threads") == .inbox && Home.chats == "chats", "Chats are in the Inbox")
-check(Home.allClear([]) && Home.allClear(["chats", "snoozed"]) && !Home.allClear(["needs", "chats"]) && !Home.allClear(["running"]), "All clear with only chats and snoozed rows")
+check(Home.tab(section: "recent", kind: "threads") == .inbox, "Recently finished is in the Inbox")
+check(Home.tab(section: "agenda", kind: "agenda") == .inbox, "Reminders & tasks is in the Inbox")
+check(Home.tab(section: "custom-agenda", kind: "agenda") == .inbox, "any agenda section is in the Inbox")
+check(Home.tab(section: "stale", kind: "note") == .inbox, "Idle stale note belongs in Focus")
+check(Home.tab(section: "stale", kind: "note", tab: "focus") == .inbox, "explicit focus tab")
+check(Home.tab(section: "chats", kind: "threads", tab: "projects") == .bench, "explicit projects tab overrides fallback")
+check(Home.tab(section: "x", kind: "unknown", tab: "crew") == .crew, "explicit crew tab")
+check(HomeTab.parse("focus") == .inbox && HomeTab.parse("projects") == .bench && HomeTab.parse("crew") == .crew && HomeTab.parse("inbox") == .inbox && HomeTab.parse("bench") == .bench, "HomeTab parses focus/projects/crew and legacy names")
+check(Home.allClear([]) && Home.allClear(["recent", "agenda", "chats", "snoozed", "stale"]) && !Home.allClear(["needs", "recent"]) && !Home.allClear(["running", "agenda"]), "All clear when nothing needs you and nothing is running")
+let sideTabs = (try? JSONDecoder().decode([DSideTab].self, from: Data(#"[{"id":"focus","title":"Focus","count":4,"tone":"bad"},{"id":"projects","title":"Projects","count":41,"tone":""},{"id":"crew","title":"Crew","count":1,"tone":"bad"}]"#.utf8))) ?? []
+check(sideTabs.count == 3 && sideTabs[0].title == "Focus" && sideTabs[0].count == 4 && sideTabs[0].tone == "bad" && sideTabs[1].count == 41, "DSideTab decodes hub tabs", sideTabs)
 
 // the status pill: the hub's label and tone as they come
 check(Home.pill(label: "Approve", tone: "bad", word: "needs", want: "approval") == HomePill(label: "Approve", tone: "bad", symbol: "exclamationmark"), "the hub's label and tone")
 check(Home.pill(label: "", tone: "", word: "idle", want: "") == nil, "an idle thread says nothing")
 // an older hub sends no label: sections.rs `badge`'s table
 let table: [(String, String, String, String)] = [("needs", "approval", "Approve", "bad"), ("needs", "sign-in", "Sign in", "bad"), ("needs", "question", "Input", "bad"), ("failed", "failed", "Failed", "bad"),
-    ("cut", "stopped", "Stopped", "bad"), ("interrupted", "stopped", "Stopped", "bad"), ("running", "", "Working", "run"), ("monitoring", "", "Waiting", "wait"), ("limit", "", "Waiting", "wait"), ("done", "", "Done", "ok")]
+    ("cut", "stopped", "Stopped", "bad"), ("interrupted", "stopped", "Stopped", "bad"), ("running", "", "Working", "run"), ("monitoring", "", "Background", "wait"), ("limit", "", "Limit", "wait"), ("done", "", "Done", "ok")]
 for (word, want, label, tone) in table {
     let p = Home.pill(label: "", tone: "", word: word, want: want)
     check(p?.label == label && p?.tone == tone, "\(word)/\(want) reads \(label)", p as Any)
@@ -36,6 +46,29 @@ let opts = (try? JSONDecoder().decode([DSnoozeOpt].self, from: Data(#"[{"label":
 check(opts.map(\.label) == ["1 hour", "Tomorrow", "1 week"] && opts.first?.value == "t9|1h", "the hub's spans", opts)
 check(Home.span(opts, "tomorrow") == "t9|tomorrow" && Home.span(opts, "1y") == nil && Home.span([], "1h") == nil, "a span by its suffix")
 check(((try? JSONDecoder().decode([DSnoozeOpt].self, from: Data("[{}]".utf8))) ?? []).first?.value == "", "missing fields are empty")
+
+// Crew dock bounce curve & bot attention detection
+check(Home.bounceOffset(elapsedMs: 0) == 0.0, "bounce starts at rest")
+check(abs(Home.bounceOffset(elapsedMs: 360) - (-Home.bounceAmplitudePt)) < 0.05, "bounce peaks at ~-2.5pt mid-hop", Home.bounceOffset(elapsedMs: 360))
+check(Home.bounceOffset(elapsedMs: 800) == 0.0, "bounce rests calmly in second half")
+check(Home.bounceOffset(elapsedMs: 1600) == 0.0, "bounce periodic at 1600ms")
+check(Home.botNeedsAttention(threadId: "t1", threadState: "asking", waiting: 0), "asking thread needs attention")
+check(Home.botNeedsAttention(threadId: "t1", threadState: "idle", waiting: 1), "waiting > 0 needs attention")
+check(Home.botNeedsAttention(threadId: "t1", threadState: "failed", waiting: 0), "failed thread needs attention")
+check(Home.botNeedsAttention(threadId: "t1", threadState: "idle", waiting: 0, needsRowIds: ["t1"]), "needs section row needs attention")
+check(!Home.botNeedsAttention(threadId: "t1", threadState: "working", waiting: 0), "working thread does not bounce")
+check(!Home.botNeedsAttention(threadId: "t1", threadState: "idle", waiting: 0), "idle thread does not bounce")
+let stNeeds = Home.botStatus(note: "", threadId: "t1", threadState: "idle", waiting: 1, uber: true)
+check(stNeeds.word == "Needs you" && stNeeds.tone == "bad", "bot status for waiting", stNeeds)
+let stWork = Home.botStatus(note: "", threadId: "t1", threadState: "working", waiting: 0, uber: false)
+check(stWork.word == "Working" && stWork.tone == "run", "bot status for working", stWork)
+
+// the top bar's crew pill: whoever asks, then whoever works, then the rest; "+n" for the others, said in the bad colour when one of them asks
+let cp0 = Home.crewTopPlan(moods: [], max: 3); check(cp0.faces.isEmpty && cp0.more == 0 && !cp0.hiddenAsks, "no bots, no faces", cp0)
+let cp1 = Home.crewTopPlan(moods: ["idle", "work"], max: 3); check(cp1.faces == [1, 0] && cp1.more == 0, "the one at work first", cp1)
+let cp2 = Home.crewTopPlan(moods: ["idle", "sleep", "wait", "work", "idle", "idle"], max: 3); check(cp2.faces == [2, 3, 0] && cp2.more == 3 && !cp2.hiddenAsks, "who asks, then who works", cp2)
+let cp3 = Home.crewTopPlan(moods: ["wait", "error", "wait", "wait", "idle"], max: 3); check(cp3.faces == [0, 1, 2] && cp3.more == 2 && cp3.hiddenAsks, "an ask past the faces colours +n", cp3)
+let cp4 = Home.crewTopPlan(moods: ["idle", "wait"], max: 1); check(cp4.faces == [1] && cp4.more == 1 && !cp4.hiddenAsks, "a phone's one face is whoever asks", cp4)
 
 print("home-model: \(passed) passed, \(failed) failed")
 exit(failed == 0 ? 0 : 1)
