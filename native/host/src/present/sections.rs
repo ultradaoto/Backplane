@@ -42,7 +42,13 @@ fn num(st: &State, k: &str) -> u64 { get(st, k).parse().unwrap_or(0) }
 /// One thread's facts as the sections read them, from its live state or from the registry's row.
 pub struct Th<'a> { t: &'a MergedThread<'a>, word: &'static str, show: bool, needs: bool, kid: bool, settled: bool }
 /// An archived thread is gone from every list unless it asks the person (Needs you shows it, so the ask is never hidden).
-fn listed(f: &Th) -> bool { !f.t.archived || f.word == "needs" }
+fn listed(f: &Th) -> bool { (!f.t.archived || f.word == "needs") && !f.t.src.is_some_and(|st| page_host_quiet(st, &f.t.id)) }
+/// A thread a project's page made only to carry its panes (`sidebar.pagehost.<id>`: a rail press on the page of a project with no thread,
+/// `viewer.rail {project, ensure}` and the desktop's page) and that nobody has written in yet: it is in no list, so looking at a project's
+/// files leaves no "New thread" row behind. Its first message makes it a thread like any other.
+pub fn page_host_quiet(st: &State, id: &str) -> bool {
+    !get(st, &format!("sidebar.pagehost.{id}")).is_empty() && st.threads.get(id).is_some_and(|t| t.activity == t.created && t.pending == 0 && matches!(t.turn, Turn::Idle))
+}
 fn word_of(s: &str) -> &'static str {
     match s { "needs" => "needs", "running" => "running", "limit" => "limit", "failed" => "failed", "cut" => "cut", "interrupted" => "interrupted", "monitoring" => "monitoring", "done" => "done", _ => "idle" }
 }
@@ -108,26 +114,93 @@ fn mark_of(p: &MergedProject, machine: &str) -> Value {
 /// A qualified id as the window keys rows (`<hub>|<id>`); the phones' (`hub` ""), the id alone.
 fn qid(hub: &str, id: &str) -> String { if hub.is_empty() { id.to_string() } else { format!("{hub}|{id}") } }
 fn thread_row(hub: &str, now: u64, p: &MergedProject, f: &Th) -> Value {
+    thread_row_with(hub, now, p, f, &[], "")
+}
+fn thread_row_with(hub: &str, now: u64, p: &MergedProject, f: &Th, folders: &[TaskFolder], folder_id: &str) -> Value {
     let t = f.t; let off = t.src.is_none();
     let provider = t.src.and_then(|s| s.threads.get(&t.id)).map_or("", |x| x.provider.as_str());
-    json!({"id":qid(hub,&t.id),"title":if t.title.is_empty() { "New thread" } else { t.title.as_str() },"provider":provider,"word":f.word,"say":say(f.word),"want":want(t,f.word),
+    let mut row = json!({"id":qid(hub,&t.id),"title":if t.title.is_empty() { "New thread" } else { t.title.as_str() },"provider":provider,"word":f.word,"say":say(f.word),"want":want(t,f.word),
         "status":dot_word(f.word),"state":turn_word(f.word),"depth":0,"children":0,"expanded":false,"agents":"",
         "ago":crate::sidebar::ago(now,t.activity),"activity":t.activity,"pinned":t.pinned,"machine":t.machine,"mark":mark_of(p,&t.machine),
         "project":p.name,"projectKey":p.key,"off":off,"nav":if off { String::new() } else { qid(hub,&t.id) },
         // another machine's thread can be hidden here (its menu's first item on the desktop, a long press on the phones)
         "hide":hide_of(hub,t),"lead":if hide_of(hub,t).is_empty() { json!([]) } else { json!([{"label":"Hide","action":"thread-hide","value":hide_of(hub,t),"tone":"settle","options":[]}]) },
-        "label":badge(f.word,want(t,f.word)).0,"tone":badge(f.word,want(t,f.word)).1,"snooze":snooze_of(hub,f),
-        "settle":settle_of(hub,f),"menu":thread_menu(hub,f)})
+        "label":badge(f.word,want(t,f.word)).0,"tone":badge(f.word,want(t,f.word)).1,"glyph":glyph(f.word,want(t,f.word)),"snooze":snooze_of(hub,f),
+        "settle":settle_of(hub,f),"menu":thread_menu_with(hub,f,&p.key,folders,folder_id)});
+    // what it asks, the step it is on or what it did, with the pull requests and commits it names (present/home.rs)
+    super::home::enrich(&mut row, t.src, &t.id, f.word, &p.origin);
+    row["checks"] = json!("");
+    if !folder_id.is_empty() { row["folder"] = json!(folder_id); }
+    row
+}
+/// Attach a project's badge (`icon`, `color`, `css`) and raw id (`projectId`) to a Focus row so every client draws the project's mark and links to its page.
+fn with_project_mark(mut r: Value, p: &MergedProject) -> Value {
+    let base = super::merged::row_json(p);
+    if let Some(o) = r.as_object_mut() {
+        o.insert("icon".into(), base["icon"].clone());
+        o.insert("color".into(), base["color"].clone());
+        o.insert("css".into(), base["css"].clone());
+        o.insert("projectId".into(), json!(pid_of(p)));
+    }
+    r
 }
 /// A row's status as a word and its tone (`bad`, `run`, `wait`, `ok`): every client draws it as a label beside the title, where a coloured dot
 /// alone said almost nothing at a glance (the person, 2026-11-23). ("", "") for a thread with nothing to say (idle).
+/// "Waiting" is not one of them: that word is the Waiting section's (a project that waits on the world, `Wait`), so work a thread left running
+/// behind its turn is "Background" and a turn held for a usage reset is "Limit".
 pub fn badge(word: &str, want: &str) -> (&'static str, &'static str) {
     match (word, want) {
         ("needs", "approval") => ("Approve", "bad"), ("needs", "sign-in") => ("Sign in", "bad"), ("needs", _) => ("Input", "bad"),
         ("failed", _) => ("Failed", "bad"), ("cut" | "interrupted", _) => ("Stopped", "bad"),
-        ("running", _) => ("Working", "run"), ("monitoring" | "limit", _) => ("Waiting", "wait"), ("done", _) => ("Done", "ok"),
+        ("running", _) => ("Working", "run"), ("monitoring", _) => ("Background", "wait"), ("limit", _) => ("Limit", "wait"), ("done", _) => ("Done", "ok"),
         _ => ("", ""),
     }
+}
+/// A row's status glyph (`glyph`): the icon every client draws at the row's start, in its `tone`'s colour, so what a row is (asks, works,
+/// finished, failed, waits) reads at a glance without the words (the person, 2026-12-03: "what is this without the icons?"). Names are the
+/// desktop's icon set (assets/icons.json); the web and the phones map each to their own. `circle`: a thread with nothing to say.
+pub fn glyph(word: &str, want: &str) -> &'static str {
+    match (word, want) {
+        ("needs", "approval") => "circle-alert", ("needs", "sign-in") => "user", ("needs", _) => "message-square",
+        ("failed", _) => "circle-x", ("cut" | "interrupted", _) => "circle-pause",
+        ("running", _) => "circle-play", ("monitoring", _) => "radio", ("limit", _) => "clock", ("done", _) => "",
+        _ => "circle",
+    }
+}
+/// A section head's glyph (`glyph`): what kind of list it is, beside its title.
+pub fn section_glyph(id: &str) -> &'static str {
+    match id {
+        "needs" => "circle-alert", "running" => "circle-play", "waiting" => "clock", "recent" => "", "agenda" => "bell", "stale" => "archive",
+        "chats" => "message-square", "pinned" => "pin", "active" => "history", "all" => "layers", "quiet" => "moon",
+        _ if id.starts_with("group:") => "folder",
+        _ => "",
+    }
+}
+/// The fold of a section that is open unless the person shut it (`sec:<id>.shut`): Needs you, Running, Chats, Pinned and Recent. Every head
+/// of the sidebar folds (the person, 2026-12-03: "I can't collapse stuff?"); these start open, the others (`sec:<id>`) start shut.
+pub fn shut_key(id: &str) -> String { format!("sec:{id}.shut") }
+const SHUTS: [&str; 5] = ["needs", "running", "chats", "pinned", "active"];
+/// Make a listed section foldable with `shut_key`: its head keeps its count, its rows go while it is shut (a search opens it).
+fn shuttable(mut s: Value, c: &Ctx) -> Value {
+    let id = text_of(&s, "id").to_string();
+    if s["rows"].as_array().map_or(true, |r| r.is_empty()) { return s }
+    let open = !c.open.contains(&shut_key(&id)) || !c.query.is_empty();
+    s["fold"] = json!(true); s["open"] = json!(open); s["toggle"] = json!(shut_key(&id));
+    if !open { s["rows"] = json!([]); }
+    s
+}
+/// A finished row as Recently finished lists it: two lines (its title; its status, project and age). What it did is its tip (`tip`, without a
+/// "Thread summary:" lead-in), not a third line of commit hashes, pull requests and summary (the person, 2026-12-03: "an unreadable wall").
+fn concise(mut r: Value) -> Value {
+    let tip = clean_summary(text_of(&r, "detail"));
+    if let Some(o) = r.as_object_mut() { for k in ["detail", "next"] { o.remove(k); } o.insert("refs".into(), json!([])); o.insert("tip".into(), json!(tip)); }
+    r
+}
+/// A summary line without the lead-in a model writes before it ("Thread summary:", "Summary:").
+pub fn clean_summary(s: &str) -> String {
+    let t = s.trim();
+    for lead in ["Thread summary:", "thread summary:", "Summary:", "summary:", "TL;DR:"] { if let Some(r) = t.strip_prefix(lead) { return r.trim().to_string() } }
+    t.to_string()
 }
 /// Whether a thread is snoozed now (`ThreadSnoozed`, state `snooze_until`): a thread of this machine, until its time. An open ask is never
 /// snoozed away (it is answered); a new turn or ask wakes the thread (commands/plan.rs).
@@ -151,11 +224,148 @@ fn settle_of(hub: &str, f: &Th) -> String {
 /// fixed row under its project, and the clock never settles it), Settle or Unsettle (Archive was folded into Settle). `id` is the `thread.act` action a phone sends;
 /// `action` and `value` are what GPUI sends. Another machine's thread has Hide (`hide`) instead; a row from the registry has nothing.
 pub fn thread_menu(hub: &str, f: &Th) -> Value {
+    thread_menu_with(hub, f, "", &[], "")
+}
+pub fn thread_menu_with(hub: &str, f: &Th, project_key: &str, folders: &[TaskFolder], folder_id: &str) -> Value {
     let t = f.t;
     if !t.machine.is_empty() || t.src.is_none() || t.archived { return json!([]) }
     let q = qid(hub, &t.id);
     let it = |id: &str, label: &str| json!({"id":id,"label":label,"action":format!("row-{id}"),"value":q});
-    json!([if t.pinned { it("unpin", "Unpin") } else { it("pin", "Pin") }, if f.settled { it("unsettle", "Unsettle") } else { it("settle", "Settle") }])
+    let mut v = vec![if t.pinned { it("unpin", "Unpin") } else { it("pin", "Pin") }, if f.settled { it("unsettle", "Unsettle") } else { it("settle", "Settle") }];
+    if !t.pinned && !project_key.is_empty() && !folders.is_empty() {
+        let mut sub: Vec<Value> = folders.iter().filter(|fld| fld.id != folder_id)
+            .map(|fld| json!({"id":"folder","label":fld.title,"action":"thread-file","value":format!("{q}\u{1f}{}", fld.id)}))
+            .collect();
+        sub.push(json!({"id":"new-folder","label":"New folder\u{2026}","action":"folder-new-start","value":format!("{project_key}\u{1f}{}", t.id)}));
+        v.push(json!({"id":"file","label":"Move to folder\u{2026}","action":"","value":"","sub":sub}));
+        if !folder_id.is_empty() {
+            v.push(json!({"id":"unfile","label":"Remove from folder","action":"thread-file","value":format!("{q}\u{1f}")}));
+        }
+    }
+    json!(v)
+}
+
+// ---- sidebar task folders ---------------------------------------------------------------------------------------------------
+/// Settings prefixes for per-project task folders in the sidebar:
+/// - `sidebar.folder.def.<fid>` = `{"p":"<projectKey>","at":<ts>}` (empty when deleted)
+/// - `sidebar.folder.name.<fid>` = folder display title (trimmed, max 40 chars)
+/// - `sidebar.folder.of.<threadId>` = `<fid>` (empty when unfiled)
+/// - `sidebar.folder.fold.<fid>` = `<ts>` (non-zero when collapsed; empty when open)
+pub const FOLDER_DEF: &str = "sidebar.folder.def.";
+pub const FOLDER_NAME: &str = "sidebar.folder.name.";
+pub const FOLDER_OF: &str = "sidebar.folder.of.";
+pub const FOLDER_FOLD: &str = "sidebar.folder.fold.";
+pub const FOLDER_TITLE_MAX: usize = 40;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TaskFolder {
+    pub id: String,
+    pub project: String,
+    pub title: String,
+    pub at: u64,
+}
+
+/// Clean a folder title: trim whitespace and cap at 40 characters.
+pub fn clean_folder_title(raw: &str) -> String { raw.trim().chars().take(FOLDER_TITLE_MAX).collect() }
+
+/// Look up a live task folder by id. Returns `None` if missing, blank (deleted), or malformed.
+pub fn folder_get(st: &State, fid: &str) -> Option<TaskFolder> {
+    if fid.is_empty() { return None }
+    let raw = get(st, &format!("{FOLDER_DEF}{fid}"));
+    if raw.is_empty() { return None }
+    let v: Value = serde_json::from_str(raw).ok()?;
+    let project = v["p"].as_str().unwrap_or("").to_string();
+    if project.is_empty() { return None }
+    let at = v["at"].as_u64().unwrap_or(0);
+    let name = clean_folder_title(get(st, &format!("{FOLDER_NAME}{fid}")));
+    let title = if name.is_empty() { "New folder".to_string() } else { name };
+    Some(TaskFolder { id: fid.to_string(), project, title, at })
+}
+
+/// All live task folders belonging to `project_key`, ordered by creation time then id.
+pub fn folders_of(st: &State, project_key: &str) -> Vec<TaskFolder> {
+    if project_key.is_empty() { return vec![] }
+    let mut out: Vec<TaskFolder> = st.settings.keys()
+        .filter_map(|k| k.strip_prefix(FOLDER_DEF))
+        .filter_map(|fid| folder_get(st, fid))
+        .filter(|f| f.project == project_key)
+        .collect();
+    out.sort_by(|a, b| a.at.cmp(&b.at).then_with(|| a.id.cmp(&b.id)));
+    out
+}
+
+/// When a task folder was collapsed (`sidebar.folder.fold.<fid>`), 0 for open.
+pub fn folder_folded_at(st: &State, fid: &str) -> u64 { num(st, &format!("{FOLDER_FOLD}{fid}")) }
+
+/// The live folder id a thread is filed in for `project_key`, or `""` if unfiled, deleted, or belonging to a different project.
+pub fn thread_folder(st: &State, tid: &str, project_key: &str) -> String {
+    let fid = get(st, &format!("{FOLDER_OF}{tid}"));
+    if fid.is_empty() { return String::new() }
+    match folder_get(st, fid) {
+        Some(f) if f.project == project_key => f.id,
+        _ => String::new(),
+    }
+}
+
+/// Settings to create a new task folder (and optionally file `thread_to_file` into it). Blank title defaults to `"New folder"`.
+pub fn new_folder_sets(st: &State, project_key: &str, title: &str, now: u64, thread_to_file: Option<&str>) -> Option<(String, Vec<(String, String)>)> {
+    if project_key.is_empty() { return None }
+    let clean = clean_folder_title(title);
+    let name = if clean.is_empty() { "New folder".to_string() } else { clean };
+    let mut fid = format!("f{now}");
+    let mut n = 1u32;
+    while !get(st, &format!("{FOLDER_DEF}{fid}")).is_empty() {
+        fid = format!("f{now}-{n}");
+        n += 1;
+    }
+    let mut sets = vec![
+        (format!("{FOLDER_DEF}{fid}"), json!({"p": project_key, "at": now}).to_string()),
+        (format!("{FOLDER_NAME}{fid}"), name),
+    ];
+    if let Some(tid) = thread_to_file.filter(|t| !t.is_empty()) {
+        sets.push((format!("{FOLDER_OF}{tid}"), fid.clone()));
+    }
+    Some((fid, sets))
+}
+
+/// Settings to create a new task folder from a stateless action (`commands/actions.rs` `rename-save` for `"folder-new"`).
+/// Uses a deterministic hash of `(project_key, title, salt)` plus wall-clock `at` so ids never collide.
+pub fn new_folder_sets_stateless(project_key: &str, title: &str, salt: u64, thread_to_file: Option<&str>) -> Option<Vec<(String, String)>> {
+    if project_key.is_empty() { return None }
+    let clean = clean_folder_title(title);
+    let name = if clean.is_empty() { "New folder".to_string() } else { clean };
+    let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in project_key.as_bytes().iter().chain(b"\x1f").chain(name.as_bytes()).chain(&salt.to_le_bytes()) {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    let fid = format!("f{at}-{:06x}", h & 0xff_ffff);
+    let mut sets = vec![
+        (format!("{FOLDER_DEF}{fid}"), json!({"p": project_key, "at": at}).to_string()),
+        (format!("{FOLDER_NAME}{fid}"), name),
+    ];
+    if let Some(tid) = thread_to_file.filter(|t| !t.is_empty()) {
+        sets.push((format!("{FOLDER_OF}{tid}"), fid));
+    }
+    Some(sets)
+}
+
+/// Settings to delete a task folder: clears its def, name, fold, and unfiles any threads currently pointing to it.
+pub fn delete_folder_sets(st: &State, fid: &str) -> Option<Vec<(String, String)>> {
+    folder_get(st, fid)?;
+    let mut sets = vec![
+        (format!("{FOLDER_DEF}{fid}"), String::new()),
+        (format!("{FOLDER_NAME}{fid}"), String::new()),
+        (format!("{FOLDER_FOLD}{fid}"), String::new()),
+    ];
+    let mut unfiled: Vec<String> = st.settings.iter()
+        .filter(|(k, v)| k.starts_with(FOLDER_OF) && v.as_str() == fid)
+        .map(|(k, _)| k.clone())
+        .collect();
+    unfiled.sort();
+    for k in unfiled { sets.push((k, String::new())); }
+    Some(sets)
 }
 /// Where a pinned thread stands under its project: the pins first, in the order they were pinned (a thread of this machine by its pin's time,
 /// one the registry holds after them), then the rest as they came (newest first).
@@ -297,7 +507,7 @@ pub fn project_menu(st: &State, p: &MergedProject, gid: &str, groups: &Groups, n
     let key = &p.key; let pid = pid_of(p);
     let pinned = pinned_at(st, key) > 0;
     let it = |id: &str, label: &str, action: &str, value: &str| json!({"id":id,"label":label,"action":action,"value":value});
-    let mut v = vec![it("pin", if pinned { "Unpin project" } else { "Pin project" }, "project-pin", key), it("swarm", "New swarm", "swarm-new", &pid)];
+    let mut v = vec![it("pin", if pinned { "Unpin project" } else { "Pin project" }, "project-pin", key), it("swarm", "New swarm", "swarm-new", &pid), it("new-folder", "New folder\u{2026}", "folder-new-start", key)];
     if let Some(here) = &p.here {
         v.push(it("rename", "Rename", "proj-rename", here));
         v.push(it("badge", "Badge", "look", here));
@@ -308,11 +518,147 @@ pub fn project_menu(st: &State, p: &MergedProject, gid: &str, groups: &Groups, n
     if !gid.is_empty() && !groups_on(st) { sub.insert(0, it("group", "No group", "group-move", &format!("{key}\u{1f}"))); }
     sub.push(it("new-group", "New group\u{2026}", "group-new-start", key));
     v.push(json!({"id":"move","label":"Move to group","action":"","value":"","sub":sub}));
+    // Waiting on › (what it waits on in the world); on a project that waits: Resume, and Check back in › to put off when it asks
+    match wait_for(st, p) {
+        None => v.push(json!({"id":"wait","label":"Waiting on","action":"","value":"","sub":WAITS.iter().map(|w| it("wait-on", if w.0 == "other" { "Something else" } else { w.1 }, "project-wait", &format!("{key}\u{1f}{}", w.0))).collect::<Vec<_>>()})),
+        Some(_) => {
+            v.push(it("resume", "Resume", "project-wait", &format!("{key}\u{1f}")));
+            v.push(json!({"id":"wait-more","label":"Check back in","action":"","value":"","sub":WAIT_MORE.iter().map(|m| it("wait-more", m.1, "project-wait", &format!("{key}\u{1f}{}", m.0))).collect::<Vec<_>>()}));
+        }
+    }
     // Make quiet (Back to Active on one the person made quiet); one quiet by itself has neither
     if made_quiet(st, p) { v.push(it("quiet", "Back to Active", "project-archive", key)) } else if !is_quiet(st, p, now) { v.push(it("quiet", "Make quiet", "project-archive", key)) }
     if let Some(here) = &p.here { let mut r = it("remove", "Remove project", "proj-remove", here); r["confirm"] = json!(true); v.push(r); }
     json!(v)
 }
+
+// ---- a project's lifecycle: waiting on the world, its age, ready to settle (2026-12-03) ------------------------------------------------
+/// A hardware project waits for days or weeks on something no agent does (boards at the fab, parts in the post, a print, a client's review, a
+/// bench test). Such a project is neither running nor quiet: `sidebar.wait.<key>` = `<on>|<since>|<until>` puts it in the Waiting section,
+/// saying what it waits on and when to look again; at `until` it asks in Needs you ("Boards arrived?") with the answers in the row.
+/// It ends when the person resumes it (the menu, the row's bell, the Needs you row), never by itself: other work in the project (firmware
+/// while the boards are made) does not mean the boards came.
+pub const WAIT: &str = "sidebar.wait.";
+/// What a project can wait on: (id, the row's word, the default days until it asks, what it asks then).
+pub const WAITS: [(&str, &str, u64, &str); 6] = [("fab", "Fab", 7, "Boards arrived?"), ("parts", "Parts", 5, "Parts arrived?"), ("print", "Print", 1, "Print done?"),
+    ("review", "Review", 3, "Review back?"), ("test", "Bench", 2, "Bench test: your move"), ("other", "Other", 7, "Still waiting?")];
+/// The spans a wait can be put off by, from the Needs you row and the menu: (value, words, seconds).
+pub const WAIT_MORE: [(&str, &str, u64); 3] = [("+3d", "3 days", 3 * 86400), ("+1w", "1 week", 7 * 86400), ("+2w", "2 weeks", 14 * 86400)];
+/// A project row says its age from here on (a row of forty "2h" is noise; "3w" on four rows is the point).
+pub const AGE_FROM: u64 = 86400;
+/// A project nothing happened in for this long, with nothing running, asked or waited on, is ready to settle (Make quiet in one press).
+pub const SETTLE_AFTER: u64 = 7 * 86400;
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Wait { pub on: &'static str, pub since: u64, pub until: u64 }
+impl Wait {
+    fn kind(&self) -> (&'static str, &'static str, u64, &'static str) { WAITS.iter().copied().find(|w| w.0 == self.on).unwrap_or(WAITS[5]) }
+    pub fn tag(&self) -> &'static str { self.kind().1 }
+    pub fn asks(&self) -> &'static str { self.kind().3 }
+    pub fn due(&self, now: u64) -> bool { self.until > 0 && self.until <= now }
+    /// When it asks, as the row says it: "in 3d", "today", "due" once it has, "" for a wait with no date.
+    pub fn when(&self, now: u64) -> String {
+        if self.until == 0 { String::new() } else if self.due(now) { "due".into() } else if self.until - now < 86400 { "today".into() } else { format!("in {}", span(self.until - now)) }
+    }
+    fn value(&self) -> String { format!("{}|{}|{}", self.on, self.since, self.until) }
+}
+/// The wait a setting's value holds (`<on>|<since>|<until>`), None for none or one that does not read.
+pub fn wait_parse(v: &str) -> Option<Wait> {
+    let mut it = v.split('|');
+    let on = WAITS.iter().find(|w| Some(w.0) == it.clone().next())?.0; it.next();
+    let since = it.next()?.parse().ok()?; let until = it.next()?.parse().ok()?;
+    Some(Wait { on, since, until })
+}
+pub fn wait_of(st: &State, key: &str) -> Option<Wait> { wait_parse(get(st, &format!("{WAIT}{key}"))) }
+/// An order a thread of the project placed (Buy it: settings/order.rs writes `order.state.<thread>` = `<state>|<when>` at each step it
+/// takes) is a wait nobody has to set: paid or placed, the boards are being made (asks after ORDER_MADE); shipped, they are on their way
+/// (ORDER_SHIPPED); delivered, it asks at once. The newest order of the project counts.
+pub const ORDER_STATE: &str = "order.state.";
+pub const ORDER_MADE: u64 = 10 * 86400;
+pub const ORDER_SHIPPED: u64 = 5 * 86400;
+pub fn order_wait(state: &str, at: u64) -> Option<Wait> {
+    let until = match state { "paid" | "placed" => at + ORDER_MADE, "shipped" => at + ORDER_SHIPPED, "delivered" => at, _ => return None };
+    Some(Wait { on: "fab", since: at, until })
+}
+/// A thread that does nothing but watch its order (`order.wait.<thread>`, no shell, watch or subagent of its own) with no step recorded yet
+/// (`order.state.<thread>`) is an order all the same: its project waits on the fab since the thread last moved, as a placed one does. So a
+/// quiet "Order rev B: 10 boards" is in Waiting as Fab, with no tag, and not in Running for a week.
+fn order_of(p: &MergedProject) -> Option<Wait> {
+    p.threads.iter().filter(|t| t.machine.is_empty()).filter_map(|t| { let st = t.src?;
+        let v = get(st, &format!("{ORDER_STATE}{}", t.id));
+        if let Some((state, at)) = v.split_once('|') { return order_wait(state, at.parse().ok()?) }
+        let watches_only = !get(st, &format!("order.wait.{}", t.id)).is_empty() && get(st, &format!("bg.{}", t.id)).is_empty() && get(st, &format!("watch.{}", t.id)).is_empty()
+            && !st.tasks.values().any(|(p, _, _, _)| p == &t.id) && !t.archived && t.activity > 0;
+        watches_only.then(|| Wait { on: "fab", since: t.activity, until: t.activity + ORDER_MADE })
+    }).max_by_key(|w| w.since)
+}
+/// Whether all a thread does is wait on its order (`order.wait.<thread>`, no turn, shell, watch or subagent of its own).
+fn order_only(f: &Th) -> bool {
+    let Some(st) = f.t.src else { return false };
+    f.word == "monitoring" && !get(st, &format!("order.wait.{}", f.t.id)).is_empty() && get(st, &format!("bg.{}", f.t.id)).is_empty() && get(st, &format!("watch.{}", f.t.id)).is_empty()
+        && !st.tasks.values().any(|(p, _, _, _)| p == &f.t.id)
+}
+/// What a project waits on: the wait the person set, else its order's (unless they resumed it since: `off|<when>|0`).
+pub fn wait_for(st: &State, p: &MergedProject) -> Option<Wait> {
+    let raw = get(st, &format!("{WAIT}{}", p.key));
+    if let Some(w) = wait_parse(raw) { return Some(w) }
+    let off: u64 = raw.strip_prefix("off|").and_then(|r| r.split('|').next()).and_then(|x| x.parse().ok()).unwrap_or(0);
+    order_of(p).filter(|w| w.since > off)
+}
+/// A span in the row's short words: days to two weeks, then weeks, then months ("9d", "5w", "4mo").
+pub fn span(s: u64) -> String { let d = s / 86400; if d < 14 { format!("{}d", d.max(1)) } else if d < 70 { format!("{}w", d / 7) } else { format!("{}mo", d / 30) } }
+/// A project row's age: how long since anything happened in it, "" while that is under AGE_FROM (or never).
+pub fn age(now: u64, last: u64) -> String { let s = now.saturating_sub(last); if last == 0 || s < AGE_FROM { String::new() } else { span(s) } }
+/// What `project-wait` writes for `<key>\u{1f}<what>`: a kind of WAITS starts the wait (asking after its default days), "" ends it, a span of
+/// WAIT_MORE puts off when it asks (an order's wait becomes the person's own then). None for anything else (and for a span on a project that does not wait).
+pub fn wait_sets(st: &State, p: &MergedProject, what: &str, now: u64) -> Option<Vec<(String, String)>> {
+    let key = &p.key; let k = format!("{WAIT}{key}");
+    // Resume: the wait ends; one that came from an order is marked resumed, so the same order does not start it again
+    if what.is_empty() { return Some(vec![(k, if order_of(p).is_some() { format!("off|{now}|0") } else { String::new() })]) }
+    if let Some(m) = WAIT_MORE.iter().find(|m| m.0 == what) { let mut w = wait_for(st, p)?; w.until = now + m.2; return Some(vec![(k, w.value())]) }
+    let kind = WAITS.iter().find(|w| w.0 == what)?;
+    // a project that waits is not also put away or folded out of sight: the wait is where it is found
+    Some(vec![(k, Wait { on: kind.0, since: now, until: now + kind.2 * 86400 }.value()), (format!("sidebar.archived.{key}"), String::new())])
+}
+/// A wait that is due, as its row of Needs you: the project by its name, what it waited on as its label, the question as its line and the
+/// answers in the row (`actions`: Resume, or ask again in three days). A press on the row opens the project's page (`page`).
+fn wait_due_row(c: &Ctx, p: &MergedProject, w: &Wait) -> Value {
+    let act = |label: &str, what: &str| json!({"label":label,"action":"project-wait","value":format!("{}\u{1f}{what}", p.key)});
+    let base = super::merged::row_json(p);
+    json!({"id":format!("wait:{}", qid(c.hub, &pid_of(p))),"kind":"wait","title":p.name,"project":p.name,"projectKey":p.key,"nav":"","page":qid(c.hub, &pid_of(p)),
+        "icon":base["icon"],"color":base["color"],"css":base["css"],
+        "waitOn":w.on,"waitTag":w.tag(),"waitSince":span(c.now.saturating_sub(w.since)),"waitWhen":w.when(c.now),"waitOver":true,"until":w.until,
+        "label":w.tag(),"tone":"wait","glyph":"clock","word":"needs","want":"check","status":"waiting","state":"idle","detail":w.asks(),"ago":span(c.now.saturating_sub(w.since)),
+        "actions":[act("Resume", ""), act("+3d", "+3d")]})
+}
+/// Whether a project is ready to settle: nothing of it shows (runs, asks, stopped unseen, a live swarm), it waits on nothing, it is not pinned
+/// or quiet already, nothing happened in it for SETTLE_AFTER and the person was not in it within ACTIVE.
+fn settle_ready(st: &State, p: &MergedProject, shows: bool, now: u64) -> bool {
+    !shows && pinned_at(st, &p.key) == 0 && wait_for(st, p).is_none() && !is_quiet(st, p, now) && p.last_activity > 0 && p.last_activity + SETTLE_AFTER <= now && visited_at(st, p) + ACTIVE <= now
+}
+/// The last sweep (`projects-settle`): `sidebar.swept` = `<when>\u{1f}<key>\u{1f}<key>…`, its keys while it can still be undone.
+pub const SWEPT: &str = "sidebar.swept";
+pub const SWEEP_UNDO: u64 = 600;
+fn swept(st: &State, now: u64) -> Option<Vec<String>> {
+    let v = get(st, SWEPT); let mut it = v.split('\u{1f}'); let at: u64 = it.next()?.parse().ok()?;
+    (at + SWEEP_UNDO > now).then(|| it.filter(|k| !k.is_empty()).map(String::from).collect())
+}
+/// The names of the projects of these keys, by name, apart by ", " (what a sweep takes, in its button's tip).
+fn names_of(rows: &[MergedProject], keys: &[String]) -> String { let mut n: Vec<&str> = rows.iter().filter(|p| keys.contains(&p.key)).map(|p| p.name.as_str()).collect(); n.sort_by_key(|x| x.to_lowercase()); n.join(", ") }
+/// Whether the person has not read a finished thread's newest reply (the settle clock's own mark, state/autosettle.rs `read`): a thread of
+/// this machine that is theirs. Recently finished lists these first and keeps them past its two days.
+fn unread(f: &Th) -> bool {
+    let Some(st) = f.t.src else { return false };
+    if !f.t.machine.is_empty() || f.word != "done" || f.kid || !own(st, &f.t.id) { return false }
+    let out = { let o = get(st, &format!("autosettle.output.{}", f.t.id)); if o.is_empty() { st.ext.sum.get(&f.t.id).map_or("", |s| s.output.as_str()) } else { o } };
+    !out.is_empty() && out != get(st, &format!("autosettle.read.{}", f.t.id))
+}
+/// How long an unread result stays in Recently finished (a read one leaves after home::RECENT), and how many rows the section lists.
+pub const UNREAD_KEEP: u64 = 14 * 86400;
+pub const RECENT_ROWS: usize = 8;
+/// The unread results a folded Recently finished still lists (its head says how many there are)
+pub const RECENT_FOLDED: usize = 3;
+/// The rows of Needs you, Running and Waiting under which a shut New results still lists its first results (`build`).
+pub const FOCUS_ROOM: usize = 10;
 
 // ---- the sections ---------------------------------------------------------------------------------------------------------
 pub struct Ctx<'a> {
@@ -368,10 +714,10 @@ fn swarms_of(p: &MergedProject, c: &Ctx) -> Vec<SwarmEntry> {
                     "id": qid(c.hub, room), "name": nav.name, "state": state_str, "members": nav.threads.len(),
                     "working": l.working, "monitoring": l.monitoring, "settled": l.settled,
                     "ago": crate::sidebar::ago(c.now, nav.last), "nav": format!("@room:{room}"),
-                    "kind": "swarm", "word": word, "title": l.title,
+                    "kind": "swarm", "word": word, "title": l.title, "detail": super::home::swarm_detail(s, &nav.threads),
                     "say": l.need.as_ref().map_or_else(|| say(word).to_string(), |n| n.line.clone()),
                     "need": l.need.as_ref().map_or(Value::Null, |n| n.json(&if c.hub.is_empty() { String::new() } else { format!("{}|", c.hub) }, room)),
-                    "want": want_str, "label": label, "tone": tone, "status": dot_word(word),
+                    "want": want_str, "label": label, "tone": tone, "status": dot_word(word), "glyph": "layers",
                     "settle": settle, "menu": menu,
                     "machine": machine, "mark": mark_of(p, machine),
                     "project": p.name, "projectKey": p.key, "off": false, "activity": l.activity
@@ -401,8 +747,8 @@ fn ended_swarms_of(p: &MergedProject, c: &Ctx) -> Vec<Value> {
                     "id": qid(c.hub, room), "name": nav.name, "state": nav.state, "members": nav.threads.len(),
                     "working": 0, "monitoring": false, "settled": true,
                     "ago": crate::sidebar::ago(c.now, nav.last), "nav": format!("@room:{room}"),
-                    "kind": "swarm", "word": word, "title": nav.name, "say": say_w,
-                    "need": Value::Null, "want": "", "label": label, "tone": tone, "status": status,
+                    "kind": "swarm", "word": word, "title": nav.name, "say": say_w, "detail": super::home::swarm_detail(s, &nav.threads),
+                    "need": Value::Null, "want": "", "label": label, "tone": tone, "status": status, "glyph": if done { "circle-check" } else { "layers" },
                     "settle": "", "menu": [],
                     "machine": machine, "mark": mark_of(p, machine),
                     "project": p.name, "projectKey": p.key, "off": false, "activity": nav.last
@@ -440,6 +786,21 @@ fn project_row(st: &State, c: &Ctx, p: &MergedProject, ths: &[Th], gid: &str, gr
     let on_show = |f: &Th| !c.selected.is_empty() && f.t.id == c.selected;
     let sw = swarms_of(p, c);
     let sw_unfolded: Vec<&SwarmEntry> = sw.iter().filter(|x| !x.settled && (x.word == "running" || (x.word == "idle" && c.now.saturating_sub(x.activity) < crate::sidebar::SWARM_STALE))).collect();
+    // Filed non-pinned threads are grouped into their folder; in attention-only mode, a filed thread that needs the person
+    // still appears in the top-level `Needs you` section (so asks are never hidden) as well as inside its folder.
+    let proj_folders = folders_of(st, &p.key);
+    let mut by_folder: HashMap<String, Vec<&Th>> = HashMap::new();
+    let mut filed_ids: HashSet<&str> = HashSet::new();
+    if q.is_empty() && !proj_folders.is_empty() {
+        for f in ths.iter().filter(|f| !f.kid && !f.t.archived && !f.t.pinned) {
+            let fid = thread_folder(st, &f.t.id, &p.key);
+            if !fid.is_empty() {
+                filed_ids.insert(f.t.id.as_str());
+                by_folder.entry(fid).or_default().push(f);
+            }
+        }
+    }
+    let has_selected_in_folder = by_folder.values().any(|v| v.iter().any(|f| on_show(f)));
     let (rows, done_rows, done_count, done_open, done_toggle, folded, under) = if every && q.is_empty() {
         // Settings' "Only threads that need attention" off: active threads stay directly under the project, while completed (`done`)
         // and settled threads collapse into a collapsed-by-default `Done (N)` fold under the project.
@@ -447,7 +808,7 @@ fn project_row(st: &State, c: &Ctx, p: &MergedProject, ths: &[Th], gid: &str, gr
         let done_open_req = c.open.contains(&done_toggle);
         let mut active_ths: Vec<&Th> = vec![];
         let mut done_ths: Vec<&Th> = vec![];
-        for f in ths.iter().filter(|f| (!f.kid && !f.t.archived) || on_show(f)) {
+        for f in ths.iter().filter(|f| ((!f.kid && !f.t.archived) || on_show(f)) && !filed_ids.contains(f.t.id.as_str())) {
             if is_done_fold(f) {
                 if on_show(f) && !done_open_req { active_ths.push(f); } else { done_ths.push(f); }
             } else {
@@ -455,22 +816,22 @@ fn project_row(st: &State, c: &Ctx, p: &MergedProject, ths: &[Th], gid: &str, gr
             }
         }
         active_ths.sort_by_key(|f| pin_rank(f));
-        let has_selected = active_ths.iter().any(|f| on_show(f)) || done_ths.iter().any(|f| on_show(f));
+        let has_selected = has_selected_in_folder || active_ths.iter().any(|f| on_show(f)) || done_ths.iter().any(|f| on_show(f));
         let folded = folded_at(st, &p.key) > 0 && !has_selected;
         let under_active = active_ths.len().min(PAGE);
         let done_total = done_ths.len();
         let done_count = if folded { 0 } else { done_total };
         let done_open = !folded && done_total > 0 && done_open_req;
-        let rows: Vec<Value> = if folded { vec![] } else { active_ths.iter().take(under_active).map(|f| thread_row(c.hub, c.now, p, f)).collect() };
-        let done_rows: Vec<Value> = if done_open { done_ths.iter().take(PAGE).map(|f| thread_row(c.hub, c.now, p, f)).collect() } else { vec![] };
-        let under = under_active + done_total + sw_unfolded.len();
+        let rows: Vec<Value> = if folded { vec![] } else { active_ths.iter().take(under_active).map(|f| thread_row_with(c.hub, c.now, p, f, &proj_folders, "")).collect() };
+        let done_rows: Vec<Value> = if done_open { done_ths.iter().take(PAGE).map(|f| thread_row_with(c.hub, c.now, p, f, &proj_folders, "")).collect() } else { vec![] };
+        let under = under_active + done_total + sw_unfolded.len() + proj_folders.len();
         (rows, done_rows, done_count, done_open, if done_count > 0 { done_toggle } else { String::new() }, folded, under)
     } else {
-        let mut shown: Vec<&Th> = ths.iter().filter(|f| if q.is_empty() { (!f.needs || snoozed(f, c.now)) && ((f.show && !f.kid && !snoozed(f, c.now)) || on_show(f)) } else { crate::sidebar::word_hit(&f.t.title, q) }).collect();
+        let mut shown: Vec<&Th> = ths.iter().filter(|f| if q.is_empty() { !filed_ids.contains(f.t.id.as_str()) && (!f.needs || snoozed(f, c.now)) && ((f.show && !f.kid && !snoozed(f, c.now)) || on_show(f)) } else { crate::sidebar::word_hit(&f.t.title, q) }).collect();
         // a pinned thread is a fixed row of its project: first, where it was pinned, whatever runs or stops below it (and never cut by UNDER)
         if q.is_empty() { shown.sort_by_key(|f| pin_rank(f)); }
-        // At most its two pins and one other: the one on show, else the newest stop that still wants a look. Nothing folds: the rows under a project are few and fixed, so there is no chevron (the person, 2026-11-15: "the
-        // max number of threads viewable under a project are 2 pinned plus one active ... it should not be collapsible anyway")
+        // At most its two pins and one other: the one on show, else the newest stop that still wants a look (the person, 2026-11-15: "the
+        // max number of threads viewable under a project are 2 pinned plus one active"); since 2026-12-03 their chevron folds them away as every other list does
         if q.is_empty() && !every {
             let mut other: Vec<&Th> = shown.iter().filter(|f| !f.t.pinned).copied().collect();
             // what runs is a row of Running (`build`), not repeated here: under a project, its pins, the thread on show, else its newest stop
@@ -480,21 +841,68 @@ fn project_row(st: &State, c: &Ctx, p: &MergedProject, ths: &[Th], gid: &str, gr
             shown = pins.into_iter().chain(other.into_iter().take(1)).collect();
         }
         let under_threads = shown.len().min(if every { PAGE } else { UNDER });
-        let rows: Vec<Value> = shown.iter().take(under_threads).map(|f| thread_row(c.hub, c.now, p, f)).collect();
-        (rows, vec![], 0, false, String::new(), false, 0)
+        // its chevron folds these few rows away too (the person, 2026-12-03: every row with something under it folds); the thread on show stays
+        let has_selected = has_selected_in_folder || shown.iter().take(under_threads).any(|f| on_show(f));
+        let folded = q.is_empty() && folded_at(st, &p.key) > 0 && !has_selected;
+        let under = if q.is_empty() { under_threads + proj_folders.len() } else { 0 };
+        let rows: Vec<Value> = if folded { vec![] } else { shown.iter().take(under_threads).map(|f| thread_row_with(c.hub, c.now, p, f, &proj_folders, "")).collect() };
+        (rows, vec![], 0, false, String::new(), folded, under)
+    };
+    let folders_json: Vec<Value> = if q.is_empty() && !folded && !proj_folders.is_empty() {
+        proj_folders.iter().map(|fld| {
+            let mut fths: Vec<&Th> = by_folder.remove(&fld.id).unwrap_or_default();
+            fths.sort_by_key(|f| (is_done_fold(f), std::cmp::Reverse(f.t.activity)));
+            let open = folder_folded_at(st, &fld.id) == 0;
+            let capped: Vec<&Th> = fths.into_iter().take(PAGE).collect();
+            let count = capped.len();
+            let render_row = |f: &&Th| {
+                let mut row = thread_row_with(c.hub, c.now, p, f, &proj_folders, &fld.id);
+                if is_done_fold(f) { row["faded"] = json!(true); }
+                row
+            };
+            // When collapsed and holding the selected thread, keep open: false (chevron-right, count unchanged)
+            // while still exposing just the selected row so the open thread is never hidden.
+            let frows: Vec<Value> = if open {
+                capped.iter().map(render_row).collect()
+            } else {
+                capped.iter().filter(|f| on_show(f)).map(render_row).collect()
+            };
+            let menu = json!([
+                {"id":"rename","label":"Rename folder","action":"folder-rename-start","value":fld.id},
+                {"id":"fold","label":if open { "Collapse" } else { "Expand" },"action":"folder-fold","value":fld.id},
+                {"id":"delete","label":"Delete folder","action":"folder-delete","value":fld.id,"note":"Threads move back to the project"},
+            ]);
+            json!({
+                "id": fld.id,
+                "title": fld.title,
+                "project": p.key,
+                "count": count,
+                "open": open,
+                "toggle": fld.id,
+                "fold": "folder-fold",
+                "threads": frows,
+                "menu": menu,
+            })
+        }).collect()
+    } else {
+        vec![]
     };
     let rows = nest_on_show(c, p, ths, rows);
     r["id"] = json!(qid(c.hub, &pid_of(p)));
     r["title"] = json!(p.name);
     r["pinned"] = json!(pinned_at(st, &p.key) > 0);
     r["threads"] = json!(rows);
+    if !folders_json.is_empty() {
+        r["folders"] = json!(folders_json);
+    }
     if done_count > 0 {
         r["done"] = json!(done_rows);
         r["doneCount"] = json!(done_count);
         r["doneOpen"] = json!(done_open);
         r["doneToggle"] = json!(done_toggle);
     }
-    r["more"] = json!(ths.len().saturating_sub(r["threads"].as_array().map_or(0, Vec::len) + r["done"].as_array().map_or(0, Vec::len)));
+    let folder_shown: usize = r["folders"].as_array().map_or(0, |fs| fs.iter().map(|f| f["threads"].as_array().map_or(0, Vec::len)).sum());
+    r["more"] = json!(ths.len().saturating_sub(r["threads"].as_array().map_or(0, Vec::len) + r["done"].as_array().map_or(0, Vec::len) + folder_shown));
     // no count of the threads it does not list: a bare number on the row read as noise (the person, 2026-11-15); they are on its page
     r["rest"] = json!(0);
     // its live swarms (a swarm that needs the person is in Needs you, not repeated here; collapsed projects only keep running swarms; stale 0-working swarms stay off the sidebar)
@@ -513,11 +921,15 @@ fn project_row(st: &State, c: &Ctx, p: &MergedProject, ths: &[Th], gid: &str, gr
 
     // no fold while only what needs attention is listed (an older client draws a chevron only for a `fold` action with rows to hide: none);
     // with every thread listed, a chevron folds them away (its counts stay, and its asks are in Needs you)
-    if every && q.is_empty() && under > 0 { r["fold"] = json!("project-fold"); r["folded"] = json!(folded); r["under"] = json!(under); }
+    if q.is_empty() && under > 0 { r["fold"] = json!("project-fold"); r["folded"] = json!(folded); r["under"] = json!(under); }
     else { r["fold"] = json!(""); r["folded"] = json!(false); r["under"] = json!(0); }
     r["swarms"] = json!(live);
     r["group"] = json!(gid);
     r["archived"] = json!(made_quiet(st, p)); r["quiet"] = json!(is_quiet(st, p, c.now));
+    // its lifecycle: how old it is (said only when that says something), what it waits on, and whether it is ready to settle in one press
+    r["age"] = json!(age(c.now, p.last_activity));
+    // (a wait that is due says so in Needs you and nowhere else: its project's row is plain again)
+    if let Some(w) = wait_for(st, p).filter(|w| !w.due(c.now)) { r["waitTag"] = json!(w.tag()); r["waitWhen"] = json!(w.when(c.now)); r["waitOver"] = json!(w.due(c.now)); r["wake"] = json!(format!("{}\u{1f}", p.key)); }
     r["menu"] = project_menu(st, p, gid, groups, c.now);
     r["nav"] = json!(p.key);
     // the machines' dots: one per machine that has it, dim when away or off
@@ -582,15 +994,18 @@ fn chat_row(st: &State, c: &Ctx, id: &str, t: &crate::state::Thread) -> Value {
         json!([{"label":"1 hour","value":format!("{q}|1h")},{"label":"Tomorrow","value":format!("{q}|tomorrow")},{"label":"1 week","value":format!("{q}|1w")}])
     };
     let settle = if t.archived || se || live(w) || w == "needs" { String::new() } else { q.clone() };
-    json!({
+    let mut r = json!({
         "id": q, "title": if t.title.is_empty() { "New chat" } else { t.title.as_str() }, "provider": t.provider,
         "word": w, "say": say(w), "want": wn, "status": dot_word(w), "state": turn_word(w),
         "depth": 0, "children": 0, "expanded": false, "agents": "",
         "ago": crate::sidebar::ago(c.now, t.activity), "activity": t.activity, "pinned": t.pinned,
         "machine": "", "mark": Value::Null, "project": crate::sidebar::CHATS_TITLE, "projectKey": "",
         "chat": true, "canChild": false, "off": false, "nav": q, "hide": "", "lead": [],
-        "label": lbl, "tone": tone, "snooze": snooze, "settle": settle, "menu": menu,
-    })
+        "label": lbl, "tone": tone, "glyph": glyph(w, wn), "snooze": snooze, "settle": settle, "menu": menu,
+    });
+    super::home::enrich(&mut r, Some(st), id, w, "");
+    r["checks"] = json!("");
+    r
 }
 
 /// The sections, top to bottom. `bub` is the uberbot's sidebar row (screen.rs `bots`), or null.
@@ -602,14 +1017,14 @@ pub fn build(st: &State, rows: &[MergedProject], bub: &Value, c: &Ctx) -> Value 
     let mut needs: Vec<(u8, u64, Value)> = vec![];
     for (p, ths) in rows.iter().zip(&facts_of) { for f in ths.iter().filter(|f| f.needs && !snoozed(f, c.now)) {
         if !c.query.is_empty() && !hit(&f.t.title, c.query) && !hit(&p.name, c.query) { continue }
-        let r = thread_row(c.hub, c.now, p, f);
+        let r = with_project_mark(thread_row(c.hub, c.now, p, f), p);
         let rank = match r["want"].as_str().unwrap_or("") { "approval" => 0, "question" | "sign-in" => 1, "failed" => 2, _ => 3 };
         needs.push((rank, f.t.activity, r));
     } }
     // a live swarm that waits on the person (a guard paused it, a member asks) or whose member failed: in Needs you, opening its page
     for p in rows { for x in swarms_of(p, c) { if x.settled || !matches!(x.word, "needs" | "failed") { continue }
         if !c.query.is_empty() && !hit(text_of(&x.row, "title"), c.query) && !hit(&p.name, c.query) { continue }
-        needs.push((if x.word == "needs" { 1 } else { 2 }, x.activity, x.row)); } }
+        needs.push((if x.word == "needs" { 1 } else { 2 }, x.activity, with_project_mark(x.row, p))); } }
     // an ask outside every project (a bot's chat, a room's run, a scratch chat; a linked machine's too) is in Needs you like any other (a swarm's member is
     // not: its swarm's row says what it asks, swarm_need.rs)
     { let listed: HashSet<&str> = rows.iter().flat_map(|p| p.threads.iter().map(|t| t.id.as_str())).collect();
@@ -624,53 +1039,118 @@ pub fn build(st: &State, rows: &[MergedProject], bub: &Value, c: &Ctx) -> Value 
           let mt = MergedThread { machine: machine.clone(), id: id.clone(), title: t.title.clone(), activity: t.activity, pinned: t.pinned, archived: t.archived, src: Some(s), status: String::new() };
           let w = want(&mt, "needs");
           let mark = if machine.is_empty() { Value::Null } else { crate::mirror::mark_of(&machine, false) };
-          needs.push((if w == "approval" { 0 } else { 1 }, t.activity, json!({"id":qid(c.hub,id),"title":t.title,"provider":t.provider,"word":"needs","say":say("needs"),"want":w,"status":"blocked","state":"idle","depth":0,"children":0,"expanded":false,"agents":"",
-              "ago":crate::sidebar::ago(c.now,t.activity),"activity":t.activity,"pinned":t.pinned,"machine":machine,"mark":mark,"project":place,"projectKey":"","chat":is_chat,"off":false,"nav":qid(c.hub,id)})));
+          let mut r = json!({"id":qid(c.hub,id),"title":t.title,"provider":t.provider,"word":"needs","say":say("needs"),"want":w,"status":"blocked","state":"idle","depth":0,"children":0,"expanded":false,"agents":"",
+              "ago":crate::sidebar::ago(c.now,t.activity),"activity":t.activity,"pinned":t.pinned,"machine":machine,"mark":mark,"project":place,"projectKey":"","chat":is_chat,"off":false,"nav":qid(c.hub,id),"glyph":glyph("needs",w)});
+          super::home::enrich(&mut r, Some(s), id, "needs", "");
+          r["checks"] = json!("");
+          needs.push((if w == "approval" { 0 } else { 1 }, t.activity, r));
       } } }
+    // a wait that is due asks last (an approval, a question and a stop come first): the longest overdue first
+    for p in rows { if let Some(w) = wait_for(st, p).filter(|w| w.due(c.now)) {
+        if !c.query.is_empty() && !hit(&p.name, c.query) { continue }
+        needs.push((4, u64::MAX - w.until, wait_due_row(c, p, &w))); } }
     needs.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
+    // a stop's row is two lines like an ask's (its title, then its label, project and age): why it stopped is said once it is the thread on
+    // show. Seven rows of three lines pushed everything that waits off the first screen
+    { let sel = json!(qid(c.hub, c.selected));
+      for (_, _, r) in needs.iter_mut() { if matches!(r["want"].as_str(), Some("failed" | "stopped")) && (c.selected.is_empty() || r["id"] != sel) { if let Some(o) = r.as_object_mut() { o.remove("detail"); o.remove("next"); } } } }
     if !needs.is_empty() { out.push(json!({"id":"needs","kind":"threads","title":"Needs you","count":needs.len(),"rows":needs.into_iter().map(|x| x.2).collect::<Vec<_>>()})); }
     // Running: what works now, every project's in one list (the newest first), each row naming its project. With every thread listed
     // (`sidebar.attention` off) they stay under their projects, as before
+    let uber = st.bots_nav.get(get(st, "uber.bot")).map(|b| b.thread.as_str()).filter(|t| !t.is_empty());
     if attention_only(st) {
         let mut running: Vec<(u64, Value)> = vec![];
         for (p, ths) in rows.iter().zip(&facts_of) {
+            let waits = wait_for(st, p).is_some();
             for f in ths.iter().filter(|f| !f.needs && f.show && !f.kid && live(f.word) && !snoozed(f, c.now)) {
+                // a thread that only watches its order while the project waits on the fab: the project's row of Waiting stands for it
+                if waits && order_only(f) { continue }
                 if !c.query.is_empty() && !hit(&f.t.title, c.query) && !hit(&p.name, c.query) { continue }
-                running.push((f.t.activity, thread_row(c.hub, c.now, p, f)));
+                running.push((f.t.activity, with_project_mark(thread_row(c.hub, c.now, p, f), p)));
             }
             for x in swarms_of(p, c) { if x.settled || x.word != "running" { continue }
                 if !c.query.is_empty() && !hit(text_of(&x.row, "title"), c.query) && !hit(&p.name, c.query) { continue }
-                running.push((x.activity, x.row)); }
+                running.push((x.activity, with_project_mark(x.row, p))); }
         }
         for (id, t) in st.threads.iter().filter(|(id, t)| t.project == crate::sidebar::CHATS && !t.deleted && !t.archived && !st.run_hidden(id) && !crate::state::visible::swarm_member(st, id)) {
             let w = status(st, id);
             let until = st.snooze_until.get(id).copied().unwrap_or(0);
-            if w == "needs" || !live(w) || until > c.now { continue }
+            if w == "needs" || !live(w) || until > c.now || uber == Some(id.as_str()) { continue }
             if !c.query.is_empty() && !hit(&t.title, c.query) && !hit(crate::sidebar::CHATS_TITLE, c.query) { continue }
             running.push((t.activity, chat_row(st, c, id, t)));
         }
         running.sort_by(|a, b| b.0.cmp(&a.0));
         if !running.is_empty() { out.push(json!({"id":"running","kind":"threads","title":"Running","count":running.len(),"rows":running.into_iter().map(|x| x.1).collect::<Vec<_>>()})); }
     }
-    // Snoozed: what the person put off (a stop, or work they do not want to watch), soonest to wake first; folded, and gone when empty
+    // Recently finished: what completed in the last two days, newest first, each row saying what it did (present/home.rs). The person reads results
+    // here without opening every thread; a row leaves by age, not by being settled. Swarm members stay rolled up under their parent swarm, and the
+    // section folds by default so finished rows do not crowd active work in the narrow sidebar.
+    let mut recent_peek: Vec<Value> = vec![];
+    { let mut recent: Vec<(u64, Value)> = vec![];
+      for (p, ths) in rows.iter().zip(&facts_of) {
+          for f in ths.iter().filter(|f| !f.t.archived && !snoozed(f, c.now) && !st.swarm_of.contains_key(&f.t.id)) {
+              // a result the person has not read stays (UNREAD_KEEP) and is listed first; a read one leaves after two days
+              let un = unread(f) && c.now.saturating_sub(f.t.activity) <= UNREAD_KEEP;
+              if !un && !super::home::is_recent(f.word, f.t.activity, c.now, f.kid) { continue }
+              if !c.query.is_empty() && !hit(&f.t.title, c.query) && !hit(&p.name, c.query) { continue }
+              let mut r = concise(with_project_mark(thread_row(c.hub, c.now, p, f), p)); if un { r["unread"] = json!(true); r["label"] = json!("Unread"); }
+              recent.push((f.t.activity + if un { 1 << 40 } else { 0 }, r));
+          }
+          for r in ended_swarms_of(p, c) { let at = r["activity"].as_u64().unwrap_or(0);
+              if r["state"] != "done" || c.now.saturating_sub(at) > super::home::RECENT { continue }
+              if !c.query.is_empty() && !hit(text_of(&r, "title"), c.query) && !hit(&p.name, c.query) { continue }
+              recent.push((at, concise(with_project_mark(r, p)))); }
+      }
+      for (id, t) in st.threads.iter().filter(|(id, t)| t.project == crate::sidebar::CHATS && !t.deleted && !t.archived && !st.run_hidden(id) && !crate::state::visible::swarm_member(st, id)) {
+          if !super::home::is_recent(status(st, id), t.activity, c.now, false) || st.snooze_until.get(id).copied().unwrap_or(0) > c.now { continue }
+          if !c.query.is_empty() && !hit(&t.title, c.query) && !hit(crate::sidebar::CHATS_TITLE, c.query) { continue }
+          recent.push((t.activity, concise(chat_row(st, c, id, t))));
+      }
+      recent.sort_by(|a, b| b.0.cmp(&a.0));
+      recent.truncate(RECENT_ROWS);
+      if !recent.is_empty() {
+          // folded, it still lists what the person has not read (a result waiting for a look is theirs to act on); the read ones are behind the fold
+          let open = c.open.contains("sec:recent") || !c.query.is_empty();
+          let unread_ids: Vec<String> = recent.iter().filter(|x| x.1["unread"] == true)
+              .map(|x| text_of(&x.1, "id").rsplit('|').next().unwrap_or("").to_string())
+              .filter(|id| !id.is_empty()).collect();
+          let (n, un) = (recent.len(), unread_ids.len());
+          let shown: Vec<Value> = if open { recent.into_iter().map(|x| x.1).collect() } else {
+              recent.into_iter().map(|x| x.1).filter(|r| r["unread"] == true).take(RECENT_FOLDED).map(|mut r| { if let Some(o) = r.as_object_mut() { for k in ["detail", "next"] { o.remove(k); } } r }).collect() };
+          // shut with something unread it is "Unread n" (n unread, the first RECENT_FOLDED listed and `more` saying how many are behind
+          // it); open, or with nothing unread, "Recently finished n" (without repeating "<n> unread" when every row is unread)
+          let news = !open && un > 0;
+          let names = shown.iter().map(|r| text_of(r, "title")).collect::<Vec<_>>().join(", ");
+          if news { recent_peek = shown.clone(); }
+          let shown = if news { vec![] } else { shown };
+          let more = 0;
+          let mut sec = json!({"id":"recent","kind":"threads","title":if news { "Unread" } else { "Recently finished" },"count":if news { un } else { n },"fold":true,"open":open,"toggle":"sec:recent",
+              "summary":if open && un > 0 && un < n { format!("{un} unread") } else if news { names } else { String::new() },"summaryTone":if open && un > 0 && un < n { "ok" } else { "" },"more":more,"rows":shown});
+          if un > 0 && c.query.is_empty() {
+              sec["headAction"] = json!({"label":"Mark all read","action":"recent-read-all","value":unread_ids.join("\u{1f}"),"hint":"Mark all finished results as read"});
+          }
+          out.push(sec); } }
+    // Reminders & tasks: what is coming up (the reminders set, the open items of the task board), as the bots' ticker last read them
+    { let a = super::home::agenda_section(super::home::agenda(), c.query, c.open.contains("sec:agenda"), |t| qid(c.hub, t)); if !a.is_null() { out.push(a); } }
+    // Snoozed: what the person put off (a stop, or work they do not want to watch), soonest to wake first. They are rows of Waiting (below, with
+    // the projects that wait on the world): one place for everything that is neither the person's move nor an agent's
+    let snoozed_rows: Vec<Value>;
     { let mut snz: Vec<(u64, Value)> = vec![];
       for (p, ths) in rows.iter().zip(&facts_of) { for f in ths.iter().filter(|f| snoozed(f, c.now) && !f.kid && (f.show || f.needs)) {
           if !c.query.is_empty() && !hit(&f.t.title, c.query) && !hit(&p.name, c.query) { continue }
-          let mut r = thread_row(c.hub, c.now, p, f); let until = snooze_end(f);
-          r["wake"] = json!(format!("{}|off", qid(c.hub, &f.t.id))); r["until"] = json!(until); r["ago"] = json!(crate::sidebar::ago(until, c.now)); r["snooze"] = json!([]); r["settle"] = json!("");
+          let mut r = with_project_mark(thread_row(c.hub, c.now, p, f), p); let until = snooze_end(f);
+          r["wake"] = json!(format!("{}|off", qid(c.hub, &f.t.id))); r["until"] = json!(until); r["ago"] = json!(crate::sidebar::ago(until, c.now)); r["status"] = json!("snoozed"); r["glyph"] = json!("clock"); r["tone"] = json!(""); r["want"] = json!(""); r["label"] = json!(""); r["snooze"] = json!([]); r["settle"] = json!("");
           snz.push((until, r)); } }
       for (id, t) in st.threads.iter().filter(|(id, t)| t.project == crate::sidebar::CHATS && !t.deleted && !t.archived && !st.run_hidden(id) && !crate::state::visible::swarm_member(st, id)) {
           let until = st.snooze_until.get(id).copied().unwrap_or(0);
           if until <= c.now || status(st, id) == "needs" { continue }
           if !c.query.is_empty() && !hit(&t.title, c.query) && !hit(crate::sidebar::CHATS_TITLE, c.query) { continue }
           let mut r = chat_row(st, c, id, t);
-          r["wake"] = json!(format!("{}|off", qid(c.hub, id))); r["until"] = json!(until); r["ago"] = json!(crate::sidebar::ago(until, c.now)); r["snooze"] = json!([]); r["settle"] = json!("");
+          r["wake"] = json!(format!("{}|off", qid(c.hub, id))); r["until"] = json!(until); r["ago"] = json!(crate::sidebar::ago(until, c.now)); r["status"] = json!("snoozed"); r["glyph"] = json!("clock"); r["tone"] = json!(""); r["want"] = json!(""); r["label"] = json!(""); r["snooze"] = json!([]); r["settle"] = json!("");
           snz.push((until, r));
       }
       snz.sort_by(|a, b| a.0.cmp(&b.0));
-      if !snz.is_empty() {
-          let open = c.open.contains("sec:snoozed") || !c.query.is_empty();
-          out.push(json!({"id":"snoozed","kind":"threads","title":"Snoozed","count":snz.len(),"fold":true,"open":open,"toggle":"sec:snoozed","rows":if open { snz.into_iter().map(|x| x.1).collect::<Vec<_>>() } else { vec![] }})); } }
+      snoozed_rows = snz.into_iter().map(|x| x.1).collect(); }
     // Quick Chats (project-free threads): active unsettled chats (plus pinned or currently open), newest first; search includes settled chats too; omitted when empty
     {
         let mut chats: Vec<(&str, &crate::state::Thread)> = st.threads.iter()
@@ -699,17 +1179,30 @@ pub fn build(st: &State, rows: &[MergedProject], bub: &Value, c: &Ctx) -> Value 
     }
     // the projects: pinned, the bench (Recent), by group, all the rest, quiet
     let (mut pinned, mut active, mut quiet): (Vec<(u64, Value)>, Vec<(u64, Value)>, Vec<Value>) = (vec![], vec![], vec![]);
+    let mut waiting: Vec<(u64, Value)> = vec![];
     let mut rest: Vec<(String, Value)> = vec![];
     let mut groups: Vec<(String, String, Vec<Value>)> = vec![];
     let all = Groups::of(st, rows);
     let held = rows.iter().zip(&facts_of).find(|(_, ths)| ths.iter().any(|f| f.t.id == c.selected)).map(|(p, _)| p.key.clone()).unwrap_or_default();
     for (p, ths) in rows.iter().zip(&facts_of) {
         let gid = all.of_project(st, p);
-        let row = project_row(st, c, p, ths, &gid, &all);
+        let mut row = project_row(st, c, p, ths, &gid, &all);
         if !c.query.is_empty() && !hit(&p.name, c.query) && !ths.iter().any(|f| crate::sidebar::word_hit(&f.t.title, c.query)) && row["swarms"].as_array().map_or(true, |a| a.is_empty()) { continue }
         let pin = pinned_at(st, &p.key);
         let shows = ths.iter().any(|f| f.show && !f.kid && !snoozed(f, c.now)) || row["swarms"].as_array().map_or(false, |a| !a.is_empty()) || row["running"].as_u64().unwrap_or(0) > 0 || row["needsCount"].as_u64().unwrap_or(0) > 0;
+        let shows = shows || wait_for(st, p).is_some_and(|w| w.due(c.now));
+        if settle_ready(st, p, shows, c.now) { row["settleReady"] = json!(true); row["settle"] = json!(p.key); row["settleAction"] = json!("project-archive"); }
         if pin > 0 { pinned.push((pin, row)); continue }
+        // a project that waits on the world is in Waiting, the soonest to ask first (one with no date last, the longest wait first); it stays
+        // there while the person is in it, so no row moves under the pointer. One whose wait is due has left it: its row of Needs you is the
+        // one place that says so, and the project itself is on the bench (it has something for the person)
+        if let Some(w) = wait_for(st, p).filter(|w| !w.due(c.now) || !c.query.is_empty()) { row["kind"] = json!("project");
+            // one line each: nothing is listed under a project that waits but the thread on show (what runs or asks in it is in Running and Needs you)
+            let sel = json!(qid(c.hub, c.selected));
+            if let Some(t) = row["threads"].as_array_mut() { t.retain(|x| x["id"] == sel); }
+            for k in ["folders", "done", "swarms"] { if row[k].is_array() { row[k] = json!([]); } }
+            row["running"] = json!(0); row["needsCount"] = json!(0);
+            row["doneCount"] = json!(0); row["fold"] = json!(""); row["folded"] = json!(false); row["under"] = json!(0); waiting.push((if w.until == 0 { u64::MAX - (c.now.saturating_sub(w.since)).min(1 << 40) } else { w.until }, row)); continue }
         // made quiet: in Quiet at once, until something new happens in it (its asks are in Needs you all the same; the section opens by
         // itself while the open thread is listed under it, `fold_section`)
         if made_quiet(st, p) { quiet.push(row); continue }
@@ -730,12 +1223,71 @@ pub fn build(st: &State, rows: &[MergedProject], bub: &Value, c: &Ctx) -> Value 
     // which projects are on the bench follows the person's visits; where each stands on it does not: by name, so opening a thread of another
     // project moves no row under the pointer and a project is found where it was
     active.sort_by(|a, b| text_of(&a.1, "title").to_lowercase().cmp(&text_of(&b.1, "title").to_lowercase()));
-    out.push(json!({"id":"active","kind":"projects","title":"Recent","count":active.len(),"rows":active.into_iter().map(|x| x.1).collect::<Vec<_>>()}));
+    // Waiting, above the projects: open unless the person shut it (`sec:waiting.shut`); its head says what asks next ("Fab · in 3d": its parts are apart by " · ", each a phrase a client translates), so
+    // a shut one still says when to look
+    waiting.sort_by(|a, b| a.0.cmp(&b.0));
+    if !waiting.is_empty() || !snoozed_rows.is_empty() {
+        let has_sel = { let sel = json!(qid(c.hub, c.selected)); waiting.iter().any(|(_, r)| ["threads", "done"].iter().any(|k| r[*k].as_array().map_or(false, |t| t.iter().any(|x| x["id"] == sel)))) };
+        let open = !c.open.contains("sec:waiting.shut") || !c.query.is_empty() || has_sel;
+        let summary = { waiting.iter().find(|(_, r)| !text_of(r, "waitWhen").is_empty()).map(|(_, r)| format!("{} \u{b7} {}", text_of(r, "title"), text_of(r, "waitWhen"))).unwrap_or_default() };
+        let n = waiting.len() + snoozed_rows.len();
+        let rows: Vec<Value> = if open { waiting.into_iter().map(|x| x.1).chain(snoozed_rows).collect() } else { vec![] };
+        out.push(json!({"id":"waiting","kind":"waiting","title":"Waiting","count":n,"fold":true,"open":open,"toggle":"sec:waiting.shut","summary":summary,"summaryTone":"","rows":rows}));
+    }
+    // Recent's head sweeps what is ready to settle on it in one press (each goes to Quiet, and comes back by Back to Active or anything new)
+    let ready: Vec<String> = active.iter().filter(|(_, r)| r["settleReady"] == true).map(|(_, r)| text_of(r, "nav").to_string()).collect();
+    let mut recent_sec = json!({"id":"active","kind":"projects","title":"Recent","count":active.len(),"rows":active.into_iter().map(|x| x.1).collect::<Vec<_>>()});
+    if !ready.is_empty() && c.query.is_empty() { recent_sec["headAction"] = json!({"label":format!("Settle {}", ready.len()),"action":"projects-settle","value":ready.join("\u{1f}"),"hint":"Nothing for a week: move to Quiet","names":names_of(rows, &ready)}); }
+    out.push(recent_sec);
     groups.sort_by(|a, b| a.1.to_lowercase().cmp(&b.1.to_lowercase()));
     for (gid, name, rs) in groups { out.push(fold_section(&format!("group:{gid}"), &name, rs, c, json!({"group":gid,"rename":true}))); }
-    if !rest.is_empty() { out.push(fold_section("all", "All projects", rest.into_iter().map(|x| x.1).collect(), c, json!({}))); }
-    if !quiet.is_empty() { out.push(fold_section("quiet", "Quiet", quiet, c, json!({"hint":"Nothing for two weeks, or made quiet"}))); }
+    if !rest.is_empty() {
+        // All projects says how many of its rows are ready to settle, and settles them in one press (shut, it would otherwise hide what is old)
+        let idle: Vec<String> = rest.iter().filter(|(_, r)| r["settleReady"] == true).map(|(_, r)| text_of(r, "nav").to_string()).collect();
+        let extra = if idle.is_empty() || !c.query.is_empty() { json!({}) } else { json!({"summary":format!("{} idle", idle.len()),"headAction":{"label":format!("Settle {}", idle.len()),"action":"projects-settle","value":idle.join("\u{1f}"),"hint":"Nothing for a week: move to Quiet","names":names_of(rows, &idle)}}) };
+        out.push(fold_section("all", "All projects", rest.into_iter().map(|x| x.1).collect(), c, extra));
+    }
+    if !quiet.is_empty() {
+        let mut extra = json!({"hint":"Nothing for two weeks, or made quiet","summary":"nothing for 2w"});
+        // what the last sweep settled comes back in one press, for SWEEP_UNDO after it
+        if let Some(keys) = swept(st, c.now) { let back: Vec<String> = keys.into_iter().filter(|k| rows.iter().any(|p| &p.key == k && made_quiet(st, p))).collect();
+            if !back.is_empty() && c.query.is_empty() { extra["headAction"] = json!({"label":format!("Undo {}", back.len()),"action":"projects-unsettle","value":back.join("\u{1f}"),"hint":"Bring back what Settle moved here","names":names_of(rows, &back),"icon":"undo"}); } }
+        out.push(fold_section("quiet", "Quiet", quiet, c, extra));
+    }
+    // the order is by whose move it is: the person's (Needs you), the agents' (Running), the world's (Waiting), then what can be read at leisure
+    if let Some(i) = out.iter().position(|x| x["id"] == "waiting") {
+        let w = out.remove(i);
+        let at = out.iter().rposition(|x| matches!(x["id"].as_str(), Some("bub" | "needs" | "running"))).map_or(0, |j| j + 1);
+        out.insert(at, w);
+    }
+    // a calm Focus has room: with FOCUS_ROOM rows or fewer in Needs you, Running and Waiting, a shut New results lists its first unread
+    // results (RECENT_FOLDED, one line each) and says how many more; a full one keeps it to its head's one line, so Focus stays one screen
+    if !recent_peek.is_empty() {
+        let busy: usize = out.iter().filter(|x| matches!(x["id"].as_str(), Some("needs" | "running" | "waiting"))).map(|x| x["rows"].as_array().map_or(0, Vec::len)).sum();
+        if busy <= FOCUS_ROOM { if let Some(r) = out.iter_mut().find(|x| x["id"] == "recent") {
+            let n = r["count"].as_u64().unwrap_or(0) as usize;
+            r["more"] = json!(n.saturating_sub(recent_peek.len())); r["summary"] = json!(""); r["rows"] = json!(recent_peek); } }
+    }
+    // each section says which of the sidebar's tabs it is under (`tab_of`)
+    for x in out.iter_mut() { let id = text_of(x, "id").to_string(); let t = tab_of(&id); if !t.is_empty() { x["tab"] = json!(t); }
+        if SHUTS.contains(&id.as_str()) { *x = shuttable(x.take(), c); }
+        let g = section_glyph(&id); if !g.is_empty() { x["glyph"] = json!(g); } }
     json!(out)
+}
+
+/// The sidebar's tab a section is under: Focus holds whose move it is (the person's, the agents', the world's, what finished, what is idle),
+/// Projects the places (pinned, the bench, groups, all, quiet, chats). Bub is in neither: the crew has its own tab.
+pub fn tab_of(id: &str) -> &'static str { match id { "bub" => "", "needs" | "running" | "waiting" | "recent" | "agenda" | "stale" => "focus", _ => "projects" } }
+/// The sidebar's tabs, drawn as worded tabs over the list on every client (`sideTabs`): Focus counts what waits on the person (tone "bad"),
+/// else what runs (tone "run"); Projects counts the projects; Crew counts the bots that ask (`crew_asks`, tone "bad"). A count of 0 is not drawn.
+pub fn tabs(sections: &Value, crew_asks: u64) -> Value {
+    let n = |id: &str| sections.as_array().into_iter().flatten().find(|s| s["id"] == id).map_or(0, |s| s["count"].as_u64().unwrap_or(0));
+    let (needs, running) = (n("needs"), n("running"));
+    let projects: u64 = sections.as_array().into_iter().flatten().filter(|s| s["kind"] == "projects").map(|s| s["count"].as_u64().unwrap_or(0)).sum::<u64>()
+        + sections.as_array().into_iter().flatten().filter(|s| s["kind"] == "waiting").flat_map(|s| s["rows"].as_array().into_iter().flatten()).filter(|r| r["kind"] == "project").count() as u64;
+    json!([{"id":"focus","title":"Focus","count":if needs > 0 { needs } else { running },"tone":if needs > 0 { "bad" } else if running > 0 { "run" } else { "" }},
+        {"id":"projects","title":"Projects","count":projects,"tone":""},
+        {"id":"crew","title":"Crew","count":crew_asks,"tone":if crew_asks > 0 { "bad" } else { "" }}])
 }
 
 /// Every group once, by name (`Groups`): what an older client's menu lists to move a project to. A row's own `menu` leaves out its group.
@@ -834,8 +1386,8 @@ pub fn act(st: &State, rows: &[MergedProject], action: &str, value: &str, drafts
     let none = || Act { open_toggle: None, page: None, sets: vec![], clear: vec![], drafts: vec![] };
     let known = |key: &str| rows.iter().any(|p| p.key == key);
     match action {
-        // a section's fold (Groups, Quiet, Archived), per-project Done (n), and the project page's Done (n) / Older (m)
-        "side-section" => { if !(value.starts_with("sec:group:") || value == "sec:quiet" || value == "sec:all" || value == "sec:snoozed" || value == "sec:archived" || value == "page-done" || value == "page-older" || value.strip_prefix("proj-done:").is_some_and(known)) { return None } Some(Act { open_toggle: Some(value.into()), ..none() }) }
+        // a section's fold (Groups, Quiet, Archived, Recently finished, Reminders & tasks), per-project Done (n), and the project page's Done (n) / Older (m)
+        "side-section" => { if !(value.starts_with("sec:group:") || value == "sec:quiet" || value == "sec:all" || value == "sec:snoozed" || value == "sec:waiting.shut" || value == "sec:recent" || value == "sec:agenda" || SHUTS.iter().any(|id| value == shut_key(id)) || value == "sec:archived" || value == "page-done" || value == "page-older" || value.strip_prefix("proj-done:").is_some_and(known)) { return None } Some(Act { open_toggle: Some(value.into()), ..none() }) }
         "project-page" => { if !value.is_empty() && !known(value) { return None }
             // opening a project's page is a visit: it comes to the top of the bench (`bench_rank`)
             let sets = rows.iter().find(|p| p.key == value).and_then(|p| p.here.as_ref()).filter(|id| crate::state::visible::visit_due(st, id, now)).map(|id| vec![(format!("sidebar.visit.{id}"), now.to_string())]).unwrap_or_default();
@@ -892,6 +1444,98 @@ pub fn act(st: &State, rows: &[MergedProject], action: &str, value: &str, drafts
             if !known(value) { return None }
             if rows.iter().find(|p| p.key == value).map_or(false, |p| made_quiet(st, p)) { return Some(Act { sets: vec![(format!("sidebar.archived.{value}"), String::new())], ..none() }) }
             Some(Act { sets: vec![(format!("sidebar.archived.{value}"), now.to_string()), (format!("sidebar.pin.{value}"), String::new())], ..none() })
+        }
+        // Waiting on (`<key>\u{1f}<kind>`), Resume (`<key>\u{1f}`), Check back in (`<key>\u{1f}+3d`): `wait_sets`
+        "project-wait" => { let (key, what) = value.split_once('\u{1f}')?; let p = rows.iter().find(|p| p.key == key)?; Some(Act { sets: wait_sets(st, p, what, now)?, ..none() }) }
+        // Recent's Settle n: each project named goes to Quiet as Make quiet puts it (one already quiet, pinned or waiting is left alone)
+        "projects-settle" => {
+            let sets: Vec<(String, String)> = value.split('\u{1f}').filter_map(|k| rows.iter().find(|p| p.key == k)).filter(|p| !made_quiet(st, p) && pinned_at(st, &p.key) == 0 && wait_for(st, p).is_none())
+                .map(|p| (format!("sidebar.archived.{}", p.key), now.to_string())).collect();
+            if sets.is_empty() { return None }
+            // what it took, so Quiet's head can bring it back (Undo n) for SWEEP_UNDO
+            let mark = format!("{now}\u{1f}{}", sets.iter().map(|x| x.0["sidebar.archived.".len()..].to_string()).collect::<Vec<_>>().join("\u{1f}"));
+            let mut sets = sets; sets.push((SWEPT.to_string(), mark));
+            Some(Act { sets, ..none() })
+        }
+        // Undo n (Quiet's head): the projects the last sweep made quiet come back
+        "projects-unsettle" => {
+            let mut sets: Vec<(String, String)> = value.split('\u{1f}').filter_map(|k| rows.iter().find(|p| p.key == k)).filter(|p| made_quiet(st, p)).map(|p| (format!("sidebar.archived.{}", p.key), String::new())).collect();
+            if sets.is_empty() { return None } sets.push((SWEPT.to_string(), String::new()));
+            Some(Act { sets, ..none() })
+        }
+        // Mark all read (Recently finished / Unread head): mark every listed finished thread's newest reply as read
+        "recent-read-all" => {
+            let mut sets = vec![];
+            for raw in value.split('\u{1f}').filter(|s| !s.is_empty()) {
+                let tid = raw.rsplit('|').next().unwrap_or(raw);
+                let out = { let o = get(st, &format!("autosettle.output.{tid}")); if o.is_empty() { st.ext.sum.get(tid).map_or("", |s| s.output.as_str()) } else { o } };
+                if !out.is_empty() && out != get(st, &format!("autosettle.read.{tid}")) {
+                    sets.push((format!("autosettle.read.{tid}"), out.to_string()));
+                }
+            }
+            if sets.is_empty() { return None }
+            Some(Act { sets, ..none() })
+        }
+        // Task folders: create directly (`<projectKey>\u{1f}<title>` or `<projectKey>\u{1f}<title>\u{1f}<threadId>`)
+        "folder-new" => {
+            let mut parts = value.split('\u{1f}');
+            let key = parts.next().unwrap_or("");
+            let title = parts.next().unwrap_or("");
+            let tid = parts.next().map(|s| s.rsplit_once('|').map_or(s, |(_, r)| r)).filter(|s| !s.is_empty());
+            if !known(key) { return None }
+            let (_, sets) = new_folder_sets(st, key, title, now, tid)?;
+            Some(Act { sets, ..none() })
+        }
+        // Task folders (GPUI): open the rename bar to name a new folder (`<projectKey>` or `<projectKey>\u{1f}<threadId>`)
+        "folder-new-start" => {
+            let (key, tid) = value.split_once('\u{1f}').unwrap_or((value, ""));
+            if !known(key) { return None }
+            let raw_tid = tid.rsplit_once('|').map_or(tid, |(_, r)| r);
+            Some(Act { drafts: vec![("@ren".into(), key.into()), ("@ren.kind".into(), "folder-new".into()), ("@ren.inline".into(), String::new()), ("@ren.owner".into(), raw_tid.into()), ("@f.title".into(), String::new())], ..none() })
+        }
+        // Task folders: rename directly (`<fid>\u{1f}<title>`); blank title is a no-op
+        "folder-rename" => {
+            let (fid, raw_title) = value.split_once('\u{1f}')?;
+            folder_get(st, fid)?;
+            let name = clean_folder_title(raw_title);
+            if name.is_empty() { return Some(none()) }
+            Some(Act { sets: vec![(format!("{FOLDER_NAME}{fid}"), name)], ..none() })
+        }
+        // Task folders (GPUI): open inline/bar rename on a folder (`<fid>`)
+        "folder-rename-start" => {
+            let fld = folder_get(st, value)?;
+            Some(Act { drafts: vec![("@ren".into(), fld.id), ("@ren.kind".into(), "folder".into()), ("@ren.inline".into(), String::new()), ("@ren.owner".into(), String::new()), ("@f.title".into(), fld.title)], ..none() })
+        }
+        // Task folders: delete folder (non-destructive; its threads return to top-level)
+        "folder-delete" => {
+            let sets = delete_folder_sets(st, value)?;
+            Some(Act { sets, ..none() })
+        }
+        // Task folders: collapse or expand a folder (persisted in hub settings)
+        "folder-fold" => {
+            folder_get(st, value)?;
+            let on = folder_folded_at(st, value) > 0;
+            Some(Act { sets: vec![(format!("{FOLDER_FOLD}{value}"), if on { String::new() } else { now.max(1).to_string() })], ..none() })
+        }
+        // Task folders: file a thread into a folder (`<threadId>\u{1f}<fid>`) or unfile (`<threadId>\u{1f}`).
+        // Dropping onto a collapsed folder auto-opens it so the thread is immediately visible.
+        "thread-file" => {
+            let (raw_th, fid) = value.split_once('\u{1f}')?;
+            let tid = raw_th.rsplit_once('|').map_or(raw_th, |(_, r)| r);
+            if tid.is_empty() { return None }
+            let proj = rows.iter().find(|p| p.threads.iter().any(|t| t.id == tid && t.machine.is_empty() && !t.archived && !t.pinned))?;
+            let mut sets = vec![];
+            if !fid.is_empty() {
+                let fld = folder_get(st, fid)?;
+                if fld.project != proj.key { return None }
+                sets.push((format!("{FOLDER_OF}{tid}"), fld.id.clone()));
+                if folder_folded_at(st, &fld.id) > 0 {
+                    sets.push((format!("{FOLDER_FOLD}{}", fld.id), String::new()));
+                }
+            } else {
+                sets.push((format!("{FOLDER_OF}{tid}"), String::new()));
+            }
+            Some(Act { sets, ..none() })
         }
         _ => None,
     }

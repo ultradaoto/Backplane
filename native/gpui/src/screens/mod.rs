@@ -5,15 +5,15 @@ pub mod asks;
 pub mod review;
 pub mod popover;
 pub mod dropdown;
-pub mod sections;
+pub mod sections; pub mod sidetabs; pub mod crewbar;
 pub mod find;
 pub mod kicad_update;
 pub mod handoff;
 pub mod thought;
 pub mod halt;
-pub mod unanswered;
 pub mod budget;
 pub mod provider_notice;
+pub mod enterprise;
 pub mod google;
 pub mod migrate;
 pub mod voice;
@@ -47,6 +47,7 @@ pub mod improv_model;
 pub mod improvements;
 pub mod capture;
 pub mod md;
+pub mod msgdel;
 pub mod copyable;
 pub mod linkroute;
 pub mod order;
@@ -155,6 +156,10 @@ pub struct Screens {
     pub streamed: String,
     /// the person's message whose Restore to before this was pressed: its confirm shows under it (one at a time; "" for none)
     pub restore_ask: String,
+    /// the message or post whose Delete was pressed once (msgdel.rs `Target::key`): Delete and Cancel show in its slot (one at a time; "" for none)
+    pub delete_ask: String,
+    /// the delete sent and not yet answered: on the hub's yes its row leaves the rows held (glue.rs `drop_row`)
+    pub delete_sent: Option<msgdel::Target>,
     /// When the history page on its way was asked for: another waits for its answer, or for 10 s if that never comes.
     pub paging: Option<std::time::Instant>,
     pub reg: timeline::Reg,
@@ -253,6 +258,8 @@ pub struct Screens {
     pub settings_was_open: bool,
     pub settings_ui: settings::SettingsUi,
     pub parsed: timeline::ParseCache,
+    /// Isolated view for the `@working:` breathing animation so its 83 ms pulse never rebuilds the timeline's visible rows.
+    pub working_pulse: Option<Entity<timeline::WorkingPulse>>,
     /// Rows that came in after the thread was shown, by id: when each was first drawn (for the arrival fade); `shown_at` is when the thread was shown.
     pub born: HashMap<String, std::time::Instant>,
     /// The history pages read into the rows held (`history::page_mark`), since the rows last started over: none is asked for twice.
@@ -290,6 +297,13 @@ pub struct Screens {
     pub root_focus: FocusHandle,
     /// the sidebar's keyboard (`Sidebar`: Left and Right fold a project row), taken by a press on a project row, and the project row under the pointer
     pub side_focus: FocusHandle, pub side_hover: Option<String>,
+    /// the sidebar tab the person pressed ("": the first; screens/sidetabs.rs)
+    pub side_tab: String,
+    /// whether the top bar's crew switcher is dropped open (screens/crewbar.rs)
+    pub crew_open: bool,
+    /// isolated bounce views for bots currently needing attention, in the Crew tab and in the top bar (each keeps its own; zero entries / zero timers when idle)
+    pub crew_bounces: HashMap<String, Entity<sidetabs::BounceCat>>,
+    pub top_bounces: HashMap<String, Entity<sidetabs::BounceCat>>,
     /// an Open in KiCad (embedded) from a file link: the file's name and when, until the viewer shows it (ctxmenu.rs `edit_due`)
     pub edit_after: Option<(String, std::time::Instant)>,
     /// The sidebar the window folded to its strip for want of room (viewer::fit) was unfolded anyway; its fold button clears it.
@@ -495,6 +509,6 @@ impl Screens {
     pub fn new<T: 'static>(_cx: &mut Context<T>, target: Option<attach::Target>, drafts_path: std::path::PathBuf, saved: HashMap<String, String>) -> Self {
         let imp = improvements::Imp::new(&drafts_path, target.clone());
         let unsent = unsent::Unsent::open(drafts_path.with_file_name("gpui-unsent.json"));
-        Self { tile_menu: Default::default(), parts: Default::default(), side_force: false, side_shown: true, runs_at: Default::default(), hubbar: Default::default(), elsewhere: None, offers: Default::default(), star: None, tm_notice: None, tm_shown: String::new(), gp_notice: None, term: term::Term::new(_cx.focus_handle()), pad: None, voice: Default::default(), streamer: Default::default(), setup: Default::default(), setup_focus: _cx.focus_handle(), keysheet: false, halt_open: Default::default(), kcomment: None, acct: Default::default(), ctx_open: false, thread_context: Default::default(), ctx_chip: Default::default(), box_at: Default::default(), pick_slot: None, last_state: String::new(), kicad_shown: (false, String::new()), ask_inputs: HashMap::new(), attacher: attach::Attacher::new(target), drafts: drafts::Writer::start(drafts_path, saved), unsent, offsets: HashMap::new(), seeking: None, streamed: String::new(), restore_ask: String::new(), paging: None, reg: Default::default(), projects: Default::default(), files: Default::default(), downloads: Default::default(), solids: Default::default(), solid_slot: None, solid_order: Default::default(), tile_pages: Default::default(), retired_solids: Vec::new(), browser: None, kicad: None, kicad_loan: None, kicad_update: kicad_update::Update::from_env(), kicad_infos: HashMap::new(), kicad_closed: Default::default(), kicad_adrift_tried: Default::default(), host_sends: Default::default(), mgmt: Default::default(), kicad_window: None, kicad_full: false, kicad_screen: false, solidcraft: None, solidcraft_infos: HashMap::new(), solidcraft_window: None, solidcraft_full: false, solidcraft_create_next: false, kicad_comments_seen: Default::default(), xprobe: Default::default(), rail_scroll: Default::default(), rail_last_lit: None, rail_pending: None, rail_at: None, rail_metric: None, focus_field: None, rename_was: None, bots_open: String::new(), plot_click: None, plot: Default::default(), dock: Default::default(), plots: Default::default(), picker_open: false, pick: Default::default(), panels: Default::default(), head: Default::default(), palette: Default::default(), find: Default::default(), lightbox: None, known_refs: vec![], popup_off: None, popup_shut: false, fields: HashMap::new(), settings_focus: _cx.focus_handle(), focus_settings: false, settings_was_open: false, settings_ui: Default::default(), parsed: Default::default(), born: HashMap::new(), pages_read: Default::default(), shown_at: std::time::Instant::now(), images: Default::default(), ctx_img: None, ctx_save: None, ctx_field: None, img_poll: false, home_scroll: Default::default(), home_list: gpui::ListState::new(0, gpui::ListAlignment::Top, gpui::px(1200.)), home_list_key: String::new(), home_doc_w: 600., home_anchors: Default::default(), swarm_list: gpui::ListState::new(0, gpui::ListAlignment::Bottom, gpui::px(timeline::RUNWAY)), swarm_list_key: String::new(), swarm_post_sigs: Vec::new(), await_draft: None, pending_draft: None, draft_timer: false, last_caret: 0, proposal_modal: Default::default(), proposal_focus: _cx.focus_handle(), proposal_was_open: false, imp, devbar: None, devbar_confirm: None, ctx: None, scroll_logged: None, popup_ix: 0, popup_key: String::new(), popup_scroll: Default::default(), side_scroll: Default::default(), held: Default::default(), hold_threads: vec![], hold_projects: vec![], root_focus: _cx.focus_handle(), side_focus: _cx.focus_handle(), side_hover: None, edit_after: None, rail_labels: Default::default(), plan_expanded: Default::default(), plan_revising: None }
+        Self { tile_menu: Default::default(), parts: Default::default(), side_force: false, side_shown: true, runs_at: Default::default(), hubbar: Default::default(), elsewhere: None, offers: Default::default(), star: None, tm_notice: None, tm_shown: String::new(), gp_notice: None, term: term::Term::new(_cx.focus_handle()), pad: None, voice: Default::default(), streamer: Default::default(), setup: Default::default(), setup_focus: _cx.focus_handle(), keysheet: false, halt_open: Default::default(), kcomment: None, acct: Default::default(), ctx_open: false, thread_context: Default::default(), ctx_chip: Default::default(), box_at: Default::default(), pick_slot: None, last_state: String::new(), kicad_shown: (false, String::new()), ask_inputs: HashMap::new(), attacher: attach::Attacher::new(target), drafts: drafts::Writer::start(drafts_path, saved), unsent, offsets: HashMap::new(), seeking: None, streamed: String::new(), restore_ask: String::new(), delete_ask: String::new(), delete_sent: None, paging: None, reg: Default::default(), projects: Default::default(), files: Default::default(), downloads: Default::default(), solids: Default::default(), solid_slot: None, solid_order: Default::default(), tile_pages: Default::default(), retired_solids: Vec::new(), browser: None, kicad: None, kicad_loan: None, kicad_update: kicad_update::Update::from_env(), kicad_infos: HashMap::new(), kicad_closed: Default::default(), kicad_adrift_tried: Default::default(), host_sends: Default::default(), mgmt: Default::default(), kicad_window: None, kicad_full: false, kicad_screen: false, solidcraft: None, solidcraft_infos: HashMap::new(), solidcraft_window: None, solidcraft_full: false, solidcraft_create_next: false, kicad_comments_seen: Default::default(), xprobe: Default::default(), rail_scroll: Default::default(), rail_last_lit: None, rail_pending: None, rail_at: None, rail_metric: None, focus_field: None, rename_was: None, bots_open: String::new(), plot_click: None, plot: Default::default(), dock: Default::default(), plots: Default::default(), picker_open: false, pick: Default::default(), panels: Default::default(), head: Default::default(), palette: Default::default(), find: Default::default(), lightbox: None, known_refs: vec![], popup_off: None, popup_shut: false, fields: HashMap::new(), settings_focus: _cx.focus_handle(), focus_settings: false, settings_was_open: false, settings_ui: Default::default(), parsed: Default::default(), working_pulse: None, born: HashMap::new(), pages_read: Default::default(), shown_at: std::time::Instant::now(), images: Default::default(), ctx_img: None, ctx_save: None, ctx_field: None, img_poll: false, home_scroll: Default::default(), home_list: gpui::ListState::new(0, gpui::ListAlignment::Top, gpui::px(1200.)), home_list_key: String::new(), home_doc_w: 600., home_anchors: Default::default(), swarm_list: gpui::ListState::new(0, gpui::ListAlignment::Bottom, gpui::px(timeline::RUNWAY)), swarm_list_key: String::new(), swarm_post_sigs: Vec::new(), await_draft: None, pending_draft: None, draft_timer: false, last_caret: 0, proposal_modal: Default::default(), proposal_focus: _cx.focus_handle(), proposal_was_open: false, imp, devbar: None, devbar_confirm: None, ctx: None, scroll_logged: None, popup_ix: 0, popup_key: String::new(), popup_scroll: Default::default(), side_scroll: Default::default(), held: Default::default(), hold_threads: vec![], hold_projects: vec![], root_focus: _cx.focus_handle(), side_focus: _cx.focus_handle(), side_hover: None, side_tab: String::new(), crew_open: false, crew_bounces: HashMap::new(), top_bounces: HashMap::new(), edit_after: None, rail_labels: Default::default(), plan_expanded: Default::default(), plan_revising: None }
     }
 }

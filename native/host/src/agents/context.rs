@@ -15,9 +15,17 @@ pub struct Instruction {
     pub path: String,
     pub bytes: u64,
     pub estimated_tokens: u64,
+    pub mtime: u64,
     pub status: &'static str,
     pub preview: String,
     pub note: String,
+}
+
+fn file_mtime(p: &Path) -> u64 {
+    fs::metadata(p).ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_secs())
 }
 
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -73,16 +81,21 @@ fn disposition(provider: &str, name: &str, dir: &Path, has_agents: bool, claude:
 
 #[cfg(test)]
 fn instructions(cwd: &str, provider: &str) -> (Vec<Instruction>, String) {
-    instructions_for(cwd, provider, ClaudeFiles::default())
+    instructions_for(cwd, provider, ClaudeFiles::default(), None)
 }
 
-fn instructions_for(cwd: &str, provider: &str, claude: ClaudeFiles) -> (Vec<Instruction>, String) {
+fn instructions_for(cwd: &str, provider: &str, claude: ClaudeFiles, home: Option<&Path>) -> (Vec<Instruction>, String) {
     let dirs = super::skills::directories(Path::new(cwd));
     let root = dirs.first();
+    let home = home
+        .filter(|h| !h.as_os_str().is_empty())
+        .map(|h| crate::plat::fs::canonicalize(h).unwrap_or_else(|_| h.to_path_buf()));
     let has_agents = dirs.iter().any(|p| p.join("AGENTS.md").is_file());
-    let has_claude = dirs.last().is_some_and(|cwd| cwd.ancestors().any(|p| {
-        ["CLAUDE.md", ".claude/CLAUDE.md", "CLAUDE.local.md"].iter().any(|name| p.join(name).is_file())
-    }));
+    let has_claude = dirs.last().is_some_and(|cwd| {
+        cwd.ancestors()
+            .take_while(|p| home.as_deref() != Some(*p))
+            .any(|p| ["CLAUDE.md", ".claude/CLAUDE.md", "CLAUDE.local.md"].iter().any(|name| p.join(name).is_file()))
+    });
     let mut candidates = Vec::new();
     let mut native = std::collections::HashSet::new();
     for dir in dirs.iter().rev() {
@@ -155,7 +168,8 @@ fn instructions_for(cwd: &str, provider: &str, claude: ClaudeFiles) -> (Vec<Inst
             }
         }.trim_start_matches('\u{feff}').to_string();
         if status == "Injected" { remaining -= preview.len(); }
-        rows.push(Instruction { path: path_str, bytes: size, estimated_tokens: size.div_ceil(4), status, preview, note });
+        let mtime = file_mtime(&real);
+        rows.push(Instruction { path: path_str, bytes: size, estimated_tokens: size.div_ceil(4), mtime, status, preview, note });
     }
     rows.reverse();
     for row in rows.iter().filter(|r| r.status == "Injected" || r.note.starts_with("Context limit reached")) {
@@ -173,6 +187,82 @@ fn instructions_for(cwd: &str, provider: &str, claude: ClaudeFiles) -> (Vec<Inst
     }
     if !injected.is_empty() { injected = format!("<project_instructions>\n{injected}</project_instructions>"); }
     (rows, injected)
+}
+
+/// Active `.backplane/intent.md` in `cwd`, surfaced in the thread context inspector with its mtime and size.
+pub fn intent_instruction(cwd: &str) -> Option<Instruction> {
+    if cwd.is_empty() { return None }
+    let path = Path::new(cwd).join(".backplane").join("intent.md");
+    let meta = fs::metadata(&path).ok()?;
+    if !meta.is_file() { return None }
+    let size = meta.len();
+    let mtime = file_mtime(&path);
+    let mut bytes = Vec::new();
+    let _ = fs::File::open(&path).and_then(|f| f.take(FILE_LIMIT as u64).read_to_end(&mut bytes));
+    let preview = String::from_utf8_lossy(&bytes).trim_start_matches('\u{feff}').to_string();
+    Some(Instruction {
+        path: path.to_string_lossy().into_owned(),
+        bytes: size,
+        estimated_tokens: size.div_ceil(4),
+        mtime,
+        status: "Intent",
+        preview,
+        note: "Active project intent (.backplane/intent.md) injected into Backplane's prompt.".into(),
+    })
+}
+
+/// Detect conflicting `.backplane/intent.md` files in sibling folders beside `cwd` (or explicit `extra_dirs`).
+/// Returns one warning object per differing sibling intent file so the operator sees which one is active.
+pub fn intent_conflicts(cwd: &str, extra_dirs: &[String]) -> Vec<serde_json::Value> {
+    use serde_json::json;
+    if cwd.is_empty() { return vec![] }
+    let cwd_path = Path::new(cwd);
+    let active_path = cwd_path.join(".backplane").join("intent.md");
+    let active_text = fs::read_to_string(&active_path).ok().map(|s| s.trim().to_string()).unwrap_or_default();
+    let active_meta = fs::metadata(&active_path).ok();
+    let active_bytes = active_meta.as_ref().map_or(0, |m| m.len());
+    let active_mtime = file_mtime(&active_path);
+    let active_canon = crate::plat::fs::canonicalize(&active_path).unwrap_or_else(|_| active_path.clone());
+
+    let mut dirs: Vec<std::path::PathBuf> = extra_dirs.iter().filter(|d| !d.is_empty()).map(std::path::PathBuf::from).collect();
+    if let Some(parent) = cwd_path.parent() {
+        if let Ok(rd) = fs::read_dir(parent) {
+            for e in rd.flatten().take(64) {
+                let p = e.path();
+                if p.is_dir() { dirs.push(p); }
+            }
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    seen.insert(active_canon);
+    let mut out = Vec::new();
+    for dir in dirs {
+        let other = dir.join(".backplane").join("intent.md");
+        if !other.is_file() { continue }
+        let canon = crate::plat::fs::canonicalize(&other).unwrap_or_else(|_| other.clone());
+        if !seen.insert(canon) { continue }
+        let Ok(raw) = fs::read_to_string(&other) else { continue };
+        let other_text = raw.trim();
+        if other_text.is_empty() || other_text == active_text { continue }
+        let other_bytes = fs::metadata(&other).map_or(0, |m| m.len());
+        let other_mtime = file_mtime(&other);
+        let dir_name = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| dir.to_string_lossy().into_owned());
+        let summary = if active_text.is_empty() {
+            format!("Sibling folder {dir_name} has its own .backplane/intent.md (not loaded by this thread).")
+        } else {
+            format!("Sibling folder {dir_name} has a different .backplane/intent.md; this thread loads the open project's intent.md.")
+        };
+        out.push(json!({
+            "active_path": if active_text.is_empty() { String::new() } else { active_path.to_string_lossy().into_owned() },
+            "active_bytes": active_bytes,
+            "active_mtime": active_mtime,
+            "other_path": other.to_string_lossy().into_owned(),
+            "other_bytes": other_bytes,
+            "other_mtime": other_mtime,
+            "summary": summary,
+        }));
+    }
+    out
 }
 
 #[cfg(test)]
@@ -206,25 +296,29 @@ mod tests {
     #[test]
     fn claude_native_fallback_respects_its_version_mode_and_imports() {
         use serde_json::{json, Value};
-        let dir = crate::plat::tmp::dir("claude-instructions");
+        let home = crate::plat::tmp::dir("claude-instructions");
+        fs::create_dir_all(home.join(".claude")).unwrap();
+        fs::write(home.join(".claude/CLAUDE.md"), "USER MEMORY").unwrap();
+        let dir = home.join("project");
+        fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("AGENTS.md"), "TEAM GUIDANCE").unwrap();
         let cwd = dir.to_string_lossy();
         let mode = |v| ClaudeFiles::configured(v, &Value::Null);
-        assert!(instructions_for(&cwd, "claude", mode("2.1.268")).1.contains("TEAM GUIDANCE"));
-        assert!(instructions_for(&cwd, "claude", mode("2.1.328")).1.is_empty());
+        assert!(instructions_for(&cwd, "claude", mode("2.1.268"), Some(&home)).1.contains("TEAM GUIDANCE"));
+        assert!(instructions_for(&cwd, "claude", mode("2.1.328"), Some(&home)).1.is_empty());
         fs::write(dir.join("CLAUDE.md"), "Additional memory").unwrap();
-        assert!(instructions_for(&cwd, "claude", mode("2.1.328")).1.contains("TEAM GUIDANCE"));
+        assert!(instructions_for(&cwd, "claude", mode("2.1.328"), Some(&home)).1.contains("TEAM GUIDANCE"));
         let both = ClaudeFiles::configured("2.1.328", &json!({
             "pluginConfigs":{"cc-plugin-agents-md@builtin":{"options":{"instructionFiles":"claude-md-and-agents-md"}}}
         }));
-        assert!(instructions_for(&cwd, "claude", both).1.is_empty());
+        assert!(instructions_for(&cwd, "claude", both, Some(&home)).1.is_empty());
         fs::write(dir.join("CLAUDE.md"), "@AGENTS.md\n").unwrap();
-        assert!(instructions_for(&cwd, "claude", mode("2.1.268")).1.is_empty());
+        assert!(instructions_for(&cwd, "claude", mode("2.1.268"), Some(&home)).1.is_empty());
     }
 
     #[test]
     fn truncation_preserves_utf8_and_reports_the_path() {
-        let dir = crate::plat::tmp::dir("context-truncate");
+        let dir = crate::plat::tmp::canonical("context-truncate"); // the prompt names the file's real path
         let path = dir.join("AGENTS.md");
         fs::write(&path, "€".repeat(FILE_LIMIT)).unwrap();
         let (rows, prompt) = instructions(&dir.to_string_lossy(), "claude");
@@ -232,6 +326,30 @@ mod tests {
         assert!(rows[0].preview.len() <= FILE_LIMIT);
         assert!(!prompt.contains('�'));
         assert!(prompt.contains(&format!("Truncated {}", path.display())));
+    }
+
+    #[test]
+    fn intent_instruction_and_sibling_conflicts_are_reported() {
+        let root = crate::plat::tmp::dir("context-intent-conflict");
+        let a = root.join("rev_a");
+        let b = root.join("rev_b");
+        let c = root.join("rev_c");
+        fs::create_dir_all(a.join(".backplane")).unwrap();
+        fs::create_dir_all(b.join(".backplane")).unwrap();
+        fs::create_dir_all(c.join(".backplane")).unwrap();
+        fs::write(a.join(".backplane/intent.md"), "# Goal\nConnect coil to R11/R18\n").unwrap();
+        fs::write(b.join(".backplane/intent.md"), "# Goal\nConnect coil to RFTX1/RFTX2\n").unwrap();
+        fs::write(c.join(".backplane/intent.md"), "# Goal\nConnect coil to R11/R18\n").unwrap();
+
+        let active = intent_instruction(&a.to_string_lossy()).expect("active intent");
+        assert_eq!(active.status, "Intent");
+        assert!(active.mtime > 0);
+        assert!(active.preview.contains("R11/R18"));
+
+        let conflicts = intent_conflicts(&a.to_string_lossy(), &[]);
+        assert_eq!(conflicts.len(), 1, "only differing sibling warns: {conflicts:?}");
+        assert!(conflicts[0]["other_path"].as_str().unwrap_or("").contains("rev_b"));
+        assert!(conflicts[0]["summary"].as_str().unwrap_or("").contains("rev_b"));
     }
 }
 
@@ -252,7 +370,10 @@ impl Prompt {
     pub fn build_scoped(base: String, env: &super::skills::Env, cwd: &str, provider: &str, model: &str, project: &str, bot: &str, isolated: bool, claude: ClaudeFiles) -> Self {
         use super::skills;
         use serde_json::json;
-        let (instructions, project_text) = instructions_for(cwd, provider, claude);
+        let (mut instructions, project_text) = instructions_for(cwd, provider, claude, Some(Path::new(&env.home)));
+        if let Some(intent) = intent_instruction(cwd) {
+            instructions.insert(0, intent);
+        }
         let discovered = skills::index(env, cwd);
         let active = skills::for_thread(&discovered, provider, model, project, bot);
         let index = if base.contains("</kistack_skills>") {
@@ -461,7 +582,7 @@ mod launch_tests {
             assert!(popup.iter().any(|r| r["word"] == "$my-flow"), "{prov} missing $my-flow in autocomplete");
 
             let prep = crate::agents::skills::prepare("run $my-flow", &active, prov, false);
-            assert!(prep.contains("my-flow/SKILL.md"), "{prov} prepare missing SKILL.md instruction: {prep}");
+            assert!(prep.replace('\\', "/").contains("my-flow/SKILL.md"), "{prov} prepare missing SKILL.md instruction: {prep}");
         }
 
         // Scoping check: codex-proj only appears for codex + p1 + (no bot or b1)
