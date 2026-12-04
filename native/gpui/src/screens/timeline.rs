@@ -36,6 +36,10 @@ pub struct Registry {
     pub app: Option<WeakEntity<Backplane>>,
     /// While a table row's cells are made: that row's number (`More::cell`), so a copy joins its cells by a tab; `cells` counts the rows made.
     cell_row: Option<u64>, cells: u64,
+    /// Entry ids entered in the current frame (so `enter()` skips O(B) `retain` on the common single-draw path).
+    seen: std::collections::HashSet<String>,
+    /// First block index in `blocks` for each entry id (for O(1) `at(id, idx)` lookups).
+    by_id: std::collections::HashMap<String, usize>,
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct KPos { pub entry: String, pub idx: usize, pub off: usize }
@@ -67,23 +71,48 @@ impl Default for Registry {
             drag_surface: None, drag_mode: DragMode::Char, drag_origin: None, drag_pos: None, drag_scrolling: false,
             entry_id: String::new(), idx: 0, keyed: None, sel: Selection::default(), copies: Vec::new(), copy_seen: 0,
             hover: String::new(), design: Default::default(), app: None, cell_row: None, cells: 0,
+            seen: Default::default(), by_id: Default::default(),
         }
     }
 }
 
 impl Registry {
+    fn rebuild_index(&mut self) {
+        self.by_id.clear();
+        self.seen.clear();
+        for (i, b) in self.blocks.iter().enumerate() {
+            if !b.id.is_empty() {
+                self.by_id.entry(b.id.clone()).or_insert(i);
+                self.seen.insert(b.id.clone());
+            }
+        }
+    }
+    fn push_block(&mut self, info: Info) {
+        let pos = self.blocks.len();
+        if !info.id.is_empty() {
+            self.by_id.entry(info.id.clone()).or_insert(pos);
+        }
+        self.blocks.push(info);
+    }
     /// A new frame: forget the blocks, keep the selection (by identity).
-    pub fn begin(&mut self) { self.blocks.clear(); self.copies.clear(); self.copy_seen = 0; self.idx = 0; self.entry = 0; self.entry_id.clear(); }
+    pub fn begin(&mut self) { self.blocks.clear(); self.by_id.clear(); self.seen.clear(); self.copies.clear(); self.copy_seen = 0; self.idx = 0; self.entry = 0; self.entry_id.clear(); }
     /// The viewer's page draws (or is gone): forget the blocks drawn outside the thread's rows (a review or file page, no entry id) and its
     /// code blocks' Copy places (numbered from VIEWER_COPIES). The rows' stay: their part (part.rs) may reuse its last frame.
-    pub fn begin_outside(&mut self) { self.blocks.retain(|b| !b.id.is_empty()); self.copies.retain(|c| c.0 < VIEWER_COPIES); self.copy_seen = VIEWER_COPIES; self.idx = 0; self.entry = 0; self.entry_id.clear(); }
+    pub fn begin_outside(&mut self) { self.blocks.retain(|b| !b.id.is_empty()); self.rebuild_index(); self.copies.retain(|c| c.0 < VIEWER_COPIES); self.copy_seen = VIEWER_COPIES; self.idx = 0; self.entry = 0; self.entry_id.clear(); }
     /// The rows' part draws (or is gone): forget the rows' blocks and Copy places, keep the viewer's (and the asks' and Settings', drawn by the window).
-    pub fn begin_rows(&mut self) { self.blocks.retain(|b| b.id.is_empty() || b.id.starts_with(ASK_ID) || b.id.starts_with(SET_ID)); self.copies.retain(|c| c.0 >= VIEWER_COPIES); self.copy_seen = 0; self.idx = 0; self.entry = 0; self.entry_id.clear(); }
+    pub fn begin_rows(&mut self) { self.blocks.retain(|b| b.id.is_empty() || b.id.starts_with(ASK_ID) || b.id.starts_with(SET_ID)); self.rebuild_index(); self.copies.retain(|c| c.0 >= VIEWER_COPIES); self.copy_seen = 0; self.idx = 0; self.entry = 0; self.entry_id.clear(); }
     /// The list draws only the rows on screen, in its own order, and may draw one twice in a frame: the last drawing's blocks stand.
-    pub fn enter(&mut self, row: usize, id: &str) { self.blocks.retain(|b| b.id != id); self.entry = row; self.entry_id = id.to_string(); self.idx = 0; }
+    pub fn enter(&mut self, row: usize, id: &str) {
+        if !id.is_empty() && !self.seen.insert(id.to_string()) {
+            self.blocks.retain(|b| b.id != id);
+            self.rebuild_index();
+            self.seen.insert(id.to_string());
+        }
+        self.entry = row; self.entry_id = id.to_string(); self.idx = 0;
+    }
     fn next_idx(&mut self) -> usize { let i = self.idx; self.idx += 1; i }
     /// The asks' cards draw again (the window's own frame): what they drew last is gone.
-    pub fn begin_asks(&mut self) { self.blocks.retain(|b| !b.id.starts_with(ASK_ID)); }
+    pub fn begin_asks(&mut self) { self.blocks.retain(|b| !b.id.starts_with(ASK_ID)); self.rebuild_index(); }
     /// Draw `f` as the blocks of `id` at `row`, then go on with the scope that was open (the asks' cards are made in the middle of the window's frame).
     pub fn scoped<R>(reg: &Reg, row: usize, id: &str, f: impl FnOnce() -> R) -> R {
         let saved = { let mut r = reg.borrow_mut(); let s = (r.entry, std::mem::take(&mut r.entry_id), r.idx); r.enter(row, id); s };
@@ -112,7 +141,14 @@ impl Registry {
     /// Esc: the selection goes (true when there was one).
     pub fn deselect(&mut self) -> bool { let had = self.keyed.is_some() && self.sel.anchor != self.sel.head; self.keyed = None; self.sel = Selection::default(); had }
     /// The block with this identity, as drawn this frame.
-    fn at(&self, id: &str, idx: usize) -> Option<usize> { self.blocks.iter().position(|b| b.id == id && b.idx == idx) }
+    fn at(&self, id: &str, idx: usize) -> Option<usize> {
+        if let Some(&base) = self.by_id.get(id) {
+            if let Some(b) = self.blocks.get(base + idx) {
+                if b.id == id && b.idx == idx { return Some(base + idx); }
+            }
+        }
+        self.blocks.iter().position(|b| b.id == id && b.idx == idx)
+    }
     fn key(&self, p: Pos) -> Option<KPos> { let b = self.blocks.get(p.block)?; Some(KPos { entry: b.id.clone(), idx: b.idx, off: p.off.min(b.text.len()) }) }
     fn ord(&self, k: &KPos) -> Option<Pos> { self.blocks.iter().position(|b| b.id == k.entry && b.idx == k.idx).map(|block| Pos { block, off: k.off }) }
     /// Make `s` (ordinals of this frame) the selection.
@@ -149,6 +185,7 @@ impl Registry {
     /// edge of them on its side, so what is on screen of the selection still shows. `row_of`: where a row is in the thread; one that is not there clears it.
     pub fn resolve_by(&mut self, row_of: impl Fn(&str) -> Option<usize>) {
         self.blocks.sort_by_key(|b| b.entry);
+        self.rebuild_index();
         let Some((a, h)) = self.keyed.clone() else { self.sel = Selection::default(); return };
         if let Some((anchor, head)) = self.ord(&a).zip(self.ord(&h)) { self.sel = Selection { anchor, head }; return; }
         let Some((ra, rh)) = row_of(&a.entry).zip(row_of(&h.entry)) else { self.keyed = None; self.sel = Selection::default(); return };
@@ -248,7 +285,7 @@ pub enum Kind { Body, Quote, Code, Head,
     /** in the colour of what it is drawn in (a tool row's faint line, a card's dim detail, an error's red): a line that was plain text before */ Plain }
 
 /// A block of text that paints its own selection and reports its layout to the registry.
-pub struct SelText { spans: Vec<Span>, kind: Kind, light: bool, reg: Reg, id: String, idx: usize, styled: Option<StyledText>, tokens: Vec<(Range<usize>, Tok)>,
+pub struct SelText { spans: Vec<Span>, plain: SharedString, kind: Kind, light: bool, reg: Reg, id: String, idx: usize, styled: Option<StyledText>, tokens: Vec<(Range<usize>, Tok)>,
     /// The code spans with a copy button (md::CopyAs): where they are in the text, what they copy, and their buttons while shown.
     chips: Vec<Chip>,
     /// The text ranges drawn on a shade (a code span, a key, a Settings link's button): painted under the selection, which is under the glyphs.
@@ -274,12 +311,57 @@ pub fn line_rects(a: Point<Pixels>, b: Point<Pixels>, lh: Pixels, left: Pixels, 
 }
 struct Chip { range: Range<usize>, text: SharedString, cmd: bool, id: SharedString, el: Option<AnyElement>, hot: Vec<Bounds<Pixels>>, shown: bool }
 
-/// The room a code span's buttons take after its end (they show over what follows while the pointer is there): one icon, or two for a command.
+/// The room a code span's buttons take: one icon, or two for a command.
 fn chip_room(cmd: bool) -> f32 { if cmd { 52. } else { 28. } }
 /// Where the pointer keeps a span's buttons shown: over the span itself (`rects`: where it is drawn, row by row) and over the room after its end
 /// (`b`, lines `lh` tall) where the buttons go.
 pub fn chip_hot(mut rects: Vec<Bounds<Pixels>>, b: Point<Pixels>, lh: Pixels, room: Pixels) -> Vec<Bounds<Pixels>> {
     rects.push(Bounds::from_corners(point(b.x, b.y - px(3.)), point(b.x + room, b.y + lh + px(3.))));
+    rects
+}
+/// Where an inline code span's copy bar sits (`last`: the span's last wrapped-row bounds,
+/// `bar_size`: the laid-out button bar size, `lh`: line height, `vw`: viewport width,
+/// `following_x`: the left edge of the next non-whitespace glyph on the same line, if any).
+/// Never overlaps text outside the code span on the same line.
+pub fn chip_bar_bounds(
+    last: Bounds<Pixels>,
+    bar_size: Size<Pixels>,
+    lh: Pixels,
+    vw: Pixels,
+    following_x: Option<Pixels>,
+) -> Bounds<Pixels> {
+    let mid_y = last.top() + (lh - bar_size.height) / 2.;
+    let fits_after = match following_x {
+        None => last.right() + px(2.) + bar_size.width <= vw - px(4.),
+        Some(nx) => last.right() + px(2.) + bar_size.width <= nx - px(2.),
+    };
+    if fits_after {
+        return Bounds::new(point((last.right() + px(2.)).max(px(0.)), mid_y), bar_size);
+    }
+    if last.size.width >= bar_size.width {
+        let x = (last.right() - bar_size.width).max(last.left()).min((vw - bar_size.width - px(4.)).max(px(0.)));
+        return Bounds::new(point(x, mid_y), bar_size);
+    }
+    let x = last.left().min((vw - bar_size.width - px(4.)).max(px(0.))).max(px(0.));
+    let y = if last.top() >= bar_size.height + px(2.) {
+        last.top() - bar_size.height - px(2.)
+    } else {
+        last.bottom() + px(2.)
+    };
+    Bounds::new(point(x, y), bar_size)
+}
+fn chip_hot_for(mut rects: Vec<Bounds<Pixels>>, last: Bounds<Pixels>, bar: Bounds<Pixels>) -> Vec<Bounds<Pixels>> {
+    let pad = px(3.);
+    let inside = bar.left() >= last.left() && bar.right() <= last.right() && bar.top() >= last.top() - pad && bar.bottom() <= last.bottom() + pad;
+    if !inside {
+        if bar.left() >= last.right() {
+            rects.push(Bounds::from_corners(point(last.right(), bar.top().min(last.top()) - pad), point(bar.right() + pad, bar.bottom().max(last.bottom()) + pad)));
+        } else {
+            let min_y = bar.top().min(last.top()) - pad;
+            let max_y = bar.bottom().max(last.bottom()) + pad;
+            rects.push(Bounds::from_corners(point(bar.left() - pad, min_y), point(bar.right() + pad, max_y)));
+        }
+    }
     rects
 }
 
@@ -305,10 +387,12 @@ impl SelText {
             at += s.text.len();
         }
         let more = More { cell: r.cell_row, ..More::default() };
-        r.blocks.push(Info { text: md::plain(&spans), entry, id: id.clone(), idx, links, copy_spans, layout: None, more });
+        let plain_str = md::plain(&spans);
+        let plain = SharedString::from(plain_str.clone());
+        r.push_block(Info { text: plain_str, entry, id: id.clone(), idx, links, copy_spans, layout: None, more });
         drop(r);
         let shaded = if kind == Kind::Code { Vec::new() } else { shaded(&spans) };
-        Self { spans, kind, light, reg: reg.clone(), id, idx, styled: None, tokens: Vec::new(), chips, shaded }
+        Self { spans, plain, kind, light, reg: reg.clone(), id, idx, styled: None, tokens: Vec::new(), chips, shaded }
     }
     fn runs(&self, base: &TextStyle) -> Vec<TextRun> {
         let c = |n: &str| theme::color(self.light, n);
@@ -356,9 +440,8 @@ impl Element for SelText {
     fn id(&self) -> Option<ElementId> { None }
     fn source_location(&self) -> Option<&'static core::panic::Location<'static>> { None }
     fn request_layout(&mut self, id: Option<&GlobalElementId>, inspector: Option<&InspectorElementId>, window: &mut Window, cx: &mut App) -> (LayoutId, ()) {
-        let text = md::plain(&self.spans);
         let runs = self.runs(&window.text_style());
-        let mut styled = StyledText::new(text).with_runs(runs);
+        let mut styled = StyledText::new(self.plain.clone()).with_runs(runs);
         let r = styled.request_layout(id, inspector, window, cx);
         self.styled = Some(styled);
         r
@@ -379,11 +462,22 @@ impl Element for SelText {
                 out.push((window.insert_hitbox(rect, HitboxBehavior::Normal), CursorStyle::PointingHand));
             }
         }
-        // a code span's copy button (and Run in terminal for a command), after its end, while the pointer is over it or a button has the keyboard
+        // a code span's copy button (and Run in terminal for a command), placed without overlapping following text, while the pointer is over it or a button has the keyboard
+        if self.chips.is_empty() { return out }
+        let plain_text: &str = &self.plain;
         let mouse = window.mouse_position(); let app = self.reg.borrow().app.clone(); let light = self.light;
+        let vw = window.viewport_size().width;
         for ch in self.chips.iter_mut() {
-            let Some(pb) = layout.position_for_index(ch.range.end) else { ch.el = None; continue };
-            ch.hot = chip_hot(layout.range_rects(ch.range.clone()), pb, lh, px(chip_room(ch.cmd)));
+            let span_rects = layout.range_rects(ch.range.clone());
+            let Some(last) = span_rects.last().copied() else { ch.el = None; continue };
+            let following_x = plain_text.get(ch.range.end..).and_then(|tail| {
+                let ws = tail.len() - tail.trim_start().len();
+                let next_start = ch.range.end + ws;
+                let ch_len = plain_text.get(next_start..)?.chars().next()?.len_utf8();
+                layout.range_rects(next_start..next_start + ch_len).into_iter().find(|r| (r.top() - last.top()).abs() < px(1.)).map(|r| r.left())
+            });
+            let est_bar = chip_bar_bounds(last, size(px(chip_room(ch.cmd)), px(20.)), lh, vw, following_x);
+            ch.hot = chip_hot_for(span_rects, last, est_bar);
             let run_id = SharedString::from(format!("run:{}", ch.id));
             ch.shown = ch.hot.iter().any(|h| h.contains(&mouse)) || super::copyable::focused(&ch.id, window) || super::copyable::focused(&run_id, window) || super::copyable::just_copied(&ch.id)
                 || crate::art::rects_on();   // check runs draw every button, so the window tests find them where the pointer has not been
@@ -393,10 +487,10 @@ impl Element for SelText {
             if let (true, Some(app)) = (ch.cmd, app.clone()) { bar = bar.child(super::copyable::run_button(light, ch.id.clone(), ch.text.clone(), false, app, cx)); }
             bar = bar.child(super::copyable::button(light, ch.id.clone(), ch.text.clone(), super::copyable::Opts { word: false, always: true }, cx));
             let mut el = bar.into_any_element();
-            let size = el.layout_as_root(size(AvailableSpace::MinContent, AvailableSpace::MinContent), window, cx);
-            let vw = window.viewport_size().width;
-            let x = (pb.x + px(2.)).min(vw - size.width - px(4.)).max(px(0.));
-            el.prepaint_at(point(x, pb.y + (lh - size.height) / 2.), window, cx);
+            let bar_size = el.layout_as_root(size(AvailableSpace::MinContent, AvailableSpace::MinContent), window, cx);
+            let bar_bounds = chip_bar_bounds(last, bar_size, lh, vw, following_x);
+            ch.hot = chip_hot_for(layout.range_rects(ch.range.clone()), last, bar_bounds);
+            el.prepaint_at(bar_bounds.origin, window, cx);
             ch.el = Some(el);
         }
         out
@@ -791,7 +885,7 @@ impl FlowText {
         }
         let entry = r.entry;
         let (id, idx) = (r.entry_id.clone(), r.next_idx());
-        r.blocks.push(Info { text: raw_text.to_string(), entry, id: id.clone(), idx, links, copy_spans: vec![], layout: None, more: More::default() });
+        r.push_block(Info { text: raw_text.to_string(), entry, id: id.clone(), idx, links, copy_spans: vec![], layout: None, more: More::default() });
         drop(r);
         let hard_lines = split_hard_lines(&segs);
         Self { raw_text: raw_text.to_string(), hard_lines, light, reg: reg.clone(), id, idx, shaded, measured: Rc::new(RefCell::new(None)), layout: None }
@@ -1087,20 +1181,42 @@ pub fn bubble_full_width_with_chips(text: &str, attachments: &Value, has_model_c
 }
 
 /// A user's message text.
-pub fn user_text(reg: &Reg, light: bool, s: &str, refs: &[String]) -> AnyElement { text(reg, light, md::chips(md::linkify(s), refs), Kind::Body) }
+pub fn user_text(reg: &Reg, light: bool, s: &str, refs: &[String]) -> AnyElement { user_text_scoped(reg, light, s, refs, true) }
+
+pub fn user_text_scoped(reg: &Reg, light: bool, s: &str, refs: &[String], allow_relative: bool) -> AnyElement {
+    text(reg, light, md::chips(md::linkify_scoped(s, allow_relative), refs), Kind::Body)
+}
 
 /// A user's message text with resolved `&provider/model` references embedded inline as chips, plus the set of model ref words embedded inline.
 pub fn user_text_with_models(reg: &Reg, light: bool, s: &str, other_refs: &[String], models: &[ModelChip]) -> (AnyElement, std::collections::HashSet<String>) {
-    if models.is_empty() { return (user_text(reg, light, s, other_refs), Default::default()) }
-    let segs = md::user_segments(s, other_refs, models);
+    user_text_with_models_scoped(reg, light, s, other_refs, models, true)
+}
+
+pub fn user_text_with_models_scoped(reg: &Reg, light: bool, s: &str, other_refs: &[String], models: &[ModelChip], allow_relative: bool) -> (AnyElement, std::collections::HashSet<String>) {
+    if models.is_empty() { return (user_text_scoped(reg, light, s, other_refs, allow_relative), Default::default()) }
+    let segs = md::user_segments_scoped(s, other_refs, models, allow_relative);
     let inline_words: std::collections::HashSet<String> = segs.iter().filter_map(|seg| match seg {
         UserSeg::Model(m) => Some(m.word.clone()),
         _ => None,
     }).collect();
     if inline_words.is_empty() {
-        return (user_text(reg, light, s, other_refs), inline_words);
+        return (user_text_scoped(reg, light, s, other_refs, allow_relative), inline_words);
     }
     (FlowText::new(reg, s, segs, light).into_any_element(), inline_words)
+}
+
+/// Cached variant of [`user_text_with_models_scoped`]: avoids re-running `linkify`, `word_ranges` and `chips` on every scroll/tick frame.
+pub fn user_text_with_models_cached(cache: &mut ParseCache, id: &str, reg: &Reg, light: bool, s: &str, other_refs: &[String], models: &[ModelChip], allow_relative: bool) -> (AnyElement, std::collections::HashSet<String>) {
+    let segs = cache.get_user_segments(id, s, other_refs, models, allow_relative);
+    let mut inline_words = std::collections::HashSet::new();
+    for seg in segs.iter() {
+        if let UserSeg::Model(m) = seg { inline_words.insert(m.word.clone()); }
+    }
+    if inline_words.is_empty() {
+        let spans: Vec<Span> = segs.iter().filter_map(|seg| match seg { UserSeg::Span(sp) => Some(sp.clone()), _ => None }).collect();
+        return (text(reg, light, spans, Kind::Body), inline_words);
+    }
+    (FlowText::new(reg, s, (*segs).clone(), light).into_any_element(), inline_words)
 }
 
 /// An invisible overlay that records where its parent was painted, for the check harness's control rectangles.
@@ -1110,8 +1226,8 @@ fn copy_probe(reg: &Reg, ix: usize) -> impl IntoElement {
 }
 
 /// A list: a marker column and the item, its nested lists below it one step in. Bullets change with the level (• ◦ ▪), numbers keep their own count.
-fn list_el(cx: &mut Context<Backplane>, reg: &Reg, light: bool, b: &Block, key: &str, level: usize, doc: Option<&Doc>) -> AnyElement {
-    let Block::List { ordered, start, items } = b else { return block_el(cx, reg, light, b, key, doc) };
+fn list_el(cx: &mut Context<Backplane>, reg: &Reg, light: bool, b: &Block, key: &str, level: usize, media: Option<Media<'_>>) -> AnyElement {
+    let Block::List { ordered, start, items } = b else { return block_el(cx, reg, light, b, key, media) };
     let c = |n: &str| theme::color(light, n);
     let mut col = div().flex().flex_col().gap_1();
     if level == 0 { col = col.pl(px(8.)); }
@@ -1119,28 +1235,29 @@ fn list_el(cx: &mut Context<Backplane>, reg: &Reg, light: bool, b: &Block, key: 
         let mark = match it.checked { Some(true) => "☑".to_string(), Some(false) => "☐".to_string(), None if *ordered => format!("{}.", start + i as u64), None => ["•", "◦", "▪"][level % 3].to_string() };
         let mut body = div().flex_1().min_w_0().flex().flex_col().gap_1();
         if !it.spans.is_empty() || it.sub.is_empty() { body = body.child(text(reg, light, it.spans.clone(), Kind::Body)); }
-        for (k, s) in it.sub.iter().enumerate() { body = body.child(list_el(cx, reg, light, s, &format!("{key}-{i}-{k}"), if matches!(s, Block::List { .. }) { level + 1 } else { level }, doc)); }
+        for (k, s) in it.sub.iter().enumerate() { body = body.child(list_el(cx, reg, light, s, &format!("{key}-{i}-{k}"), if matches!(s, Block::List { .. }) { level + 1 } else { level }, media)); }
         col = col.child(div().flex().gap_2().child(div().min_w(px(18.)).flex_shrink_0().text_color(c(if it.checked == Some(true) { "ok" } else { "dim" })).child(mark)).child(body));
     }
     col.into_any_element()
 }
 
-pub fn block_el(cx: &mut Context<Backplane>, reg: &Reg, light: bool, b: &Block, key: &str, doc: Option<&Doc>) -> AnyElement {
+pub fn block_el(cx: &mut Context<Backplane>, reg: &Reg, light: bool, b: &Block, key: &str, media: Option<Media<'_>>) -> AnyElement {
     let c = |n: &str| theme::color(light, n);
+    let is_doc = matches!(media, Some(Media::Doc(_)));
     match b {
         Block::Para(s) => text(reg, light, s.clone(), Kind::Body),
         Block::Heading(l, s) => {
             // a document's h1 and h2 are underlined, as GitHub draws them
-            let h = div().text_size(crate::scale::tpx(if doc.is_some() { doc_heading_size(*l) } else { heading_size(*l) })).mt_1().child(text(reg, light, s.clone(), Kind::Head));
-            if doc.is_some() && *l <= 2 { h.pb_1().border_b_1().border_color(c("line")).into_any_element() } else { h.into_any_element() }
+            let h = div().text_size(crate::scale::tpx(if is_doc { doc_heading_size(*l) } else { heading_size(*l) })).mt_1().child(text(reg, light, s.clone(), Kind::Head));
+            if is_doc && *l <= 2 { h.pb_1().border_b_1().border_color(c("line")).into_any_element() } else { h.into_any_element() }
         }
-        Block::Flow(parts, level) => flow_el(cx, reg, light, parts, *level, key, doc, Align::Left),
+        Block::Flow(parts, level) => flow_el(cx, reg, light, parts, *level, key, media, Align::Left),
         Block::Aligned(a, bs) => {
             let mut col = div().w_full().flex().flex_col().gap_2();
             col = match a { Align::Center => col.text_center(), Align::Right => col.text_right(), Align::Left => col };
             for (i, b) in bs.iter().enumerate() {
                 let k = format!("{key}-{i}");
-                col = col.child(match b { Block::Flow(p, l) => flow_el(cx, reg, light, p, *l, &k, doc, *a), _ => block_el(cx, reg, light, b, &k, doc) });
+                col = col.child(match b { Block::Flow(p, l) => flow_el(cx, reg, light, p, *l, &k, media, *a), _ => block_el(cx, reg, light, b, &k, media) });
             }
             col.into_any_element()
         }
@@ -1148,7 +1265,7 @@ pub fn block_el(cx: &mut Context<Backplane>, reg: &Reg, light: bool, b: &Block, 
             let (word, tone) = kind.as_deref().map(alert_of).map_or((None, "line"), |(w, t)| (Some(w), t));
             let mut col = div().border_l_2().border_color(c(tone)).pl_3().flex().flex_col().gap_2();
             if let Some(w) = word { col = col.child(div().font_weight(FontWeight::BOLD).text_color(c(tone)).child(crate::i18n::t(w))); }
-            for (i, b) in bs.iter().enumerate() { col = col.child(block_el(cx, reg, light, b, &format!("{key}-{i}"), doc)); }
+            for (i, b) in bs.iter().enumerate() { col = col.child(block_el(cx, reg, light, b, &format!("{key}-{i}"), media)); }
             col.into_any_element()
         }
         Block::Details { summary, open, blocks } => {
@@ -1161,13 +1278,13 @@ pub fn block_el(cx: &mut Context<Backplane>, reg: &Reg, light: bool, b: &Block, 
                     DETAILS.with(|d| { let mut d = d.borrow_mut(); if !d.remove(&k) { d.insert(k.clone()); } }); cx.notify();
                 }));
             let mut col = div().flex().flex_col().gap_2().child(head);
-            if shown { let mut inner = div().pl_4().flex().flex_col().gap_2(); for (i, b) in blocks.iter().enumerate() { inner = inner.child(block_el(cx, reg, light, b, &format!("{key}-{i}"), doc)); } col = col.child(inner); }
+            if shown { let mut inner = div().pl_4().flex().flex_col().gap_2(); for (i, b) in blocks.iter().enumerate() { inner = inner.child(block_el(cx, reg, light, b, &format!("{key}-{i}"), media)); } col = col.child(inner); }
             col.into_any_element()
         }
         Block::Anchor(id) => { let id = id.clone(); canvas(|_, _, _| (), move |b, _, _, _| { ANCHORS.with(|a| { a.borrow_mut().insert(id.clone(), b); }); }).w_full().h(px(0.)).into_any_element() }
         Block::Quote(s) => div().border_l_2().border_color(c("line")).pl_3().child(text(reg, light, s.clone(), Kind::Quote)).into_any_element(),
         Block::Rule => div().h(px(1.)).w_full().bg(c("line")).my_1().into_any_element(),
-        Block::List { .. } => list_el(cx, reg, light, b, key, 0, doc),
+        Block::List { .. } => list_el(cx, reg, light, b, key, 0, media),
         Block::Code(t, tokens, cmd) => {
             let copy_ix = { let mut r = reg.borrow_mut(); let n = r.copy_seen; r.copy_seen += 1; n };
             let id = SharedString::from(format!("code-{key}"));
@@ -1201,13 +1318,34 @@ pub fn block_el(cx: &mut Context<Backplane>, reg: &Reg, light: bool, b: &Block, 
     }
 }
 
-/// Parsed blocks by entry id, valid while the entry's text and node count are the same: a streaming reply is parsed once per change, not once per frame.
+/// Parsed blocks & user-message segments by entry id, valid while the entry's content hash matches.
+/// Bounded LRU (evicts oldest half instead of clear-all) so scrolling through 1,000+ entries never thrashes.
 #[derive(Default)]
-pub struct ParseCache { items: std::collections::HashMap<String, (u64, Rc<Vec<Block>>)> }
-const PARSE_KEEP: usize = 400;
+pub struct ParseCache {
+    items: std::collections::HashMap<String, (u64, u64, Rc<Vec<Block>>)>,
+    user_items: std::collections::HashMap<String, (u64, u64, Rc<Vec<UserSeg>>)>,
+    tick: u64,
+}
+const PARSE_KEEP: usize = 2048;
 fn fingerprint(text: &str, nodes: &[Value], extra: u64) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new(); text.hash(&mut h); nodes.len().hash(&mut h); extra.hash(&mut h); h.finish()
+}
+fn user_fingerprint(text: &str, other_refs: &[String], models: &[ModelChip], allow_relative: bool) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut h);
+    other_refs.hash(&mut h);
+    for m in models { m.word.hash(&mut h); m.label.hash(&mut h); }
+    allow_relative.hash(&mut h);
+    h.finish()
+}
+fn evict_oldest_half<V>(map: &mut std::collections::HashMap<String, (u64, u64, V)>) {
+    let mut ticks: Vec<u64> = map.values().map(|(_, t, _)| *t).collect();
+    if ticks.is_empty() { return; }
+    let mid = ticks.len() / 2;
+    let (_, &mut cut, _) = ticks.select_nth_unstable(mid);
+    map.retain(|_, (_, t, _)| *t > cut);
 }
 impl ParseCache {
     pub fn get(&mut self, id: &str, text: &str, nodes: &[Value]) -> Rc<Vec<Block>> {
@@ -1215,32 +1353,97 @@ impl ParseCache {
     }
     pub fn get_with(&mut self, id: &str, text: &str, nodes: &[Value], extra: u64, post: impl FnOnce(&mut Vec<Block>)) -> Rc<Vec<Block>> {
         let f = fingerprint(text, nodes, extra);
-        if let Some((g, b)) = self.items.get(id) { if *g == f { return b.clone(); } }
-        if self.items.len() >= PARSE_KEEP { self.items.clear(); }
+        self.tick = self.tick.wrapping_add(1);
+        let now = self.tick;
+        if let Some((g, t, b)) = self.items.get_mut(id) {
+            if *g == f { *t = now; return b.clone(); }
+        }
+        if self.items.len() >= PARSE_KEEP { evict_oldest_half(&mut self.items); }
         let mut parsed = md::parse(nodes);
         post(&mut parsed);
         let b = Rc::new(parsed);
-        self.items.insert(id.to_string(), (f, b.clone()));
+        self.items.insert(id.to_string(), (f, now, b.clone()));
         b
     }
+    pub fn get_user_segments(&mut self, id: &str, text: &str, other_refs: &[String], models: &[ModelChip], allow_relative: bool) -> Rc<Vec<UserSeg>> {
+        let f = user_fingerprint(text, other_refs, models, allow_relative);
+        self.tick = self.tick.wrapping_add(1);
+        let now = self.tick;
+        if let Some((g, t, segs)) = self.user_items.get_mut(id) {
+            if *g == f { *t = now; return segs.clone(); }
+        }
+        if self.user_items.len() >= PARSE_KEEP { evict_oldest_half(&mut self.user_items); }
+        let segs = Rc::new(md::user_segments_scoped(text, other_refs, models, allow_relative));
+        self.user_items.insert(id.to_string(), (f, now, segs.clone()));
+        segs
+    }
+}
+
+/// Where markdown pictures get their cache + hub target.
+#[derive(Clone, Copy)]
+pub enum Media<'a> {
+    Doc(&'a Doc<'a>),
+    Chat { imgs: &'a super::images::Images, target: Option<&'a super::attach::Target> },
 }
 
 /// An assistant message's blocks.
 pub fn blocks(cx: &mut Context<Backplane>, reg: &Reg, light: bool, parsed: &[Block], key: &str) -> Vec<AnyElement> {
     parsed.iter().enumerate().map(|(i, b)| block_el(cx, reg, light, b, &format!("{key}-{i}"), None)).collect()
 }
+/// A chat/bot/room timeline message's blocks: renders inline `/s/` and `/blob/` images with click-to-lightbox.
+pub fn chat_blocks(cx: &mut Context<Backplane>, reg: &Reg, light: bool, parsed: &[Block], key: &str, imgs: &super::images::Images, target: Option<&super::attach::Target>) -> Vec<AnyElement> {
+    parsed.iter().enumerate().map(|(i, b)| block_el(cx, reg, light, b, &format!("{key}-{i}"), Some(Media::Chat { imgs, target }))).collect()
+}
 /// What a document's pictures need (a README, a note in the file viewer): the image cache, the hub they come from, and the width the page
 /// gives the document (a `width="50%"` is a share of it).
 pub struct Doc<'a> { pub imgs: &'a super::images::Images, pub target: Option<&'a super::attach::Target>, pub width: f32 }
 /// A document's blocks: as `blocks`, with its pictures drawn.
 pub fn doc_blocks(cx: &mut Context<Backplane>, reg: &Reg, light: bool, parsed: &[Block], key: &str, doc: &Doc) -> Vec<AnyElement> {
-    parsed.iter().enumerate().map(|(i, b)| block_el(cx, reg, light, b, &format!("{key}-{i}"), Some(doc))).collect()
+    parsed.iter().enumerate().map(|(i, b)| block_el(cx, reg, light, b, &format!("{key}-{i}"), Some(Media::Doc(doc)))).collect()
 }
 
-/// Where a document's picture is fetched from on the hub: a web address through the hub's cache (`/webimg`), a file through `/img`.
+fn blob_img_route(src: &str) -> Option<String> {
+    let s = src.trim().split('#').next().unwrap_or(src);
+    let s = s.split('?').next().unwrap_or(s);
+    let id = s.strip_prefix("/blob/")?;
+    if id.is_empty() || id == "." || id == ".." || id.contains("..") { return None }
+    if !id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')) { return None }
+    Some(format!("/blob/{id}"))
+}
+
+/// Where a document's picture is fetched from on the hub: `/s/` and `/blob/` directly, a web address through `/webimg`, a file through `/img`.
 pub fn doc_img_url(src: &str) -> String {
-    let l = src.to_ascii_lowercase();
-    if l.starts_with("https://") || l.starts_with("http://") { format!("/webimg?url={}", super::attach::enc(src)) } else { format!("/img?path={}", super::attach::enc(src)) }
+    let s = src.trim();
+    if super::linkroute::share_name(s).is_some() { return s.split(['?', '#']).next().unwrap_or(s).to_string() }
+    if let Some(b) = blob_img_route(s) { return b }
+    let l = s.to_ascii_lowercase();
+    if l.starts_with("https://") || l.starts_with("http://") { format!("/webimg?url={}", super::attach::enc(s)) } else { format!("/img?path={}", super::attach::enc(s)) }
+}
+
+/// Hub-served image routes allowed inline in chat/bot/room timelines (`/s/<token>/<name>`, `/blob/<id>`, `/message-image?...`).
+pub fn chat_img_url(src: &str) -> Option<String> {
+    let s = src.trim();
+    if super::linkroute::share_name(s).is_some() { return Some(s.split(['?', '#']).next().unwrap_or(s).to_string()) }
+    if let Some(b) = blob_img_route(s) { return Some(b) }
+    if s.starts_with("/message-image?") && super::images::safe_url(s) { return Some(s.to_string()) }
+    None
+}
+
+pub const CHAT_IMG_MAX_W: f32 = 480.;
+pub const CHAT_IMG_MAX_H: f32 = 360.;
+
+/// Box dimensions for an inline chat image, preserving aspect ratio within `CHAT_IMG_MAX_W` x `CHAT_IMG_MAX_H`.
+pub fn chat_img_size(img: &Img, natural: Option<(f32, f32)>) -> (f32, f32) {
+    if img.width.is_some() || img.height.is_some() {
+        if let Some((w, h)) = doc_img_size(img, natural, CHAT_IMG_MAX_W) {
+            let k = if h > CHAT_IMG_MAX_H { CHAT_IMG_MAX_H / h } else { 1. };
+            return ((w * k).max(1.), (h * k).max(1.));
+        }
+    }
+    match natural {
+        Some((nw, nh)) if nw > 0. && nh > 0. => super::images::fit(nw.round().max(1.) as u32, nh.round().max(1.) as u32, CHAT_IMG_MAX_W, CHAT_IMG_MAX_H),
+        _ => (240., 160.),
+    }
 }
 /// The box a document's picture is drawn in: the size it asks for (a share of `avail` for a percentage, its own aspect for the side it leaves
 /// out), else its own pixels; never wider than `avail`. None while neither the picture nor its attributes say.
@@ -1313,15 +1516,83 @@ fn doc_img(cx: &mut Context<Backplane>, light: bool, img: &Img, key: &str, doc: 
     }
 }
 
+/// An inline picture in a chat/bot/room timeline (e.g. `/s/<token>/<name>` or `/blob/<id>`): fetches through the authenticated hub client,
+/// shows a subtle loading placeholder, opens in the lightbox on click, and falls back to a clickable link on error.
+fn chat_img(cx: &mut Context<Backplane>, light: bool, img: &Img, key: &str, imgs: &super::images::Images, target: Option<&super::attach::Target>) -> AnyElement {
+    let c = |n: &str| theme::color(light, n);
+    let src = img.source(light).to_string();
+    let Some(url) = chat_img_url(&src) else {
+        let label = if img.alt.is_empty() { src } else { img.alt.clone() };
+        return div().text_color(c("dim")).child(label).into_any_element();
+    };
+    let name = if img.alt.is_empty() {
+        super::linkroute::share_name(&url).unwrap_or_else(|| url.rsplit('/').next().unwrap_or("").to_string())
+    } else {
+        img.alt.clone()
+    };
+    let file_name = super::linkroute::share_name(&url).unwrap_or_else(|| {
+        let s = url.rsplit('/').next().unwrap_or("").split(['?', '#']).next().unwrap_or("");
+        if s.is_empty() { name.clone() } else { s.to_string() }
+    });
+    let id = SharedString::from(format!("cimg-{key}"));
+    match imgs.get(target, &url) {
+        Slot::Ready(pic) => {
+            let natural = super::images::dims(&pic.bytes).map(|(w, h)| (w as f32, h as f32));
+            let (bw, bh) = chat_img_size(img, natural);
+            let mut frame = div().id(id).w(px(bw)).max_w_full().flex_none().rounded(px(4.)).border_1().border_color(c("line")).overflow_hidden().cursor_pointer();
+            frame.style().aspect_ratio = Some(bw / bh.max(1.0));
+            let (shown, link) = (pic.clone(), img.link.clone());
+            let src_img = imgs.decoded(&url).map_or(ImageSource::Image(pic), ImageSource::Render);
+            let open = super::images::Shown { img: shown, name: file_name, file: String::new(), src: target.cloned().map(|t| (t, url.clone())), shrunk: imgs.shrunk(&url) };
+            let open2 = open.clone();
+            frame
+                .on_mouse_down(MouseButton::Right, cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    let s = &open2;
+                    this.screens.ctx_img = Some(s.img.clone());
+                    this.screens.ctx_save = Some(super::images::Save { img: s.img.clone(), name: s.name.clone(), src: s.src.clone(), shrunk: s.shrunk.is_some() });
+                    this.ctx_open(e.position, super::ctxmenu::image_items(""), cx);
+                }))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    match &link { Some(l) => this.open_link(l, cx), None => this.lightbox_open(open.clone(), window, cx) }
+                    cx.notify();
+                }))
+                .child(gpui::img(src_img).id(SharedString::from(format!("cimg-pic-{key}"))).size_full().object_fit(ObjectFit::Contain))
+                .into_any_element()
+        }
+        Slot::Loading => {
+            div().id(id).px_2().py_1().rounded(px(4.)).border_1().border_color(c("line")).bg(c("raise"))
+                .text_size(crate::scale::tpx(12.)).text_color(c("dim"))
+                .child(crate::i18n::tf("gpui.timeline.loading", &[("name", name.as_str().into())]))
+                .into_any_element()
+        }
+        Slot::Failed => {
+            let fallback_link = img.link.clone().unwrap_or_else(|| Link { href: url.clone(), file: false });
+            div().id(id).px_2().py_1().rounded(px(4.)).border_1().border_color(c("line"))
+                .text_size(crate::scale::tpx(12.)).text_color(c("dim")).cursor_pointer().hover(|s| s.bg(c("raise")))
+                .child(name)
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _, _, cx| { this.open_link(&fallback_link, cx); cx.notify(); }))
+                .into_any_element()
+        }
+    }
+}
+
 /// A paragraph or heading with pictures: its text and pictures in a row that wraps, aligned as asked.
-fn flow_el(cx: &mut Context<Backplane>, reg: &Reg, light: bool, parts: &[Inline], level: u8, key: &str, doc: Option<&Doc>, align: Align) -> AnyElement {
+fn flow_el(cx: &mut Context<Backplane>, reg: &Reg, light: bool, parts: &[Inline], level: u8, key: &str, media: Option<Media<'_>>, align: Align) -> AnyElement {
     let mut row = div().w_full().flex().flex_wrap().items_end().gap_1();
     row = match align { Align::Center => row.justify_center(), Align::Right => row.justify_end(), Align::Left => row };
-    if level > 0 { row = row.text_size(crate::scale::tpx(if doc.is_some() { doc_heading_size(level) } else { heading_size(level) })).mt_1(); }
+    let is_doc = matches!(media, Some(Media::Doc(_)));
+    if level > 0 { row = row.text_size(crate::scale::tpx(if is_doc { doc_heading_size(level) } else { heading_size(level) })).mt_1(); }
     for (i, p) in parts.iter().enumerate() {
         row = match p {
             Inline::Text(s) => row.child(div().max_w_full().child(text(reg, light, s.clone(), if level > 0 { Kind::Head } else { Kind::Body }))),
-            Inline::Img(img) => match doc { Some(d) => row.child(doc_img(cx, light, img, &format!("{key}-{i}"), d)), None => row.child(div().text_color(theme::color(light, "dim")).child(img.alt.clone())) },
+            Inline::Img(img) => match media {
+                Some(Media::Doc(d)) => row.child(doc_img(cx, light, img, &format!("{key}-{i}"), d)),
+                Some(Media::Chat { imgs, target }) => row.child(chat_img(cx, light, img, &format!("{key}-{i}"), imgs, target)),
+                None => row.child(div().text_color(theme::color(light, "dim")).child(img.alt.clone())),
+            },
             Inline::Break => row.child(div().w_full().h(px(0.))),
         };
     }
@@ -1775,11 +2046,48 @@ pub fn copy_claim(composer_focused: bool, root_focused: bool) -> Claim {
     if composer_focused { Claim::ComposerDrops } else if root_focused { Claim::Stay } else { Claim::Root }
 }
 
-/// How far ahead of the reader rows are measured and history is asked for: about two screens, the web's runway. The two are one number on purpose: the
-/// list counts only rows it has measured, so a reader this near the top of the measured rows is this near the top of the rows held.
+/// Self-contained GPUI view for the `@working:` breathing square + "Working..." dots.
+/// Ticks at `part::PULSE` (83 ms) by notifying ONLY itself so the rest of the visible timeline never rebuilds during an active turn.
+pub struct WorkingPulse {
+    pub started: std::time::Instant,
+    pub light: bool,
+    ticking: bool,
+}
+impl WorkingPulse {
+    pub fn new(started: std::time::Instant, light: bool) -> Self {
+        Self { started, light, ticking: false }
+    }
+}
+impl Render for WorkingPulse {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (d, dots) = crate::part::pulse(self.started.elapsed());
+        if !self.ticking {
+            self.ticking = true;
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(crate::part::PULSE).await;
+                let _ = this.update(cx, |this, cx| {
+                    this.ticking = false;
+                    cx.notify();
+                });
+            }).detach();
+        }
+        let c = |name: &str| theme::color(self.light, name);
+        let square = div().size(px(12.)).flex_shrink_0().flex().items_center().justify_center()
+            .child(div().size(px(5. + 7. * d)).opacity(0.45 + 0.55 * d).bg(c("accent")));
+        div().flex().items_center().gap_2().text_color(c("dim")).child(square)
+            // the dots count up and start over: "Working." "Working.." "Working..." (a fixed width so the line does not jitter)
+            .child(div().min_w(px(86.)).child(format!("{}{}", crate::i18n::trs("Working"), ".".repeat(dots))))
+    }
+}
+
+/// How far ahead of the reader rows are measured and history is asked for: about two screens, the web's runway.
 pub const RUNWAY: f32 = 1600.;
+/// ListState overdraw buffer (px above/below the viewport): tight enough that thread open doesn't synchronously lay out 3-4 screens of heavy rows,
+/// while still giving smooth wheel scrolling and matching the top-of-list history prefetch threshold.
+pub const LIST_OVERDRAW: f32 = 640.;
 /// `y`: how far the list is scrolled from the top of the rows measured (past `max` at its end, where it is `max`); `max` its range.
-pub fn near_top(y: f32, max: f32) -> bool { y.min(max) < RUNWAY }
+pub fn near_top(y: f32, max: f32) -> bool { near_top_within(y, max, RUNWAY) }
+pub fn near_top_within(y: f32, max: f32, runway: f32) -> bool { y.min(max) < runway }
 
 #[cfg(test)]
 mod tests {
@@ -1801,6 +2109,25 @@ mod tests {
         assert_eq!(doc_img_size(&img(None, None), None, 800.), None);
         assert_eq!(doc_img_url("https://x.io/a b.svg"), format!("/webimg?url={}", super::super::attach::enc("https://x.io/a b.svg")));
         assert!(doc_img_url("/p/img/a.png").starts_with("/img?path="));
+        let tok = "0123456789abcdef0123456789abcdef0123456789abcdef";
+        let share = format!("/s/{tok}/chart.png");
+        assert_eq!(doc_img_url(&format!("{share}?inline=1")), share);
+        assert_eq!(doc_img_url("/blob/abc123"), "/blob/abc123");
+    }
+    #[test] fn inline_chat_images_allow_share_and_blob_routes_and_fit_within_bounds() {
+        let tok = "0123456789abcdef0123456789abcdef0123456789abcdef";
+        let share = format!("/s/{tok}/render.png");
+        assert_eq!(chat_img_url(&format!("{share}?inline=1#top")).as_deref(), Some(share.as_str()));
+        assert_eq!(chat_img_url("/blob/img-1.png").as_deref(), Some("/blob/img-1.png"));
+        assert_eq!(chat_img_url("/message-image?entry=e1&path=%2Fa.png").as_deref(), Some("/message-image?entry=e1&path=%2Fa.png"));
+        for bad in ["https://evil.example/a.png", "/etc/passwd", "/blob/../secret", "/s/short/a.png", "javascript:alert(1)"] {
+            assert_eq!(chat_img_url(bad), None, "{bad}");
+        }
+        let img = |w: Option<Dim>, h: Option<Dim>| Img { width: w, height: h, ..Default::default() };
+        assert_eq!(chat_img_size(&img(None, None), Some((1920., 1080.))), (480., 270.));
+        assert_eq!(chat_img_size(&img(None, None), Some((400., 800.))), (180., 360.));
+        assert_eq!(chat_img_size(&img(None, None), Some((120., 80.))), (120., 80.));
+        assert_eq!(chat_img_size(&img(None, None), None), (240., 160.));
     }
     #[test] fn history_is_asked_for_within_the_runway_of_the_top() {
         assert!(near_top(0., 5000.)); assert!(near_top(RUNWAY - 1., 5000.)); assert!(!near_top(RUNWAY, 5000.));
@@ -2100,5 +2427,247 @@ mod tests {
         let runs = st.runs(&TextStyle::default());
         assert_eq!(runs.len(), 1);
         assert_eq!(runs[0].len, "hello\nworld".len());
+    }
+
+    #[test] fn wrapped_link_ending_at_wrap_boundary_emits_no_phantom_underline_stub() {
+        // Simulates "(t1796122897-2815)" where the link "t1796122897-2815" is underlined and
+        // wraps right before the closing ")".
+        let text = "(t1796122897-2815)";
+        let glyph_w = 10.0f32;
+        let glyphs: Vec<ShapedGlyph> = (0..text.len())
+            .map(|i| ShapedGlyph { id: GlyphId::default(), position: point(px(i as f32 * glyph_w), px(0.)), index: i, is_emoji: false })
+            .collect();
+        let layout = LineLayout {
+            font_size: px(14.),
+            width: px(text.len() as f32 * glyph_w),
+            ascent: px(11.),
+            descent: px(3.),
+            runs: vec![ShapedRun { font_id: FontId(0), glyphs }],
+            len: text.len(),
+        };
+        let ul = UnderlineStyle { color: Some(gpui::blue()), thickness: px(1.), wavy: false };
+        let decs = vec![
+            DecorationRun { len: 1, color: gpui::black(), background_color: None, underline: None, strikethrough: None },
+            DecorationRun { len: 16, color: gpui::blue(), background_color: None, underline: Some(ul), strikethrough: None },
+            DecorationRun { len: 1, color: gpui::black(), background_color: None, underline: None, strikethrough: None },
+        ];
+        // Wrap right at the closing ")" (glyph_ix = 17, right where the underlined link ends).
+        let wraps = [WrapBoundary { run_ix: 0, glyph_ix: 17 }];
+        let segs = wrapped_underline_segments(point(px(20.), px(10.)), &layout, px(20.), TextAlign::Left, None, &decs, &wraps, px(10.));
+        assert_eq!(segs.len(), 1, "must not emit a phantom underline stub on the wrapped line before ')': {segs:?}");
+        assert_eq!(segs[0].0.x, px(30.), "underline starts at 't' (origin.x + 1 glyph)");
+        assert_eq!(segs[0].1, px(160.), "underline spans the 16 link glyphs only");
+
+        // When the link itself wraps mid-link (at glyph 8) AND ends at a second wrap (glyph 17),
+        // we get two underline segments (line 1 + line 2) and still no stub on line 3.
+        let wraps_mid = [WrapBoundary { run_ix: 0, glyph_ix: 8 }, WrapBoundary { run_ix: 0, glyph_ix: 17 }];
+        let segs_mid = wrapped_underline_segments(point(px(20.), px(10.)), &layout, px(20.), TextAlign::Left, None, &decs, &wraps_mid, px(10.));
+        assert_eq!(segs_mid.len(), 2, "mid-link wrap emits exactly two segments, no stub on line 3: {segs_mid:?}");
+        assert_eq!((segs_mid[0].0.x, segs_mid[0].1), (px(30.), px(70.)));
+        assert_eq!((segs_mid[1].0.x, segs_mid[1].1), (px(20.), px(90.)));
+    }
+
+    #[test] fn inline_code_copy_bar_never_overlaps_following_text() {
+        let lh = px(20.);
+        let bar = size(px(24.), px(20.));
+        let vw = px(800.);
+
+        // Wide inline code span (`enterprise.backplaneworks.com`) followed by `(r1796109321-3402850)` on the same line:
+        // copy bar must sit flush-right inside the code span, never crossing into following text.
+        let wide_span = Bounds::from_corners(point(px(100.), px(50.)), point(px(320.), px(70.)));
+        let following_x = px(326.); // single space after the span
+        let placed = chip_bar_bounds(wide_span, bar, lh, vw, Some(following_x));
+        assert!(placed.left() >= wide_span.left(), "must not overlap preceding text: {placed:?}");
+        assert!(placed.right() <= wide_span.right(), "must stay inside code span right edge: {placed:?}");
+        assert!(placed.right() <= following_x, "must never overlap following text: {placed:?}");
+        // Hot zone for an in-span bar must not protrude into following text either.
+        let hot = chip_hot_for(vec![wide_span], wide_span, placed);
+        assert!(hot.iter().all(|h| h.right() <= wide_span.right()), "hot zone must not cover following text: {hot:?}");
+
+        // Narrow inline code span (`x`) followed by text on the same line:
+        // copy bar must float above the span so it overlaps neither preceding nor following text on that line.
+        let narrow_span = Bounds::from_corners(point(px(100.), px(50.)), point(px(110.), px(70.)));
+        let placed_narrow = chip_bar_bounds(narrow_span, bar, lh, vw, Some(px(114.)));
+        assert!(placed_narrow.bottom() <= narrow_span.top(), "narrow span bar floats above line, never overlapping neighbors: {placed_narrow:?}");
+
+        // Inline code span at the end of a line (no following text on the same line):
+        // copy bar sits cleanly to the right of the span.
+        let placed_eol = chip_bar_bounds(wide_span, bar, lh, vw, None);
+        assert!(placed_eol.left() >= wide_span.right(), "at EOL, bar sits to the right of the span: {placed_eol:?}");
+        assert!(placed_eol.right() <= vw, "stays within viewport: {placed_eol:?}");
+    }
+
+    #[test] fn parse_cache_lru_evicts_oldest_half_and_caches_user_segments() {
+        let mut cache = ParseCache::default();
+        let node = vec![serde_json::json!({"tag": "p", "kids": [{"text": "hello"}]})];
+        for i in 0..PARSE_KEEP {
+            cache.get(&format!("m{i}"), "hello", &node);
+        }
+        // Touch an early entry so it becomes hot before overflow
+        let hot_before = cache.get("m0", "hello", &node);
+        // Trigger overflow eviction
+        cache.get("m-overflow", "hello", &node);
+        assert!(cache.items.len() <= PARSE_KEEP / 2 + 2, "evicted oldest half, got {}", cache.items.len());
+        let hot_after = cache.get("m0", "hello", &node);
+        assert!(Rc::ptr_eq(&hot_before, &hot_after), "recently accessed entry survived LRU eviction");
+
+        // User-message segments cache hit and invalidation
+        let models = vec![ModelChip { word: "&claude/opus".into(), label: "Opus".into() }];
+        let refs = vec!["@bot".to_string()];
+        let u1 = cache.get_user_segments("u1", "hi @bot &claude/opus https://example.com", &refs, &models, true);
+        let u2 = cache.get_user_segments("u1", "hi @bot &claude/opus https://example.com", &refs, &models, true);
+        assert!(Rc::ptr_eq(&u1, &u2), "user segments reused on identical inputs");
+        let u3 = cache.get_user_segments("u1", "changed text", &refs, &models, true);
+        assert!(!Rc::ptr_eq(&u1, &u3), "user segments invalidated on text change");
+    }
+
+    #[test] fn registry_indexed_lookup_stays_in_sync_across_enter_and_resolve() {
+        let mut r = Registry::default();
+        r.begin_rows();
+        for row in [5usize, 2, 8] {
+            let id = format!("e{row}");
+            r.enter(row, &id);
+            for k in 0..3 {
+                let idx = r.next_idx();
+                r.push_block(Info { text: format!("{id}-{k}"), entry: row, id: id.clone(), idx, links: vec![], copy_spans: vec![], layout: None, more: More::default() });
+            }
+        }
+        // Duplicate draw of e2 replaces its blocks cleanly
+        r.enter(2, "e2");
+        let idx = r.next_idx();
+        r.push_block(Info { text: "e2-fresh".into(), entry: 2, id: "e2".into(), idx, links: vec![], copy_spans: vec![], layout: None, more: More::default() });
+        r.resolve();
+        assert_eq!(r.at("e2", 0), Some(0));
+        assert_eq!(r.blocks[0].text, "e2-fresh");
+        assert_eq!(r.at("e5", 2), Some(3));
+        assert_eq!(r.at("e8", 1), Some(5));
+        assert_eq!(r.at("e2", 1), None);
+    }
+
+    #[test]
+    #[ignore]
+    fn gpui_timeline_perf_bench() {
+        use std::collections::HashSet;
+        use std::time::Instant;
+        // 1. Streaming merge on 4,000-entry thread (200 ticks): BEFORE (full-thread HashSet + tail clone + merge) vs AFTER (merge_changed)
+        let base_rows: Vec<Value> = (0..4000).map(|i| serde_json::json!({
+            "id": format!("m{i}"), "kind": "assistant", "text": format!("Response {i} with code"),
+            "blocks": [{"tag": "p", "kids": [{"text": format!("Paragraph {i} content with details.")}]},
+                       {"tag": "pre", "kids": [{"text": "fn main() { println!(\"hello\"); }\n"}]}]
+        })).collect();
+        let ticks_fresh: Vec<Vec<Value>> = (0..200).map(|tick| {
+            let mut fresh: Vec<Value> = base_rows[3950..].to_vec();
+            fresh[49]["text"] = serde_json::json!(format!("Streaming tick {tick} {}", "word ".repeat(tick % 40 + 1)));
+            fresh[49]["streaming"] = serde_json::json!(true);
+            fresh
+        }).collect();
+
+        let mut held_old = base_rows.clone();
+        let t_old_merge = Instant::now();
+        for fresh in ticks_fresh.clone() {
+            let _held_ids: HashSet<String> = held_old.iter().filter_map(|r| r["id"].as_str().map(str::to_string)).collect();
+            let i = super::super::history::merge_point(&held_old, &fresh).unwrap();
+            let before = held_old[i..].to_vec();
+            let had: HashSet<String> = held_old.iter().filter_map(|r| r["id"].as_str().map(str::to_string)).collect();
+            let rows = super::super::history::merge(held_old, fresh);
+            let _ = super::super::history::changed(&before, &rows[i..], 0);
+            let _new_count = rows.iter().filter_map(|r| r["id"].as_str()).filter(|id| !had.contains(*id)).count();
+            held_old = rows;
+        }
+        let merge_before_ms = t_old_merge.elapsed().as_secs_f64() * 1000.0;
+
+        let mut held_new = base_rows;
+        let t_new_merge = Instant::now();
+        for fresh in ticks_fresh {
+            let (merged, _, _, _, _) = super::super::history::merge_changed(held_new, fresh).unwrap();
+            held_new = merged;
+        }
+        let merge_after_ms = t_new_merge.elapsed().as_secs_f64() * 1000.0;
+
+        // 2. ParseCache scrolling through 1,200 heavy assistant entries + 400 user entries (3 passes): BEFORE (cap=400 clear-all + uncached user) vs AFTER (LRU 2048 + cached user)
+        let nodes: Vec<Value> = serde_json::from_str(r#"[
+            {"tag":"p","kids":[{"text":"Check "},{"tag":"code","kids":[{"text":"native/gpui/src/ui.rs"}]},{"text":" and https://example.com/docs"}]},
+            {"tag":"pre","kids":[{"text":"fn fast(x: usize) -> usize { // comment\n  let s = \"ok\";\n  x * 2 + 42\n}\n"}]}
+        ]"#).unwrap();
+        let models = vec![ModelChip { word: "&claude/opus".into(), label: "Opus".into() }];
+        let refs = vec!["@bot".to_string()];
+
+        let mut old_map: std::collections::HashMap<String, (u64, Rc<Vec<Block>>)> = Default::default();
+        let t_old_cache = Instant::now();
+        for _pass in 0..3 {
+            for i in 0..1200 {
+                let id = format!("a{i}");
+                let f = fingerprint("body", &nodes, 0);
+                if old_map.get(&id).map_or(true, |(g, _)| *g != f) {
+                    if old_map.len() >= 400 { old_map.clear(); }
+                    old_map.insert(id, (f, Rc::new(md::parse(&nodes))));
+                }
+            }
+            for _i in 0..400 {
+                let _ = md::user_segments_scoped("Please check /home/user/src/main.rs with @bot and &claude/opus", &refs, &models, true);
+            }
+        }
+        let cache_before_ms = t_old_cache.elapsed().as_secs_f64() * 1000.0;
+
+        let mut cache = ParseCache::default();
+        let t_new_cache = Instant::now();
+        for _pass in 0..3 {
+            for i in 0..1200 {
+                let _ = cache.get(&format!("a{i}"), "body", &nodes);
+            }
+            for i in 0..400 {
+                let _ = cache.get_user_segments(&format!("u{i}"), "Please check /home/user/src/main.rs with @bot and &claude/opus", &refs, &models, true);
+            }
+        }
+        let cache_after_ms = t_new_cache.elapsed().as_secs_f64() * 1000.0;
+
+        // 3. Registry enter + SelText::new + at() for 40 visible rows (200 blocks/frame) x 100 scroll frames
+        let reg: Reg = Default::default();
+        let spans = vec![Span { text: "Typical paragraph text with inline code and links in a thread message.".into(), style: md::Style::default() }];
+        let t_reg = Instant::now();
+        for _frame in 0..100 {
+            reg.borrow_mut().begin_rows();
+            for row in 0..40 {
+                let id = format!("r{row}");
+                reg.borrow_mut().enter(row, &id);
+                for _b in 0..5 {
+                    let _ = SelText::new(&reg, spans.clone(), Kind::Body, false);
+                }
+            }
+            reg.borrow_mut().resolve();
+            let r = reg.borrow();
+            for row in 0..40 {
+                let id = format!("r{row}");
+                for b in 0..5 {
+                    assert!(r.at(&id, b).is_some());
+                }
+            }
+        }
+        let reg_ms = t_reg.elapsed().as_secs_f64() * 1000.0;
+
+        // 4. Large image shrink + decode (3000x1500 PNG): BEFORE (shrink_to + decode) vs AFTER (single-pass shrink_and_decode)
+        let mut big = Vec::new();
+        image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(3000, 1500, image::Rgba([10, 20, 30, 255])))
+            .write_to(&mut std::io::Cursor::new(&mut big), image::ImageFormat::Png).unwrap();
+        let orig = std::sync::Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Png, big));
+        let t_img_old = Instant::now();
+        for _ in 0..3 {
+            let s = super::super::images::shrink_to(orig.clone(), super::super::images::MAX_SIDE);
+            let _ = super::super::images::decode(&s);
+        }
+        let img_before_ms = t_img_old.elapsed().as_secs_f64() * 1000.0 / 3.0;
+        let t_img_new = Instant::now();
+        for _ in 0..3 {
+            let _ = super::super::images::shrink_and_decode(orig.clone(), super::super::images::MAX_SIDE);
+        }
+        let img_after_ms = t_img_new.elapsed().as_secs_f64() * 1000.0 / 3.0;
+
+        eprintln!(
+            "GPUI_PERF_BENCH\n  merge_200x4000: BEFORE={merge_before_ms:.2}ms AFTER={merge_after_ms:.2}ms ({:.1}x)\n  parse_cache_3x1600: BEFORE={cache_before_ms:.2}ms AFTER={cache_after_ms:.2}ms ({:.1}x)\n  reg_100x200blk: AFTER={reg_ms:.2}ms ({:.3}ms/frame)\n  img_3000x1500: BEFORE={img_before_ms:.2}ms AFTER={img_after_ms:.2}ms ({:.2}x)",
+            merge_before_ms / merge_after_ms.max(0.001),
+            cache_before_ms / cache_after_ms.max(0.001),
+            reg_ms / 100.0,
+            img_before_ms / img_after_ms.max(0.001),
+        );
     }
 }

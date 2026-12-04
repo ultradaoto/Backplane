@@ -187,6 +187,22 @@ async fn accounts(hub: &Arc<Hub>, c: &mut Conn, m: &str, p: &Value) -> Result<Va
     }
 }
 
+/// An accounts answer as a paired browser gets it: only the buttons it may press (webpolicy.rs: a sign-in's steps; never Remove, a bot's grant or a
+/// new sync token), so the page offers nothing the hub would refuse. `web: true` says so to the page.
+pub fn for_browser(mut v: Value) -> Value {
+    use super::webpolicy::{policy, Policy};
+    let may = |p: Value| policy("account.act", &p) != Policy::Denied;
+    if let Some(a) = v.get_mut("account") {
+        if let Some(acts) = a.get_mut("actions").and_then(Value::as_array_mut) { acts.retain(|x| may(json!({"action": s(x, "action")}))) }
+        a["remove"] = json!(""); a["web"] = json!(true);
+    }
+    if let Some(ps) = v.get_mut("providers").and_then(Value::as_array_mut) {
+        for pv in ps { if !may(json!({"action":"add","provider":s(pv, "provider")})) { pv["add"] = json!("") } }
+        v["web"] = json!(true);
+    }
+    v
+}
+
 pub async fn call(hub: &Arc<Hub>, c: &mut Conn, m: &str, p: &Value, is_browser: bool) -> Option<Result<Value, Value>> {
     Some(match m {
         "thread.act" => thread_act(hub, c, p).await,
@@ -223,7 +239,7 @@ pub async fn call(hub: &Arc<Hub>, c: &mut Conn, m: &str, p: &Value, is_browser: 
             }
         }
         "badge.list" => Ok(crate::present::badge::list()),
-        "accounts.page" | "account.view" | "account.act" => accounts(hub, c, m, p).await,
+        "accounts.page" | "account.view" | "account.act" => accounts(hub, c, m, p).await.map(|v| if is_browser { for_browser(v) } else { v }),
         "search" => search(hub, p).await,
         // find in a thread (Ctrl+F on the desktop): every message with every word, oldest first, for next and previous
         "find" => { let th = s(p, "thread"); if !known_thread(&*hub.model().await, th) { return Some(Err(err("unknown thread"))) }
@@ -281,7 +297,6 @@ pub async fn call(hub: &Arc<Hub>, c: &mut Conn, m: &str, p: &Value, is_browser: 
         "mentions.list" => mentions(hub, p).await,
         "viewer.files" | "viewer.watch" | "viewer.probe" | "viewer.info" | "viewer.layers" | "viewer.refs" | "viewer.compare" | "viewer.rail" | "viewer.follow" | "viewer.layout" | "viewer.layout.act" | "files.entries" | "mech.list" | "browser" => viewers(hub, c, m, p, is_browser).await?,
         "thread.context" | "thread.context.mcp" => rpc(hub, c, m, p.clone()).await.map(result),
-        "thread.again" => { let th = s(p, "thread"); if th.is_empty() { return Some(Err(err("thread"))) } rpc(hub, c, "thread.again", json!({"thread":th})).await.map(|_| json!({})) }
         "thread.budget" => { let th = s(p, "thread"); if th.is_empty() { return Some(Err(err("thread"))) } rpc(hub, c, "thread.budget", json!({"thread":th,"action":s(p, "action"),"value":s(p, "value")})).await.map(|_| json!({})) }
         "thread.quota" => { let th = s(p, "thread"); if th.is_empty() { return Some(Err(err("thread"))) } rpc(hub, c, "thread.quota", json!({"thread":th,"action":s(p, "action")})).await.map(|_| json!({})) }
         "thread.usage" => {
@@ -396,7 +411,7 @@ pub async fn call(hub: &Arc<Hub>, c: &mut Conn, m: &str, p: &Value, is_browser: 
             rpc(hub, c, "order.buy", json!({"thread":th})).await.map(|r| json!({"thread":r["thread"]})) }
         // feature "fabprofile": the project's fab profile (fab/mod.rs Fab.view), the same the desktop and the agents' fab_profile read; `action` get, pick or seen
         // feature "plan": the routing plan's person-side calls (plan/mod.rs): approve, steer/update, stop routing, verify, focus an item, read board geometry, or toggle plan-before-routing
-        "plan.approve" | "plan.update" | "plan.stop" | "plan.verify" | "plan.focus" | "plan.get" | "plan.enable" => {
+        "plan.approve" | "plan.update" | "plan.stop" | "plan.verify" | "plan.focus" | "plan.get" | "plan.enable" | "plan.seed" => {
             if m != "plan.enable" && s(p, "pro").is_empty() && s(p, "path").is_empty() {
                 return Some(Err(err("pro (the project's .kicad_pro)")))
             }
@@ -473,6 +488,10 @@ pub async fn call(hub: &Arc<Hub>, c: &mut Conn, m: &str, p: &Value, is_browser: 
             let mut q = json!({"room":room,"text":text}); if safe_id(s(p, "clientId")) && !s(p, "clientId").is_empty() { q["msg"] = p["clientId"].clone() }
             rpc(hub, c, "bots.post", q).await.map(|_| json!({}))
         }
+        // feature "delete": one message of a thread or a bot chat (the person's or the agent's), or one post of a room. The app asks first; the hub says why not
+        // (a reply still being written, a message of the running turn). Open threads then hear `entry.removed`, the lists `room.post.removed`.
+        "message.delete" => rpc(hub, c, "message.delete", json!({"thread":s(p, "thread"),"msg":s(p, "id")})).await.map(|_| json!({})),
+        "room.post.delete" => rpc(hub, c, "message.delete", json!({"room":s(p, "room"),"post":s(p, "id")})).await.map(|_| json!({})),
         "solidcraft.web.status" => {
             let home = hub.cfg.home.clone();
             Ok(tokio::task::spawn_blocking(move || crate::solidcraft::web::status_json(&home)).await.unwrap_or_else(|_| json!({"installed": false})))
@@ -730,31 +749,78 @@ async fn viewers(hub: &Arc<Hub>, c: &mut Conn, m: &str, p: &Value, is_browser: b
             "viewer.rail" => {
                 use crate::present::rail::{rail, RailInput};
                 let (page, diff) = (s(p, "page"), p["diff"] == true);
+                // a room's page (`room: <id>`, no thread): the list the desktop's presenter makes for it (present/screen.rs), every entry
+                // that needs a thread folded and saying why; the terminal is the room's own (`room:<id>`, term/mod.rs)
+                let room = s(p, "room");
+                if !room.is_empty() {
+                    // a swarm's page keeps the rail of the thread its viewer shows (present/rail.rs `room`, the one rule): no list of its own
+                    let swarm = match crate::bots::api::of(hub) { Some(b) => b.world().await.room(room).is_some_and(|r| r.swarm()), None => false };
+                    let mut items = rail(RailInput { no_project: true, ..Default::default() });
+                    let has = json!({"board": false, "schematic": false, "mech": false, "gerbers": false});
+                    if !crate::present::rail::room(&mut items, swarm, &crate::present::rail::terminal(&hub.info_now(), &format!("room:{room}"))) {
+                        return Ok(json!({"rail": null, "has": has, "mode": "swarm"}));
+                    }
+                    return Ok(json!({"rail": items, "has": has, "mode": "room"}));
+                }
+                // a project's page (`project: <id>`, no thread of its own): the list is the one of the project's thread that carries the page's
+                // panes (`host`: `prefer` while it is a live thread of the project, else its most recent one), so every thread-keyed call
+                // (the layout, the files, the browser, the terminal) takes `host` as it is and the badges are what those pages show. A project
+                // with no thread yet answers from its own folder as `host: "project-home-<id>"` (the pages that only read take it: Files, Board,
+                // Schematic, 3D, Mech, Review); `ensure: true` makes its first thread, once, and no turn, for the pages that need one.
+                let project = s(p, "project");
+                let mut host = String::new();
+                if !project.is_empty() {
+                    if machines::is_far(project) { return Err(err("That project is shown on its own machine only for now.")) }
+                    static ENSURE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+                    let _one = if p["ensure"] == true { Some(ENSURE.lock().await) } else { None };
+                    let known = { let m = hub.model().await;
+                        host = crate::present::rail::host(m.threads.iter().filter(|(_, t)| t.project == project && !t.archived && !t.deleted).map(|(id, t)| (id.as_str(), t.activity)), s(p, "prefer"));
+                        m.projects.get(project).is_some_and(|pr| !pr.removed) && !crate::sidebar::is_chats(project) };
+                    if !known { return Err(err("that project is not here")) }
+                    if host.is_empty() && p["ensure"] == true {
+                        let r = rpc(hub, c, "thread.create", json!({"project": project, "env": "local"})).await?;
+                        host = r["thread"].as_str().unwrap_or("").to_string();
+                        if host.is_empty() { return Err(err("no thread was made")) }
+                        // made to carry the page's panes: in no list until someone writes in it (present/sections.rs `page_host_quiet`)
+                        rpc(hub, c, "setting.set", json!({"key": format!("sidebar.pagehost.{host}"), "value": "1"})).await?;
+                    }
+                    // no thread yet: the project's own folder by its standing name (files/threadpath.rs), which the pages that only read take
+                    if host.is_empty() { host = format!("project-home-{project}"); }
+                }
+                let th = if project.is_empty() { th } else { host.as_str() };
                 let (mut items, has) = if machines::is_far(th) {
                     machines::far_root(hub, th).ok_or_else(|| err("that thread has no folder"))?;
                     (
-                        rail(RailInput { board: true, schematic: true, mech: true, gerbers: false, simulation: false, altium: false, page, diff, no_project: false, present: &[] }),
+                        rail(RailInput { board: true, schematic: true, mech: true, gerbers: false, simulation: false, altium: false, page, diff, no_project: false, ..Default::default() }),
                         json!({"board": true, "schematic": true, "mech": true, "gerbers": false}),
                     )
                 } else if hub.model().await.threads.get(th).is_some_and(|t| crate::sidebar::is_chats(&t.project)) {
                     (
-                        rail(RailInput { board: false, schematic: false, mech: false, gerbers: false, simulation: false, altium: false, page, diff: false, no_project: true, present: &[] }),
+                        rail(RailInput { board: false, schematic: false, mech: false, gerbers: false, simulation: false, altium: false, page, diff: false, no_project: true, ..Default::default() }),
                         json!({"board": false, "schematic": false, "mech": false, "gerbers": false}),
                     )
                 } else {
                     let root = crate::files::kicad::canonical::design_root(&root_of(hub, th).await?);
                     let src = crate::present::viewer::rail_sources(&root);
                     (
-                        rail(RailInput { board: src.board, schematic: src.schematic, mech: src.mech, gerbers: src.gerbers, simulation: false, altium: src.altium, page, diff, no_project: false, present: &[] }),
+                        rail(RailInput { board: src.board, schematic: src.schematic, mech: src.mech, gerbers: src.gerbers, simulation: false, altium: src.altium, page, diff, no_project: false,
+                            findings: if src.board || src.schematic { crate::files::kicad::checkrun::open_findings(&root) } else { (0, false) }, ..Default::default() }),
                         json!({"board": src.board, "schematic": src.schematic, "mech": src.mech, "gerbers": src.gerbers}),
                     )
                 };
+                // the same live signals the desktop's rail carries (present/thread.rs): the files the thread changed, a loaded browser page
+                if !machines::is_far(th) {
+                    let info = hub.info_now();
+                    let (_, url) = crate::present::identity_context::browser(&info, th);
+                    crate::present::rail::live(&mut items, crate::present::rail::diff_files(&info, th), !url.is_empty() && url != "about:blank", &crate::present::rail::terminal(&info, th));
+                }
                 // Goes away when viewer.layout exists on data/1: browser clients omit Split while phones keep it.
                 if is_browser {
                     if let Some(arr) = items.as_array_mut() {
                         arr.retain(|it| it["id"].as_str() != Some("split"));
                     }
                 }
+                if !project.is_empty() { return Ok(json!({"rail": items, "has": has, "mode": "project", "host": host})) }
                 Ok(json!({"rail": items, "has": has, "mode": "viewer"}))
             }
             "viewer.follow" => {
@@ -856,6 +922,8 @@ async fn composer_run(hub: &Arc<Hub>, c: &mut Conn, p: &Value) -> Result<Value, 
         Some(Word::Give) => rpc(hub, c, "bots.give", json!({"thread":th,"text":text.trim()})).await.map(|_| json!({"kind":"give"})),
         Some(Word::Secret(name)) => Ok(json!({"kind":"secret","name":name})),
         Some(Word::Settle) => rpc(hub, c, "thread.settle", json!({"thread":th})).await.map(|_| json!({"kind":"settle"})),
+        Some(Word::Goal(g)) if g.is_empty() => Err(err(crate::session::composer::GOAL_EMPTY)),
+        Some(Word::Goal(g)) => rpc(hub, c, "thread.goal", json!({"thread":th,"text":if g.eq_ignore_ascii_case("clear") || g.eq_ignore_ascii_case("off") { "" } else { g.as_str() }})).await.map(|_| json!({"kind":"goal"})),
         Some(Word::Intent(b)) if b.is_empty() => { let card = crate::settings::fab::look(hub, th).await; Ok(json!({"kind":"edit","text":intent_edit(card["intent"].as_str().unwrap_or(""))})) }
         Some(Word::Intent(b)) => rpc(hub, c, "fab.intent", json!({"thread":th,"text":b})).await.map(|_| json!({"kind":"intent"})),
         // a repository's address: the app opens its Clone from git on it (`clone.dest` says where it goes), the rest kept as the first message
@@ -988,6 +1056,9 @@ fn check_browser_plan_path(roots: &[std::path::PathBuf], home: &std::path::Path,
     }
     check_plan_sidecar(roots, &real_home, &pcb_path.with_extension("kicad_plan"))?;
     check_plan_sidecar(roots, &real_home, &real_pcb.with_extension("kicad_plan"))?;
+    // the component groups beside the board (plan/place.rs), by the same rule
+    check_plan_sidecar(roots, &real_home, &pcb_path.with_extension(crate::plan::place::EXT))?;
+    check_plan_sidecar(roots, &real_home, &real_pcb.with_extension(crate::plan::place::EXT))?;
     Ok((real, real_pcb))
 }
 

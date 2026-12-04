@@ -142,6 +142,16 @@ fn plan_inner(f: &Fold, at: u64, id: &Value, method: &str, p: &Value, cx: &Ctx) 
         "thread.unarchive" => done(vec![json!({"$":"ThreadArchived","id":th,"archived":false,"at":at})], id),
         // a rename: the title trimmed; a blank one changes nothing (Rename.changes)
         "thread.rename" => { let t = s(p, "title", ""); let t = t.trim(); done(if t.is_empty() || th.is_empty() { vec![] } else { vec![json!({"$":"ThreadRenamed","id":th,"title":t,"at":at}), json!({"$":"SettingSet","key":format!("title.person.{th}"),"value":"1","at":at})] }, id) } // the person's own title: no titler replaces it
+        // /goal: the thread's standing goal, kept in `goal.<thread>` and handed to every new turn's prompt (prompt_text::goal_block). An empty text clears it;
+        // the timeline says it happened, so the row never stands without the words
+        "thread.goal" => {
+            let t = s(p, "text", "").trim().to_string();
+            if th.is_empty() || !f.threads.get(&th).map_or(false, |x| !x.deleted) { return Some(Plan { events: vec![], reply: err(id, "unknown thread"), stop: None, wt: None, scratch: None, chat: None, act: None }) }
+            let line = if t.is_empty() { "Goal cleared".to_string() } else { format!("Goal set: {}", t.chars().take(300).collect::<String>()) };
+            let ev = vec![json!({"$":"SettingSet","key":format!("goal.{th}"),"value":t,"at":at}),
+                json!({"$":"ActivityLogged","thread":th,"act":format!("g{at}"),"tone":"info","kind":"goal","summary":line,"at":at})];
+            done(ev, id)
+        }
         "thread.delete" => {
             let stop = Some(th.clone()); // Retire: AgentStop every time, a running turn is interrupted first (see mod.rs)
             Some(Plan { events: retire(f, &th, at, json!({"$":"ThreadDeleted","id":th,"at":at}), false), reply: ok(id), stop, wt: None, scratch: None, chat: None, act: None })
@@ -386,6 +396,8 @@ fn hand_line(l: &Line) -> String {
     if l.msg { format!("{}: {}", match l.role.as_str() { "user" => "User", "assistant" => "Assistant", _ => "Note" }, cut(&l.text, 4000)) }
     else { format!("Tool {}{}: {}", l.kind, if l.role == "error" { " (failed)" } else { "" }, cut(&l.text, 300)) }
 }
+/// A row Backplane writes when a thread changes agent or account ("Now on codex", the fallback order's line): nothing an agent did.
+fn switch_note(l: &Line) -> bool { !l.msg && matches!(l.kind.as_str(), "provider" | "fallback" | "account") }
 /// Hand.text: why it is here, the newest entries that fit the budget (oldest first), how many older ones were left out, and where it ends.
 /// `es` newest first.
 pub fn hand_text(why: &str, es: &[Line], th: &str) -> String {
@@ -494,10 +506,15 @@ fn switch(f: &Fold, at: u64, id: &Value, p: &Value, cx: &Ctx, auto: bool) -> Opt
     for (m, _) in f.queue(&th) { if m.starts_with("handoff:switch:") { ev.push(json!({"$":"QueueRemoved","thread":th,"msg":m,"at":at})) } }
     ev.push(json!({"$":"ProviderSet","id":th,"provider":to,"model":model,"at":at}));
     if let Some(e) = p.get("effort").and_then(Value::as_str) { ev.push(json!({"$":"SettingSet","key":format!("effort.{th}"),"value":effort_of(&to, e),"at":at})) }
+    // what `to` has not seen, less Backplane's own switch notes ("Now on codex"): going back to the agent whose session the thread holds, with nothing
+    // done meanwhile, resumes that session with no handoff
+    let missed_es: Vec<Line> = cx.entries[..missed.min(cx.entries.len())].iter().filter(|l| !switch_note(l)).cloned().collect();
+    let missed = if seen == 0 { missed } else { missed_es.len() };
     if missed != 0 {
         let why = if seen == 0 { format!("This thread was worked on with {from} until now; you ({to}) take it over. Its conversation so far, oldest first:") }
             else { format!("This thread went on with {from} since you ({to}) last took part. What happened meanwhile, oldest first:") };
-        ev.push(json!({"$":"TurnQueued","thread":th,"msg":format!("handoff:switch:{n}"),"text":hand_text(&why, &cx.entries[..missed.min(cx.entries.len())], &th),"at":at}))
+        let es = if seen == 0 { &cx.entries[..missed.min(cx.entries.len())] } else { &missed_es[..] };
+        ev.push(json!({"$":"TurnQueued","thread":th,"msg":format!("handoff:switch:{n}"),"text":hand_text(&why, es, &th),"at":at}))
     }
     let waiting = !auto && waits(f, &th); // Switch.go: AgentStop unless Config.waits, on the state before the hold
     if !auto { ev.extend(hold(f, &th, at)) }
@@ -549,10 +566,12 @@ fn account_select(f: &Fold, at: u64, id: &Value, p: &Value, cx: &Ctx, by: &str) 
         set(key, ac::binding_show(&profile, epoch)),
         set(format!("session.{th}.{provider}"), session_new.clone()), set(format!("seen.{th}.{provider}"), seen.to_string()),
         json!({"$":"SessionSet","id":th,"session":session_new,"at":at})]);
-    if count != seen {
-        let missed = (count - seen.min(count)).min(128);
+    // as an agent switch: an account that has taken part sees what it missed less Backplane's own switch notes; with nothing else, it resumes its session as it was
+    let missed = (count - seen.min(count)).min(128);
+    let es: Vec<Line> = cx.entries[..missed.min(cx.entries.len())].iter().filter(|l| seen == 0 || !switch_note(l)).cloned().collect();
+    if count != seen && !es.is_empty() {
         let why = "Selected another account. Recent conversation since this account last participated (at most 128 items); use thread_read with threadId ".to_string() + &th + " for earlier history:";
-        ev.push(json!({"$":"TurnQueued","thread":th,"msg":format!("handoff:switch:account{at}-{n}"),"text":hand_text(&why, &cx.entries[..missed.min(cx.entries.len())], &th),"at":at}));
+        ev.push(json!({"$":"TurnQueued","thread":th,"msg":format!("handoff:switch:account{at}-{n}"),"text":hand_text(&why, &es, &th),"at":at}));
     }
     let name = if profile.is_empty() { "Default account".to_string() } else { prof["label"].as_str().unwrap_or("account").to_string() };
     let said = s(p, "say", "");
@@ -651,6 +670,18 @@ fn start(f: &Fold, at: u64, id: &Value, p: &Value) -> Option<Plan> {
         f.threads.insert("t1".into(), T { project: "p".into(), title: "Work".into(), provider: "claude".into(), model: "m".into(), env: "worktree".into(), branch: "b".into(), worktree: "/r/wt".into(), ..Default::default() }); f }
     fn on() -> Buy { Buy { on: true, ..Default::default() } }
     fn go(f: &Fold, at: u64, b: &Buy) -> Plan { buy(f, at, &json!(1), "t1", b).unwrap() }
+    // /goal: the setting is written under goal.<thread>, the timeline says it happened, an unknown thread is refused; empty clears
+    #[test] fn a_threads_goal_is_kept_cleared_and_refused_for_an_unknown_thread() {
+        let f = fold();
+        let pl = plan(&f, 500, &json!(7), "thread.goal", &json!({"thread": "t1", "text": " build the antenna "}), &Ctx::default()).unwrap();
+        assert_eq!(pl.reply["ok"], true);
+        assert_eq!(pl.events[0], json!({"$":"SettingSet","key":"goal.t1","value":"build the antenna","at":500}));
+        assert_eq!((pl.events[1]["$"].as_str(), pl.events[1]["kind"].as_str(), pl.events[1]["summary"].as_str()), (Some("ActivityLogged"), Some("goal"), Some("Goal set: build the antenna")));
+        let pl = plan(&f, 501, &json!(8), "thread.goal", &json!({"thread": "t1", "text": ""}), &Ctx::default()).unwrap();
+        assert_eq!(pl.events[0]["value"], ""); assert_eq!(pl.events[1]["summary"], "Goal cleared");
+        let pl = plan(&f, 502, &json!(9), "thread.goal", &json!({"thread": "nope", "text": "x"}), &Ctx::default()).unwrap();
+        assert_eq!(pl.reply["ok"], false); assert!(pl.events.is_empty());
+    }
     #[test] fn a_buy_thread_works_in_its_sources_folder_and_says_the_persons_buy_it() {
         let p = go(&fold(), 100, &on()); let th = p.reply["thread"].as_str().unwrap().to_string();
         let c = &p.events[0]; assert_eq!((c["title"].as_str(), c["env"].as_str(), c["branch"].as_str(), c["worktree"].as_str()), (Some("Buy: Lamp"), Some("worktree"), Some("b"), Some("/r/wt")));

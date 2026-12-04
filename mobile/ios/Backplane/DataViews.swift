@@ -14,6 +14,7 @@ struct DataRoot: View {
     @Environment(\.scenePhase) private var phase
     @State private var path = NavigationPath()
     @State private var demoMode = false
+    @State private var enterprise = false
 
     var body: some View {
         Group {
@@ -21,7 +22,8 @@ struct DataRoot: View {
                 DemoWorkspaceView { demoMode = false }
             } else if client.links.isEmpty || client.needsRepair {
                 NavigationStack {
-                    PairView(link: "", status: client.pairingError, repair: client.needsRepair, onDemo: { demoMode = true }) { client.pair($0) }
+                    PairView(link: "", status: client.pairingError, repair: client.needsRepair, onDemo: { demoMode = true }, onEnterprise: { enterprise = true }) { client.pair($0) }
+                        .sheet(isPresented: $enterprise) { EnterpriseSheet(client: client) }
                         .safeAreaInset(edge: .bottom) {
                             // refused or not, a paired phone can still look at the hub
                             if !client.links.isEmpty {
@@ -39,7 +41,8 @@ struct DataRoot: View {
                 NavigationStack(path: $path) { DataThreadsView(client: client, path: $path) }
                     .sheet(isPresented: $client.adding) {
                         NavigationStack {
-                            PairView(link: "", status: client.pairingError, adding: true) { client.pair($0) }
+                            PairView(link: "", status: client.pairingError, adding: true, onEnterprise: { enterprise = true }) { client.pair($0) }
+                                .sheet(isPresented: $enterprise) { EnterpriseSheet(client: client) }
                                 .toolbar { ToolbarItem(placement: .cancellationAction) { Button(Tr.t("Cancel")) { client.adding = false; client.pairingError = "" }.accessibilityIdentifier("pair.cancel") } }
                         }
                     }
@@ -60,6 +63,9 @@ struct DataRoot: View {
             if let t = ProcessInfo.processInfo.environment["BACKPLANE_SELECT"], !t.isEmpty { if t.hasPrefix("@") { path.append(DPage(name: String(t.dropFirst()))) } else if t.hasPrefix("viewer:") { let id = String(t.dropFirst(7)); path.append(id); path.append(DViewerRoute(id: id)) } else { path.append(t) } }
             // a link as if opened from outside, through the same route as onOpenURL: a simulator cannot answer iOS's own "Open in …?" before it
             if let s = ProcessInfo.processInfo.environment["BACKPLANE_OPEN_URL"], let u = URL(string: s) { try? await Task.sleep(for: .seconds(1)); route(u) }
+            // the Enterprise account without hands (scripts/mobile/ios-enterprise-journey.sh): "<server> <token> [sheet|connect]" signs in with the token,
+            // loads the Cloud Hubs, then opens the account's sheet or connects to the first hub that is online (waking a stopped one first)
+            if let e = ProcessInfo.processInfo.environment["BACKPLANE_ENTERPRISE"] { await enterpriseJourney(e.split(separator: " ").map(String.init)) }
             #endif
         }
         .onChange(of: phase) { _, p in
@@ -102,6 +108,31 @@ struct DataRoot: View {
     }
 
     /// This app's links, its one handler: backplane://thread/<id> opens that thread, backplane://account/<id> that account's sign-in; any other (a pairing link) asks first (DataClient.opened).
+    #if DEBUG
+    private func enterpriseJourney(_ a: [String]) async {
+        guard a.count >= 2 else { return }
+        let ep = EnterprisePush.shared
+        let problem = await ep.signIn(urlString: a[0], token: a[1])
+        NSLog("BPENT signin %@ email=%@", problem ?? "ok", ep.accountEmail)
+        guard problem == nil else { return }
+        client.refreshCloudLinks()
+        await ep.refreshHubs()
+        NSLog("BPENT hubs %@ %@", ep.hubs.map { "\($0.name)=\(EnterpriseLogic.status($0).rawValue)" }.joined(separator: ","), ep.hubsError)
+        let what = a.count > 2 ? a[2] : ""
+        if what == "sheet" { enterprise = true }
+        guard what == "connect" else { return }
+        if let h = ep.hubs.first(where: EnterpriseLogic.canWake), !ep.hubs.contains(where: EnterpriseLogic.canConnect) {
+            NSLog("BPENT wake %@", h.name)
+            await ep.wake(h.id)
+            for _ in 0..<60 where !ep.hubs.contains(where: EnterpriseLogic.canConnect) { try? await Task.sleep(for: .seconds(2)) }
+        }
+        guard let h = ep.hubs.first(where: EnterpriseLogic.canConnect) else { NSLog("BPENT connect none online %@", ep.hubsError); return }
+        client.connectCloud(h.id)
+        NSLog("BPENT connect %@ key=%@", h.name, client.usingKey)
+        for _ in 0..<40 where client.conn != .online { try? await Task.sleep(for: .milliseconds(500)) }
+        NSLog("BPENT conn %@ threads=%d %@", client.conn.rawValue, client.threads.count, client.failure)
+    }
+    #endif
     private func route(_ url: URL) {
         if url.isFileURL { take(url); return }
         guard url.scheme == "backplane" || url.scheme == AppIdentity.scheme else { return }
@@ -156,6 +187,9 @@ struct DataThreadsView: View {
     @State private var newSwarm: String?        // a project id: the New swarm sheet
     // the home's tabs (HomeModel.swift), over a hub with sections: Inbox first, every time the app opens
     @State private var tab: HomeTab = .inbox
+    // the top bar's crew switcher (crewPill): open, and what a press in it does once it has slid away (a page, New bot)
+    @State private var crewSheet = false
+    @State private var crewAfter: (() -> Void)?
     @State private var searching = false
     @FocusState private var searchFocus: Bool
     private var sectioned: Bool { client.has("sections") && !client.sections.isEmpty }
@@ -168,9 +202,44 @@ struct DataThreadsView: View {
         !showBanner && client.conn != .online && client.hasCachedSidebar
     }
     private var bub: DBot? { client.bots.first { $0.uber && !$0.thread.isEmpty } }
-    private var inboxSections: [DSection] { client.sections.filter { Home.tab(section: $0.id, kind: $0.kind) == .inbox } }
-    private var benchSections: [DSection] { client.sections.filter { Home.tab(section: $0.id, kind: $0.kind) == .bench && !($0.id == "active" && $0.rows.isEmpty) } }
+    private var needsRowIds: Set<String> { Set(client.sections.first { $0.id == "needs" }?.rows.map(\.id) ?? []) }
+    private func botThread(_ b: DBot) -> DThread? { client.threads.first { $0.id == b.thread } }
+    private func botNeeds(_ b: DBot) -> Bool {
+        let th = botThread(b)
+        return Home.botNeedsAttention(threadId: b.thread, threadState: th?.state, waiting: th?.waiting ?? 0, threadStatus: th?.status ?? "", needsRowIds: needsRowIds)
+    }
+    private func botStatusInfo(_ b: DBot) -> (word: String, tone: String) {
+        let th = botThread(b)
+        return Home.botStatus(note: b.note, threadId: b.thread, threadState: th?.state, waiting: th?.waiting ?? 0, threadStatus: th?.status ?? "", needsRowIds: needsRowIds, uber: b.uber)
+    }
+    private func botToneColor(_ tone: String) -> Color {
+        switch tone {
+        case "bad": return BackplaneDesign.bad
+        case "run": return BackplaneDesign.accent
+        default: return BackplaneDesign.faint
+        }
+    }
+    private var inboxSections: [DSection] { client.sections.filter { Home.tab(section: $0.id, kind: $0.kind, tab: $0.tab) == .inbox } }
+    private var benchSections: [DSection] { client.sections.filter { Home.tab(section: $0.id, kind: $0.kind, tab: $0.tab) == .bench && !($0.id == "active" && $0.rows.isEmpty) } }
     private var needsCount: Int { client.sections.first { $0.id == "needs" }?.count ?? 0 }
+    private func sideTab(_ id: String) -> DSideTab? { client.sideTabs.first { $0.id == id } }
+    private var focusTabTitle: String { tabTitle("focus", fallback: Tr.t("Focus")) }
+    private var projectsTabTitle: String { tabTitle("projects", fallback: Tr.t("Projects")) }
+    private var crewTabTitle: String { tabTitle("crew", fallback: Tr.t("Crew")) }
+    private func tabTitle(_ id: String, fallback: String) -> String {
+        let t = sideTab(id)?.title ?? ""
+        return t.isEmpty ? fallback : Tr.t(t)
+    }
+    private var focusBadge: Int {
+        if let t = sideTab("focus"), t.tone == "bad" { return t.count }
+        return needsCount
+    }
+    private var crewBadge: Int {
+        let local = client.bots.filter { b in
+            !b.thread.isEmpty && (client.threads.first { $0.id == b.thread }?.waiting ?? 0) > 0
+        }.count
+        return max(sideTab("crew")?.count ?? 0, local)
+    }
     /// the threads a project's list leaves out: bots' and, on a hub with swarms, the swarms' members (the swarm's row stands for them)
     private var botThreads: Set<String> {
         let b = Set(client.bots.map(\.thread))
@@ -229,16 +298,12 @@ struct DataThreadsView: View {
                         BrandMark(size: 20, conn: client.conn == .online)
                         Text(client.hubDisplayName).dui(15, weight: .semibold).foregroundStyle(BackplaneDesign.text).lineLimit(1).truncationMode(.tail)
                         Image(systemName: "chevron.down").font(.system(size: 9)).foregroundStyle(BackplaneDesign.dim)
-                    }.frame(maxWidth: 145, alignment: .leading) // keep compact so trailing buttons never overflow into iOS 26's "…" menu
+                    }.frame(maxWidth: 120, alignment: .leading) // keep compact so trailing buttons (and the crew pill) never overflow into iOS 26's "…" menu
                 }.accessibilityIdentifier("data.hub")
             }.dflat()
             ToolbarItemGroup(placement: .topBarTrailing) {
-                // Bub is one press from every tab: its cat in the bar
-                if sectioned, let b = bub {
-                    Button { path.append(b.thread) } label: {
-                        if client.has("cats") { DBotCat(client: client, look: b.look, color: b.color, size: 28) } else { Text(verbatim: "@").dmono(16, bold: true).foregroundStyle(BackplaneDesign.accent) }
-                    }.accessibilityLabel(b.name).accessibilityIdentifier("data.home.bub")
-                }
+                // the crew in the bar, from every tab: Bub one press away, and the switcher beside it (one view, so it never pushes the others into "…")
+                if sectioned { crewPill }
                 Button { searching = true; searchFocus = true } label: { Image(systemName: "magnifyingglass").foregroundStyle(client.has("search") ? BackplaneDesign.dim : BackplaneDesign.faint) }
                     .disabled(!client.has("search"))
                     .accessibilityLabel(Tr.t("Search")).accessibilityIdentifier("data.home.search")
@@ -296,6 +361,7 @@ struct DataThreadsView: View {
             ForEach(pickNew?.newOn ?? [], id: \.value) { n in Button(dAway(Tr.t(n.label), n.away)) { newThread = n.value; pickNew = nil }.accessibilityIdentifier("data.thread.new.on." + n.value) }
         }
         .sheet(isPresented: $addingProject) { DataNewProjectSheet(client: client) }
+        .sheet(isPresented: $crewSheet, onDismiss: { let go = crewAfter; crewAfter = nil; go?() }) { crewSwitcher }
         .onChange(of: client.openAddProject) { _, v in if v { client.openAddProject = false; addingProject = true } }
         .sheet(item: Binding(get: { newSwarm.map { Wrapped(id: $0) } }, set: { newSwarm = $0?.id })) { w in
             DataNewSwarmSheet(client: client, project: w.id) { path.append($0) }
@@ -382,19 +448,21 @@ struct DataThreadsView: View {
         .refreshable { await client.refresh() }
     }
 
-    // MARK: the home's tabs (a hub with sections): Inbox, Crew, Bench
+    // MARK: the home's tabs (a hub with sections): Focus, Projects, Crew
 
-    /// The three tabs, the system's own bar under them. Inbox carries how many wait on the person.
+    /// The three worded mode tabs matching Desktop & Web: Focus, Projects, Crew.
     private var tabs: some View {
         TabView(selection: $tab) {
-            inboxList.tabItem { Label(Tr.t("Inbox"), systemImage: "tray") }.tag(HomeTab.inbox).badge(needsCount)
-            crewList.tabItem { Label(Tr.t("Crew"), systemImage: "person.2") }.tag(HomeTab.crew)
-            benchList.tabItem { Label(Tr.t("Bench"), systemImage: "square.grid.2x2") }.tag(HomeTab.bench)
+            inboxList.tabItem { Label(focusTabTitle, systemImage: "scope") }.tag(HomeTab.inbox).badge(focusBadge)
+            benchList.tabItem { Label(projectsTabTitle, systemImage: "folder") }.tag(HomeTab.bench)
+            crewList.tabItem { Label(crewTabTitle, systemImage: "person.2") }.tag(HomeTab.crew).badge(crewBadge)
         }
         .toolbarBackground(BackplaneDesign.panel, for: .tabBar).toolbarBackground(.visible, for: .tabBar)
         #if DEBUG
-        // a check without hands: BACKPLANE_TAB opens on a tab (inbox, crew, bench)
-        .task { if let t = ProcessInfo.processInfo.environment["BACKPLANE_TAB"], let h = HomeTab(rawValue: t) { tab = h } }
+        // a check without hands: BACKPLANE_TAB opens on a tab (focus|inbox, projects|bench, crew)
+        .task { if let t = ProcessInfo.processInfo.environment["BACKPLANE_TAB"], let h = HomeTab.parse(t) { tab = h } }
+        // BACKPLANE_CREW=1 opens the top bar's crew switcher
+        .task { if ProcessInfo.processInfo.environment["BACKPLANE_CREW"] == "1" { try? await Task.sleep(nanoseconds: 2_000_000_000); crewSheet = true } }
         #endif
         // a project link: the Bench, and its page
         .onChange(of: client.focusProject, initial: true) { _, id in
@@ -416,19 +484,51 @@ struct DataThreadsView: View {
             awayRow
             if Home.allClear(inboxSections.map(\.id)) { allClear }
             ForEach(inboxSections) { s in
-                DataSectionHead(s: s) { client.toggleSection(s.toggle) }.dataRow(BackplaneDesign.background)
-                ForEach(s.rows) { r in inboxRow(r) }
+                if s.kind == "note" {
+                    DataNoteSection(s: s, onHeadAct: { act in Task { await client.sidebarAct(act.action, act.value) } }).dataRow(BackplaneDesign.background)
+                } else {
+                DataSectionHead(s: s, onHeadAct: { act in Task { await client.sidebarAct(act.action, act.value) } }) { client.toggleSection(s.toggle) }.dataRow(BackplaneDesign.background)
+                ForEach(s.rows) { r in
+                    if s.kind == "agenda" {
+                        DataAgendaRow(r: r) { nav in
+                            if nav.hasPrefix("@room:") { path.append(DSwarmRoute(id: String(nav.dropFirst(6)), name: r.title)) }
+                            else if !nav.isEmpty { path.append(nav) }
+                        }.dataRow(BackplaneDesign.background)
+                    } else if s.kind == "waiting" && (r.kind == "project" || !r.key.isEmpty) {
+                        Button { path.append(DProjectRoute(key: r.key, title: r.title)) } label: { DataWaitingProjectRow(r: r) }
+                            .buttonStyle(.plain).dataRow(BackplaneDesign.background).accessibilityIdentifier("data.section.waiting." + r.key)
+                            .contextMenu { if !r.menu.isEmpty { sectionMenu(r) } }
+                            .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                                if !r.wake.isEmpty { Button { Task { await client.sidebarAct("project-wait", r.wake) } } label: { Label(Tr.t("Resume"), systemImage: "play") }.tint(BackplaneDesign.accent) }
+                            }
+                    } else {
+                        inboxRow(r, sectionId: s.id)
+                    }
+                }
+                if s.more > 0 && !s.toggle.isEmpty {
+                    Button { client.toggleSection(s.toggle) } label: {
+                        Text(Tr.gpui_mgmt_checks_more(n: s.more)).dmono(11).foregroundStyle(BackplaneDesign.dim)
+                            .padding(.leading, 14).padding(.vertical, 6).frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+                    }.buttonStyle(.plain).dataRow(BackplaneDesign.background)
+                }
+                }
             }
         }
         .listStyle(.plain).scrollContentBackground(.hidden).environment(\.defaultMinListRowHeight, 1)
         .background(BackplaneDesign.background).refreshable { await client.refresh() }.accessibilityIdentifier("data.home.inbox")
         .overlay(alignment: .bottom) { reconnectingPill }
     }
-    @ViewBuilder private func inboxRow(_ r: DSecRow) -> some View {
+    @ViewBuilder private func inboxRow(_ r: DSecRow, sectionId: String = "") -> some View {
+        let faded = sectionId == "recent" && !r.unread
         // a swarm that waits on the person opens the swarm's page
         if let room = r.swarmRoom, let n = r.need { DataSwarmNeedRow(client: client, r: r, need: n, room: room, openRoom: { path.append(DSwarmRoute(id: room, name: r.title)) }, openThread: { path.append($0) }).dataRow(BackplaneDesign.background) }
-        else if let room = r.swarmRoom { DataSectionThread(r: r, showProject: true) { _ in path.append(DSwarmRoute(id: room, name: r.title)) }.dataRow(BackplaneDesign.background) }
-        else { DataSectionThread(r: r, showProject: true) { path.append($0) }.farHide(r, client).rowSwipes(r, client).dataRow(BackplaneDesign.background) }
+        else if let room = r.swarmRoom { DataSectionThread(r: r, showProject: true, faded: faded, sectionId: sectionId) { _ in path.append(DSwarmRoute(id: room, name: r.title)) }.dataRow(BackplaneDesign.background) }
+        else if r.kind == "wait" {
+            DataSectionThread(r: r, showProject: true, sectionId: sectionId, onAct: { act, val in Task { await client.sidebarAct(act, val) } }) { _ in
+                if !r.projectKey.isEmpty { path.append(DProjectRoute(key: r.projectKey, title: r.title)) }
+            }.dataRow(BackplaneDesign.background)
+        }
+        else { DataSectionThread(r: r, showProject: true, faded: faded, sectionId: sectionId) { path.append($0) }.farHide(r, client).rowSwipes(r, client).dataRow(BackplaneDesign.background) }
     }
     @ViewBuilder private var allClear: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -439,7 +539,7 @@ struct DataThreadsView: View {
             Text(Tr.t("Nothing needs you and nothing is running.")).dui(14).foregroundStyle(BackplaneDesign.dim)
             HStack(spacing: 8) {
                 if let b = bub { Button(Tr.t("Talk to Bub")) { path.append(b.thread) }.buttonStyle(DButton(primary: true)).accessibilityIdentifier("data.inbox.bub") }
-                Button(Tr.t("Open Bench")) { tab = .bench }.buttonStyle(DButton()).accessibilityIdentifier("data.inbox.bench")
+                Button(Tr.t("Open Projects")) { tab = .bench }.buttonStyle(DButton()).accessibilityIdentifier("data.inbox.bench")
             }.padding(.top, 4)
         }.padding(.horizontal, 14).padding(.vertical, 18).frame(maxWidth: .infinity, alignment: .leading).dataRow(BackplaneDesign.background).accessibilityIdentifier("data.inbox.clear")
         // the projects the person was in last (the hub's Pinned, then Recent): three, a thumb away
@@ -489,7 +589,7 @@ struct DataThreadsView: View {
                     .foregroundStyle(BackplaneDesign.accent).padding(.leading, 14).padding(.trailing, 12).frame(minHeight: 44).contentShape(Rectangle())
             }.buttonStyle(.plain).dataRow(BackplaneDesign.background).accessibilityIdentifier("data.project.add")
             ForEach(benchSections) { s in
-                DataSectionHead(s: s) { client.toggleSection(s.toggle) }.dataRow(BackplaneDesign.background)
+                DataSectionHead(s: s, onHeadAct: { act in Task { await client.sidebarAct(act.action, act.value) } }) { client.toggleSection(s.toggle) }.dataRow(BackplaneDesign.background)
                     .contextMenu { if s.rename { Button(Tr.t("Rename group"), systemImage: "pencil") { groupTitle = s.title; renamingGroup = s.group } } }
                 ForEach(s.rows) { r in
                     projectRow(r, faded: s.id == "quiet" || s.id == "archived", tall: s.id == "pinned" || s.id == "active")
@@ -519,6 +619,11 @@ struct DataThreadsView: View {
     private func projectRow(_ r: DSecRow, faded: Bool = false, tall: Bool = false) -> some View {
         Button { path.append(DProjectRoute(key: r.key, title: r.title)) } label: { DataSectionProject(r: r, faded: faded, tall: tall) { Task { await client.sidebarAct(r.fold, r.key) } } }
             .buttonStyle(.plain).dataRow(BackplaneDesign.background).accessibilityIdentifier("data.section.project." + r.key)
+            .swipeActions(edge: .leading, allowsFullSwipe: true) {
+                if r.settleReady && !r.settle.isEmpty {
+                    Button { Task { await client.sidebarAct(r.settleAction.isEmpty ? "project-archive" : r.settleAction, r.settle) } } label: { Label(Tr.t("Make quiet"), systemImage: "checkmark") }.tint(BackplaneDesign.ok)
+                }
+            }
             .contextMenu { if !r.menu.isEmpty { sectionMenu(r) } else {
                 Button(Tr.t(r.pinned ? "Unpin project" : "Pin project"), systemImage: "pin") { Task { await client.sidebarAct("project-pin", r.key) } }
                 if let p = client.projects.first(where: { $0.id == r.id }) { Button(Tr.t("Badge"), systemImage: "paintpalette") { badgeProject = p } }
@@ -576,7 +681,7 @@ struct DataThreadsView: View {
         if !client.rooms.isEmpty {
             DHeading(text: Tr.t("Rooms")).padding(.leading, 12).padding(.top, 12).padding(.bottom, 4).dataRow()
             ForEach(client.rooms) { r in
-                Button { path.append(r) } label: { sideRow("#", r.name, "room", r.mark) }.buttonStyle(.plain).dataRow().accessibilityIdentifier("data.room." + r.id)
+                Button { path.append(r) } label: { sideRow("#", r.name, "", r.mark) }.buttonStyle(.plain).dataRow().accessibilityIdentifier("data.room." + r.id)
                     // Delete room (a long press on a room the hub offers it for): asked first, then `room.delete`
                     .contextMenu { if r.delete { Button(Tr.t("Delete room"), systemImage: "trash", role: .destructive) { roomDelete = r } } }
             }
@@ -599,6 +704,12 @@ struct DataThreadsView: View {
                         else { Button(Tr.t(g.label)) { Task { await client.sidebarAct("group-move", g.value) } } }
                     }
                 } label: { Label(Tr.t(it.label), systemImage: "folder") }
+            case "wait", "wait-more": Menu {
+                    ForEach(it.sub) { sub in
+                        Button(Tr.t(sub.label)) { Task { await client.sidebarAct(sub.action.isEmpty ? "project-wait" : sub.action, sub.value) } }
+                    }
+                } label: { Label(Tr.t(it.label), systemImage: "clock") }
+            case "resume": Button(Tr.t(it.label), systemImage: "play") { Task { await client.sidebarAct(it.action.isEmpty ? "project-wait" : it.action, it.value) } }
             // Make quiet / Back to Active (an older hub: Archive)
             case "archive", "quiet": Button(Tr.t(it.label), systemImage: "moon") { Task { await client.sidebarAct("project-archive", it.value) } }
             case "remove": if let p = proj { Button(Tr.t(it.label), systemImage: "trash", role: .destructive) { projectMenu = p } }
@@ -606,27 +717,118 @@ struct DataThreadsView: View {
             }
         }
     }
+    /// The bots the crew pill and its switcher list: Bub first, then the others in the hub's order (a bot with no thread has no page here).
+    private var crewBots: [DBot] {
+        let all = client.bots.filter { !$0.thread.isEmpty }
+        return all.filter(\.uber) + all.filter { !$0.uber }
+    }
+    /// A bot's mood as the pill ranks it (Home.crewTopPlan): asks, works or neither.
+    private func crewMood(_ b: DBot) -> String { botNeeds(b) ? "wait" : (botStatusInfo(b).tone == "run" ? "work" : "idle") }
+    /// The top bar's crew pill (matches the desktop's and the web's): Bub's cat, which hops while Bub needs the person (a press opens Bub), and
+    /// the switcher: the other bot that most wants looking at (whoever asks, then whoever works), "+n" for the rest and a chevron; a press
+    /// slides up every bot with its cat, name and status, New bot and the Crew tab.
+    @ViewBuilder private var crewPill: some View {
+        let bots = crewBots
+        if !bots.isEmpty {
+            let uber = bots.first { $0.uber }
+            let others = bots.filter { !$0.uber }
+            let plan = Home.crewTopPlan(moods: others.map(crewMood), max: 1)
+            // a phone's pill: the other bot's face only while it asks (it hops), else how many others there are
+            let asking = plan.faces.filter { botNeeds(others[$0]) }
+            let count = others.count - asking.count
+            HStack(spacing: 0) {
+                // two presses in one view, not two Buttons: iOS 26 gives each toolbar Button a slot of its own and pushes the rest into "…"
+                if let b = uber {
+                    Group {
+                        if client.has("cats") { DBouncingBotCat(client: client, look: b.look, color: b.color, size: 28, bouncing: botNeeds(b)) } else { Text(verbatim: "@").dmono(16, bold: true).foregroundStyle(BackplaneDesign.accent) }
+                    }
+                    .padding(.horizontal, 4).frame(minHeight: 36).contentShape(Rectangle()).onTapGesture { path.append(b.thread) }
+                    .accessibilityElement(children: .ignore).accessibilityAddTraits(.isButton).accessibilityLabel(b.name).accessibilityIdentifier("data.home.bub")
+                    .accessibilityAction { path.append(b.thread) }
+                }
+                Group {
+                    HStack(spacing: 2) {
+                        ForEach(asking, id: \.self) { i in
+                            if client.has("cats") { DBouncingBotCat(client: client, look: others[i].look, color: others[i].color, size: 20, bouncing: true) }
+                        }
+                        if count > 0 { Text(verbatim: asking.isEmpty ? "\(count)" : "+\(count)").dmono(11).foregroundStyle(plan.hiddenAsks ? BackplaneDesign.bad : BackplaneDesign.dim) }
+                        Image(systemName: "chevron.down").font(.system(size: 8, weight: .semibold)).foregroundStyle(BackplaneDesign.dim)
+                    }.padding(.horizontal, 4).frame(minHeight: 36).contentShape(Rectangle())
+                }
+                .onTapGesture { crewSheet = true }
+                .accessibilityElement(children: .ignore).accessibilityAddTraits(.isButton).accessibilityLabel(Tr.t("Expand crew")).accessibilityIdentifier("data.crew.switch")
+                .accessibilityAction { crewSheet = true }
+            }
+        }
+    }
+    /// The crew switcher: every bot on a line of its own with its cat (hopping while it needs the person), its name and its status; New bot
+    /// and the Crew tab at its head.
+    private var crewSwitcher: some View {
+        let bots = crewBots
+        return VStack(spacing: 0) {
+            HStack(spacing: 12) {
+                Text("\(Tr.t("Crew").uppercased()) \(bots.count)").dmono(11, bold: true).foregroundStyle(BackplaneDesign.faint)
+                Spacer()
+                Button { crewAfter = { newThread = Home.chats }; crewSheet = false } label: {
+                    Label(Tr.t("New bot"), systemImage: "plus").dmono(12).foregroundStyle(BackplaneDesign.dim)
+                }.buttonStyle(.plain).accessibilityIdentifier("data.crew.switch.new")
+                Button { tab = .crew; crewSheet = false } label: {
+                    HStack(spacing: 3) { Text(Tr.t("Crew")).dmono(12); Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold)) }.foregroundStyle(BackplaneDesign.dim)
+                }.buttonStyle(.plain).accessibilityIdentifier("data.crew.switch.tab")
+            }
+            .padding(.horizontal, 16).frame(height: 44)
+            Rectangle().fill(BackplaneDesign.line).frame(height: 1)
+            ScrollView {
+                VStack(spacing: 0) {
+                    ForEach(bots) { b in
+                        let st = botStatusInfo(b)
+                        Button { crewAfter = { path.append(b.thread) }; crewSheet = false } label: {
+                            HStack(spacing: 10) {
+                                if client.has("cats") {
+                                    DBouncingBotCat(client: client, look: b.look, color: b.color, size: b.uber ? 30 : 26, bouncing: botNeeds(b))
+                                } else {
+                                    Text(verbatim: "@").dmono(14, bold: true).foregroundStyle(BackplaneDesign.accent)
+                                }
+                                Text(b.name).dui(15, weight: b.uber ? .semibold : .regular).foregroundStyle(BackplaneDesign.text).lineLimit(1)
+                                Spacer()
+                                Text(Tr.t(st.word)).dmono(12).foregroundStyle(botToneColor(st.tone)).lineLimit(1)
+                            }
+                            .padding(.horizontal, 16).frame(height: b.uber ? 50 : 44).contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("data.crew.switch.bot." + b.id)
+                    }
+                }
+                .padding(.vertical, 4)
+            }
+        }
+        .background(BackplaneDesign.panel)
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
+    }
+
     /// `mark`: a bot or room of a linked machine names its machine, as its threads do
     private func catRow(_ b: DBot) -> some View {
-        HStack(spacing: 8) {
-            DBotCat(client: client, look: b.look, color: b.color, size: b.uber ? 56 : 28)
-            Text(b.name).dmono(13).foregroundStyle(BackplaneDesign.text).lineLimit(1); Spacer()
+        let st = botStatusInfo(b)
+        return HStack(spacing: 10) {
+            DBouncingBotCat(client: client, look: b.look, color: b.color, size: b.uber ? 36 : 26, bouncing: botNeeds(b))
+            Text(b.name).dui(15, weight: b.uber ? .semibold : .medium).foregroundStyle(BackplaneDesign.text).lineLimit(1); Spacer()
             if let m = b.mark { Text(dAway(m.short, m.away)).dmono(11).foregroundStyle(BackplaneDesign.faint) }
-            Text(Tr.t(!b.note.isEmpty ? b.note : b.uber ? "uberbot" : "bot")).dmono(11).foregroundStyle(BackplaneDesign.faint)
-        }.padding(.horizontal, 12).padding(.vertical, b.uber ? 4 : 2).frame(minHeight: 48).contentShape(Rectangle())
+            Text(Tr.t(st.word)).dui(12).foregroundStyle(botToneColor(st.tone))
+        }.padding(.horizontal, 14).padding(.vertical, 6).frame(minHeight: 46).contentShape(Rectangle())
     }
     private func sideRow(_ sigil: String, _ name: String, _ detail: String, _ mark: DMark? = nil) -> some View {
-        HStack(spacing: 8) {
-            Text(sigil).dmono(13, bold: true).foregroundStyle(BackplaneDesign.accent).frame(width: 16)
-            Text(name).dmono(13).foregroundStyle(BackplaneDesign.text).lineLimit(1); Spacer()
+        HStack(spacing: 10) {
+            Text(sigil).dmono(14, bold: true).foregroundStyle(BackplaneDesign.accent).frame(width: 26)
+            Text(name).dui(15, weight: .medium).foregroundStyle(BackplaneDesign.text).lineLimit(1); Spacer()
             if let m = mark { Text(dAway(m.short, m.away)).dmono(11).foregroundStyle(BackplaneDesign.faint) }
-            Text(Tr.t(detail)).dmono(11).foregroundStyle(BackplaneDesign.faint)
-        }.padding(.horizontal, 12).frame(minHeight: 48).contentShape(Rectangle())
+            if !detail.isEmpty { Text(Tr.t(detail)).dui(12).foregroundStyle(BackplaneDesign.dim) }
+        }.padding(.horizontal, 14).frame(minHeight: 46).contentShape(Rectangle())
     }
     private func botRow(_ b: DBot) -> some View {
         Button { path.append(b.thread) } label: {
             // feature cats: the bot's cat in place of its @ (the uberbot's larger, as the desktop's sidebar has it)
-            if client.has("cats") { catRow(b) } else { sideRow("@", b.name, !b.note.isEmpty ? b.note : b.uber ? "uberbot" : "bot", b.mark) }
+            if client.has("cats") { catRow(b) } else { sideRow("@", b.name, !b.note.isEmpty ? b.note : "asleep", b.mark) }
         }.buttonStyle(.plain).dataRow().accessibilityIdentifier("data.bot." + b.id)
             // Delete bot (a long press on a bot the hub offers it for): asked first, then `bot.delete`
             .contextMenu { if b.delete { Button(Tr.t("Delete bot"), systemImage: "trash", role: .destructive) { botDelete = b } } }
@@ -1063,6 +1265,7 @@ struct DataThreadView: View {
     @State private var openViewer = false
     private let at: String?                // opened at this message (a search hit)
     @State private var caret: (at: Int, rev: Int)?
+    @State private var prependAnchor: String?
     @Environment(\.dismiss) private var dismiss
 
     init(client: DataClient, id: String, at: String? = nil) { self.client = client; self.id = id; self.at = at; client.touch(id) }
@@ -1106,7 +1309,11 @@ struct DataThreadView: View {
                     VStack(alignment: .leading, spacing: 8) {
                         // a tap, as on Android: in a VStack every row appears at once, so an onAppear here would pull the whole history page by page
                         if client.older[id] != nil {
-                            Button { client.loadOlder(id) } label: { Text(Tr.t("load earlier")).dui(13).foregroundStyle(BackplaneDesign.dim).frame(maxWidth: .infinity, minHeight: 36) }
+                            Button {
+                                prependAnchor = DataFold.rows(list, running: running).first?.id
+                                atEnd = false
+                                client.loadOlder(id)
+                            } label: { Text(Tr.t("load earlier")).dui(13).foregroundStyle(BackplaneDesign.dim).frame(maxWidth: .infinity, minHeight: 36) }
                                 .buttonStyle(.plain).accessibilityIdentifier("data.thread.older")
                         }
                         ForEach(DataFold.rows(list, running: running)) { r in
@@ -1117,7 +1324,7 @@ struct DataThreadView: View {
                                 // the message a find or a search hit went to
                                 .background { if mark == e.id { Rectangle().fill(BackplaneDesign.accent.opacity(0.12)).overlay(alignment: .leading) { Rectangle().fill(BackplaneDesign.accent).frame(width: 2) }.padding(-4).accessibilityElement().accessibilityLabel(Tr.k("ios.thread.marked")).accessibilityIdentifier("data.thread.marked") } }
                                 .id(e.id)
-                            case .fold(let f): DataFoldRow(fold: f, open: Binding(get: { openRuns.contains(f.id) }, set: { if $0 { openRuns.insert(f.id) } else { openRuns.remove(f.id) } })).id("fold:" + f.id)
+                            case .fold(let f): DataFoldRow(fold: f, open: Binding(get: { openRuns.contains(f.id) }, set: { if $0 { openRuns.insert(f.id) } else { openRuns.remove(f.id) } })).equatable().id("fold:" + f.id)
                             }
                         }
                         if list.isEmpty && client.loadedThreads.contains(id) { Text(Tr.t("Start a conversation.")).dui(15).foregroundStyle(BackplaneDesign.dim).padding(.top, 40).frame(maxWidth: .infinity, alignment: .leading) }
@@ -1128,6 +1335,12 @@ struct DataThreadView: View {
                 }
                 .modifier(DStick(atEnd: $atEnd))
                 .scrollDismissesKeyboard(.interactively)
+                .onChange(of: list.first?.id) { _, _ in
+                    if let target = ThreadScrollAnchor.prependTarget(prevFirstId: prependAnchor, newIds: DataFold.rows(list, running: running).map(\.id)) {
+                        prependAnchor = nil
+                        proxy.scrollTo(target, anchor: .top)
+                    }
+                }
                 .onChange(of: list.last?.id) { _, _ in if atEnd { proxy.scrollTo("end", anchor: .bottom) } }
                 .onChange(of: list.count) { _, _ in if client.pendingAsk.isEmpty, atEnd { proxy.scrollTo("end", anchor: .bottom) }; toAsk(proxy) }
                 .onAppear { toAsk(proxy) }
@@ -1671,9 +1884,20 @@ struct DataWorkPanel: View {
     }
 }
 
-struct DataFoldRow: View {
+enum ThreadScrollAnchor {
+    /// Returns the row id to anchor on after older rows prepend ahead of `prevFirstId`.
+    static func prependTarget(prevFirstId: String?, newIds: [String]) -> String? {
+        guard let prev = prevFirstId, !prev.isEmpty, let idx = newIds.firstIndex(of: prev), idx > 0 else { return nil }
+        return prev
+    }
+}
+
+struct DataFoldRow: View, Equatable {
     let fold: DFold
     @Binding var open: Bool
+    static func == (lhs: DataFoldRow, rhs: DataFoldRow) -> Bool {
+        lhs.fold == rhs.fold && lhs.open == rhs.open
+    }
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
             Button { open.toggle() } label: {
@@ -1687,6 +1911,11 @@ struct DataFoldRow: View {
             if open { ForEach(fold.items) { DataToolRow(entry: $0) }.padding(.leading, 8) }
         }.accessibilityIdentifier("data.entry.tool")
     }
+}
+
+@MainActor private func dThreadAllowsRelativePaths(_ client: DataClient, _ thread: String) -> Bool {
+    guard let p = client.threads.first(where: { $0.id == thread })?.project else { return false }
+    return !p.isEmpty && p != "_chats" && p != "scratch" && !p.hasPrefix("_")
 }
 
 /// A thought the agent sent (data/1 `folds`, #1325): shut, its first line beside a chevron, as Settings' Show thinking says ("folded"); a tap opens the
@@ -1708,7 +1937,7 @@ struct DataThoughtRow: View {
             }
             .buttonStyle(.plain).accessibilityLabel(Tr.t("thinking") + ": " + DataFold.thoughtLine(entry.text)).accessibilityValue(Tr.t(open ? "open" : "shut")).accessibilityIdentifier("data.thought." + entry.id)
             if open {
-                DataMarkdown(text: entry.text, thread: thread, entry: entry.id, images: [], copy: Copyable.list(entry.copy, hubHasCopy: client.has("copy")))
+                DataMarkdown(text: entry.text, thread: thread, entry: entry.id, images: [], copy: Copyable.list(entry.copy, hubHasCopy: client.has("copy")), allowRelativePaths: dThreadAllowsRelativePaths(client, thread))
                     .opacity(0.85).padding(.leading, 10).overlay(alignment: .leading) { Rectangle().fill(BackplaneDesign.line).frame(width: 1) }.padding(.leading, 6)
                     .accessibilityIdentifier("data.thought.body")
             }
@@ -1761,6 +1990,7 @@ struct DataEntryRow: View {
     var goTo: (String) -> Void = { _ in }   // a reply's chip: to the message it answers
     var reply: (DReplyRef) -> Void = { _ in }   // Reply on this message (feature `reply`): the composer's strip
     @State private var restoring: DRestore?   // Restore to before this, pressed: its confirm is up
+    @State private var deleting = false   // Delete message, pressed: its confirm is up
     @State private var noteOpen = false   // a long hub note (the worktree, uncommitted design files) opened whole by a tap
     private var noteLong: Bool { entry.text.count > 90 || entry.text.contains("\n") }
 
@@ -1770,6 +2000,17 @@ struct DataEntryRow: View {
     @ViewBuilder private var replyMenu: some View {
         if let r = replyRef { Button(Tr.t("Reply"), systemImage: "arrowshape.turn.up.left") { reply(r) }.accessibilityIdentifier("data.entry.reply.menu") }
         if !entry.text.isEmpty { Button(Tr.t("Copy"), systemImage: "doc.on.doc") { UIPasteboard.general.string = entry.text } }
+        // Delete message (feature `delete`): asked first; the hub deletes it everywhere
+        if canDelete { Button(Tr.t("Delete message"), systemImage: "trash", role: .destructive) { deleting = true }.accessibilityIdentifier("data.entry.delete") }
+    }
+    /// Delete is offered on the person's and the agent's logged messages, when the hub takes deletes
+    private var canDelete: Bool { client.has("delete") && MessageDelete.of(id: entry.id, kind: entry.kind, live: entry.live, sending: entry.sending) }
+    var body: some View {
+        Group { row }
+            .confirmationDialog(Tr.t("Delete this message?"), isPresented: $deleting, titleVisibility: .visible) {
+                Button(Tr.t("Delete"), role: .destructive) { Task { await client.deleteMessage(thread, entry.id) } }.accessibilityIdentifier("data.entry.delete.yes")
+                Button(Tr.t("Cancel"), role: .cancel) {}
+            } message: { Text(Tr.t("It is removed from this conversation on every device. An agent that already read it still remembers it.")) }
     }
     private var replyButton: some View {
         // Copy the whole message (its Markdown, as the desktop's Copy), beside Reply
@@ -1778,7 +2019,7 @@ struct DataEntryRow: View {
             if let r = replyRef { Button(Tr.t("Reply")) { reply(r) }.dmono(11).foregroundStyle(BackplaneDesign.faint).buttonStyle(.plain).accessibilityIdentifier("data.entry.reply") }
         }
     }
-    var body: some View {
+    @ViewBuilder private var row: some View {
         switch entry.kind {
         case "user":
             HStack { Spacer(minLength: 32)
@@ -1817,7 +2058,7 @@ struct DataEntryRow: View {
             }.padding(.vertical, 4).modifier(DReplySwipe(ref: replyRef, reply: reply)).accessibilityIdentifier("data.entry.user")
         case "assistant":
             VStack(alignment: .leading, spacing: 4) {
-                DataMarkdown(text: entry.text, thread: thread, entry: entry.id, images: entry.live ? [] : entry.images, copy: Copyable.list(entry.copy, hubHasCopy: client.has("copy")))
+                DataMarkdown(text: entry.text, thread: thread, entry: entry.id, images: entry.live ? [] : entry.images, copy: Copyable.list(entry.copy, hubHasCopy: client.has("copy")), allowRelativePaths: dThreadAllowsRelativePaths(client, thread))
                 // the pictures the reply names (the hub lists them as attachments); tap for the full size
                 ForEach(entry.attachments) { a in DataAttachmentImage(client: client, attachment: a) }
                 if !entry.live { HStack(spacing: 8) { Text(dStamp(entry.at)).dmono(12).foregroundStyle(BackplaneDesign.faint) }.dChromeCap() }
@@ -1852,7 +2093,7 @@ struct DataEntryRow: View {
                     if entry.text.contains("`") || !(entry.copy ?? []).isEmpty {
                         DataMarkdown(text: Tr.t(entry.text), thread: thread, copy: Copyable.list(entry.copy, hubHasCopy: client.has("copy")),
                                      textColor: entry.tone == "error" ? BackplaneDesign.bad : BackplaneDesign.dim,
-                                     toneKey: entry.tone == "error" ? "bad" : "dim", baseSize: 13, mono: false)
+                                     toneKey: entry.tone == "error" ? "bad" : "dim", baseSize: 13, mono: false, allowRelativePaths: dThreadAllowsRelativePaths(client, thread))
                     } else {
                         DLinkText(text: Tr.t(entry.text), size: 13, thread: thread)
                     }
