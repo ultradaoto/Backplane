@@ -150,6 +150,19 @@ pub fn is_abs_or_share_href(href: &str) -> bool {
     (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'/' | b'\\')) || p.starts_with("\\\\")
 }
 
+/// Skip macOS TCC-protected directories and media library bundles when walking for a named design file.
+fn macos_tcc_skip(path: &std::path::Path) -> bool {
+    if !cfg!(target_os = "macos") { return false }
+    let raw = path.to_string_lossy();
+    let d = raw.trim_end_matches('/');
+    let low = path.file_name().and_then(|n| n.to_str()).unwrap_or("").to_ascii_lowercase();
+    if [".photoslibrary", ".photolibrary", ".migratedphotolibrary", ".aplibrary", ".musiclibrary", ".tvlibrary"].iter().any(|ext| low.ends_with(ext)) { return true }
+    let Ok(home) = std::env::var("HOME") else { return false };
+    let h = home.trim_end_matches('/');
+    if h.is_empty() { return false }
+    if ["Documents", "Desktop", "Downloads", "Pictures", "Movies", "Music", "Library"].iter().any(|n| d == format!("{h}/{n}")) { return true }
+    d.starts_with(&format!("{h}/Library/"))
+}
 /// A design file named alone (`main.kicad_sch`, no folder) that is not at the root: the first of that name below it (breadth first, four levels,
 /// hidden folders and build trees skipped), as an absolute path. Agents name a board by its file name; it lives in `boards/<name>/`.
 pub fn find_named(root: &str, name: &str) -> Option<String> {
@@ -164,7 +177,7 @@ pub fn find_named(root: &str, name: &str) -> Option<String> {
                 let n = e.file_name().to_string_lossy().to_string();
                 let Ok(ft) = e.file_type() else { continue };
                 if ft.is_file() && n == name { return Some(e.path().to_string_lossy().into_owned()) }
-                if ft.is_dir() && !n.starts_with('.') && !matches!(n.as_str(), "target" | "node_modules" | "build" | "backup" | "backups") { next.push(e.path()); }
+                if ft.is_dir() && !n.starts_with('.') && !matches!(n.as_str(), "target" | "node_modules" | "build" | "backup" | "backups") { let child = e.path(); if !macos_tcc_skip(&child) { next.push(child); } }
             }
             if next.len() > 400 { next.truncate(400); }
         }

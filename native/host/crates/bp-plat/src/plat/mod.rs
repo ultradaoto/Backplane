@@ -270,12 +270,80 @@ pub fn privacy_block(path: &str) -> Option<String> {
     }
     None
 }
-/// macOS: `dir` is one of the folders its privacy settings guard (~/Desktop, ~/Documents, ~/Downloads), whose first read asks the person. A look
-/// inside that only tags a row (the folder picker's) must not: opening the picker at ~ asked for all three at once.
+/// macOS media/photo library bundle extensions whose contents are TCC-protected regardless of where they sit on disk.
+const MACOS_TCC_BUNDLES: &[&str] = &[
+    ".photoslibrary",
+    ".photolibrary",
+    ".migratedphotolibrary",
+    ".aplibrary",
+    ".musiclibrary",
+    ".tvlibrary",
+];
+/// Top-level folders under `$HOME` whose contents trigger macOS TCC privacy prompts (Files & Folders, Photos, Contacts/Calendars/Mail/Messages under Library, Media).
+const MACOS_TCC_HOME_DIRS: &[&str] = &[
+    "Documents",
+    "Desktop",
+    "Downloads",
+    "Pictures",
+    "Movies",
+    "Music",
+    "Library",
+];
+/// Sensitive subtrees under `~/Library` that trigger Contacts, Calendars, Reminders, Mail, Messages, Safari, HomeKit, or Full Disk Access prompts if read directly.
+const MACOS_TCC_LIBRARY_PATHS: &[&str] = &[
+    "Library/Application Support/AddressBook",
+    "Library/Application Support/CallHistoryDB",
+    "Library/Application Support/CallHistoryTransactions",
+    "Library/Application Support/FaceTime",
+    "Library/Application Support/MobileSync",
+    "Library/Application Support/com.apple.TCC",
+    "Library/Application Support/com.apple.sharedfilelist",
+    "Library/Calendars",
+    "Library/Containers",
+    "Library/Cookies",
+    "Library/Group Containers",
+    "Library/HomeKit",
+    "Library/Mail",
+    "Library/Messages",
+    "Library/Metadata/CoreSpotlight",
+    "Library/PersonalizationPortrait",
+    "Library/Reminders",
+    "Library/Safari",
+    "Library/Suggestions",
+];
+fn is_tcc_bundle(dir: &str) -> bool {
+    let base = dir.trim_end_matches('/').rsplit('/').next().unwrap_or("").to_ascii_lowercase();
+    MACOS_TCC_BUNDLES.iter().any(|ext| base.ends_with(ext))
+}
+/// macOS: `dir` is one of the folders its privacy settings guard (~/Desktop, ~/Documents, ~/Downloads, ~/Pictures, ~/Music, ~/Movies, ~/Library,
+/// anything inside ~/Library, any *.photoslibrary / media bundle, or a /Volumes mount), whose first read asks the person for Files & Folders,
+/// Photo Library, or Contacts access. A speculative look inside that only tags a row (the folder picker's) must skip it.
 pub fn privacy_guarded(dir: &str) -> bool { cfg!(target_os = "macos") && guarded_in(dir, &dirs::home_or_empty()) }
 fn guarded_in(dir: &str, home: &str) -> bool {
     let h = home.trim_end_matches('/'); let d = dir.trim_end_matches('/');
-    !h.is_empty() && ["Documents", "Desktop", "Downloads"].iter().any(|n| d == format!("{h}/{n}"))
+    if d.is_empty() { return false }
+    if is_tcc_bundle(d) || d.starts_with("/Volumes/") { return true }
+    if h.is_empty() { return false }
+    if MACOS_TCC_HOME_DIRS.iter().any(|n| d == format!("{h}/{n}")) { return true }
+    let lib = format!("{h}/Library/");
+    d.starts_with(&lib)
+}
+/// macOS: whether a recursive project/file walker should skip descending into `dir` so Backplane never triggers Photo Library, Contacts,
+/// Calendars, Reminders, Mail/Messages, or Files & Folders TCC prompts (e.g., if a user added `~` as a project or placed a `.photoslibrary` inside a folder).
+/// Projects rooted *inside* `~/Documents/my-board` still walk normally because their child paths are under `~/Documents/my-board/`, not `~/Documents` itself.
+pub fn tcc_skip_walk(dir: &std::path::Path) -> bool { cfg!(target_os = "macos") && tcc_skip_walk_in(dir, &dirs::home_or_empty()) }
+pub fn tcc_skip_walk_in(dir: &std::path::Path, home: &str) -> bool {
+    let raw = dir.to_string_lossy();
+    let d = raw.trim_end_matches('/');
+    let h = home.trim_end_matches('/');
+    if d.is_empty() { return false }
+    if is_tcc_bundle(d) { return true }
+    if h.is_empty() { return false }
+    if MACOS_TCC_HOME_DIRS.iter().any(|n| d == format!("{h}/{n}")) { return true }
+    MACOS_TCC_LIBRARY_PATHS.iter().any(|rel| {
+        let base = format!("{h}/{rel}");
+        d == base || d.starts_with(&format!("{base}/"))
+    })
 }
 /// The words for `dir`, refused by macOS's privacy settings: the protected folder it is in (Documents, Desktop, Downloads, a drive) and where
 /// the person allows it; any other place is Full Disk Access's.
@@ -290,13 +358,40 @@ pub fn privacy_words(dir: &str, home: &str) -> String {
 }
 
 #[cfg(test)] mod privacy_tests {
+    use std::path::Path;
     #[test] fn a_refused_folder_is_named_with_where_to_allow_it() {
         let w = super::privacy_words("/Users/a/Documents/lamp", "/Users/a");
         assert_eq!(w, "macOS hasn't given Backplane access to Documents: allow it in System Settings → Privacy & Security → Files and Folders, then try again.");
         assert!(super::privacy_words("/Users/a/Desktop", "/Users/a/").contains("access to Desktop:"));
         assert!(super::privacy_words("/Users/a/Downloadsx/b", "/Users/a").contains("Full Disk Access"), "only the folder itself and what is in it");
         assert!(super::privacy_words("/Volumes/stick/p", "/Users/a").contains("removable or network volumes"));
-        assert!(super::guarded_in("/Users/a/Documents/", "/Users/a") && super::guarded_in("/Users/a/Desktop", "/Users/a/") && !super::guarded_in("/Users/a/Documents/x", "/Users/a") && !super::guarded_in("/Users/a/Music", "/Users/a"));
+        // Picker speculative tagging must skip all macOS TCC roots, Library subtrees, media bundles, and /Volumes mounts
+        for p in [
+            "/Users/a/Documents/", "/Users/a/Desktop", "/Users/a/Downloads",
+            "/Users/a/Pictures", "/Users/a/Music", "/Users/a/Movies",
+            "/Users/a/Library", "/Users/a/Library/Application Support/AddressBook", "/Users/a/Library/Calendars",
+            "/Users/a/Pictures/Photos Library.photoslibrary", "/Users/a/Documents/Old.PhotoLibrary/",
+            "/Volumes/USB",
+        ] {
+            assert!(super::guarded_in(p, "/Users/a"), "picker must guard {p}");
+        }
+        for p in ["/Users/a/Projects", "/Users/a/Documents/my-board", "/Users/a/Desktop/pcb", "/tmp/work"] {
+            assert!(!super::guarded_in(p, "/Users/a"), "picker must not guard normal folder {p}");
+        }
+        // Recursive walkers skip TCC roots under ~, Library sensitive subtrees, and photo/media bundles anywhere,
+        // while still walking projects rooted inside ~/Documents/my-board normally.
+        for p in [
+            "/Users/a/Library", "/Users/a/Pictures", "/Users/a/Music", "/Users/a/Movies",
+            "/Users/a/Documents", "/Users/a/Desktop", "/Users/a/Downloads",
+            "/Users/a/Pictures/Photos Library.photoslibrary", "/Users/a/Documents/my-board/Backup.photoslibrary",
+            "/Users/a/Library/Application Support/AddressBook", "/Users/a/Library/Application Support/AddressBook/Sources",
+            "/Users/a/Library/Calendars", "/Users/a/Library/Mail", "/Users/a/Library/Messages",
+        ] {
+            assert!(super::tcc_skip_walk_in(Path::new(p), "/Users/a"), "walker must skip {p}");
+        }
+        for p in ["/Users/a/Projects/ddr3", "/Users/a/Documents/my-board", "/Users/a/Documents/my-board/boards", "/Users/a/Desktop/amp/src"] {
+            assert!(!super::tcc_skip_walk_in(Path::new(p), "/Users/a"), "walker must allow project folder {p}");
+        }
         // not macOS: never a word, whatever the folder
         if !cfg!(target_os = "macos") { assert_eq!(super::privacy_block("/root/x"), None); }
     }

@@ -35,7 +35,7 @@ fn walk_files(root: &std::path::Path) -> Vec<String> {
             if name.starts_with('.') || out.len() >= 3000 { continue }
             let Ok(ft) = e.file_type() else { continue };
             let p = if rel.is_empty() { name.clone() } else { format!("{rel}/{name}") };
-            if ft.is_dir() { if depth < 8 && name != "node_modules" { go(&e.path(), &p, depth + 1, out) } } else if ft.is_file() { out.push(p) }
+            if ft.is_dir() { let child = e.path(); if depth < 8 && name != "node_modules" && !crate::plat::tcc_skip_walk(&child) { go(&child, &p, depth + 1, out) } } else if ft.is_file() { out.push(p) }
         }
     }
     let mut v = vec![]; go(root, "", 1, &mut v); v
