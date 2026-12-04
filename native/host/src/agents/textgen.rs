@@ -140,13 +140,18 @@ impl Agents {
     pub async fn shot_r(&self, provider: &str, model: &str, system: &str, input: &str, via: &Launch) -> Result<String, String> {
         if provider != "claude" && provider != "codex" { return Err(format!("{provider} one-shots are not wired")) }
         let prog = match &via.program { Some(p) => p.clone(), None => self.cli.resolve(provider)? };
-        let mut a = via.args.clone(); a.extend(args(provider, model, system));
+        let proxy_env = crate::settings::proxy::env_for(&self.hub, provider).await;
+        let mut a = via.args.clone();
+        if provider == "claude" && !proxy_env.is_empty() { crate::settings::proxy::strip_claude_force_login(&mut a); }
+        a.extend(args(provider, model, system));
         let mut keep = vec![];
         if cfg!(windows) && provider == "claude" {
             let rdir = proc::run_dir(&self.hub.cfg.home);
             if let Ok(Some(f)) = super::rules::system_prompt_to_run_file(&mut a, &rdir, &format!("oneshot-{}.system.md", proc::unique())) { keep.push(f); }
         }
-        let p = proc::spawn_holding(&prog, &a, &self.hub.cfg.home, self.cli.dir(), &via.env, keep).map_err(|e| format!("could not start {provider}: {e}"))?;
+        let mut child_env = via.env.clone();
+        child_env.extend(proxy_env);
+        let p = proc::spawn_holding(&prog, &a, &self.hub.cfg.home, self.cli.dir(), &child_env, keep).map_err(|e| format!("could not start {provider}: {e}"))?;
         let (pid, mut lines, input_tx, exit) = (p.pid, p.lines, p.input, p.exit);
         let stdin_body = if cfg!(windows) && provider == "codex" && !system.is_empty() { format!("{system}\n\n{input}") } else { input.to_string() };
         let _ = input_tx.try_send(stdin_body); drop(input_tx); // the text on stdin, then it closes
@@ -194,7 +199,8 @@ impl Agents {
         let raw = self.hub.setting(&crate::settings::accounts::binding_key(thread, provider)).await.unwrap_or_default();
         let b: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
         let id = b["id"].as_str().unwrap_or("").to_string();
-        if !id.is_empty() { if let Some(mgr) = self.accounts.get().cloned() {
+        // a gateway account answers only with the models it lists (the Writing model is Claude's), so a side question goes to the logins below
+        if !id.is_empty() && self.accounts.get().map_or(true, |m| m.kind_of(&id).0 != crate::settings::accounts_io::GATEWAY) { if let Some(mgr) = self.accounts.get().cloned() {
             if let Ok(pl) = mgr.launch_plan(&id, &b["epoch"].as_u64().unwrap_or(0).to_string(), provider).await {
                 if let Some(a) = self.shot(provider, &model, BTW_SYSTEM, &input, &Launch { program: Some(pl.program), args: pl.args, env: pl.env }).await { return a }
             }
@@ -219,7 +225,8 @@ impl Agents {
         let raw = self.hub.setting(&crate::settings::accounts::binding_key(thread, "claude")).await.unwrap_or_default();
         let b: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
         let id = b["id"].as_str().unwrap_or("").to_string();
-        if !id.is_empty() {
+        // a gateway account is not asked for a title (Haiku may not be one of its models, and it bills per request): the logins below are
+        if !id.is_empty() && self.accounts.get().map_or(true, |m| m.kind_of(&id).0 != crate::settings::accounts_io::GATEWAY) {
             if let Some(mgr) = self.accounts.get().cloned() {
                 match mgr.launch_plan(&id, &b["epoch"].as_u64().unwrap_or(0).to_string(), "claude").await {
                     Ok(pl) => tries.push(("claude", TITLE_MODEL.into(), Launch { program: Some(pl.program), args: pl.args, env: pl.env }, "the thread's account")),
