@@ -51,7 +51,7 @@ pub fn altium_schdoc_lint(spec: &Value) -> Option<Value> {
     None
 }
 pub const TOOLS_JSON: &str = include_str!("../../../../test/agents/fixtures/mcp-tools.json");
-pub const IMPLEMENTED: &[&str] = &["orchestrator_capabilities", "review_comment", "review_comments", "work_run", "work_watch", "work_list", "work_cancel", "work_unwatch", "lock_acquire", "lock_release", "lock_cancel", "lock_list", "account_list", "thread_launch", "machine_list", "delegate_task", "task_status", "task_cancel", "thread_list", "thread_read", "thread_send", "thread_reply", "thread_update", "thread_wait", "thread_interrupt", "thread_settle", "viewer_show", "viewer_render", "permission_prompt", "ask_user", "kicad_ipc", "kicad_edit", "kicad_ipc_status", "kicad_select", "kicad_bring_back", "altium_status", "altium_script", "altium_write", "terminal_open", "terminal_read", "terminal_send", "terminal_close", "preview_open", "preview_navigate", "preview_snapshot", "preview_click", "preview_type", "preview_press", "preview_scroll", "preview_evaluate", "preview_wait_for", "preview_resize", "preview_status", "secret_request", "secret_list", "secret_run", "settings_inspect", "settings_propose"];
+pub const IMPLEMENTED: &[&str] = &["orchestrator_capabilities", "model_list", "review_comment", "review_comments", "work_run", "work_watch", "work_list", "work_cancel", "work_unwatch", "lock_acquire", "lock_release", "lock_cancel", "lock_list", "account_list", "thread_launch", "machine_list", "delegate_task", "task_status", "task_cancel", "thread_list", "thread_read", "thread_send", "thread_reply", "thread_update", "thread_wait", "thread_interrupt", "thread_settle", "viewer_show", "viewer_render", "permission_prompt", "ask_user", "kicad_ipc", "kicad_edit", "kicad_ipc_status", "kicad_select", "kicad_bring_back", "altium_status", "altium_script", "altium_write", "terminal_open", "terminal_read", "terminal_send", "terminal_close", "preview_open", "preview_navigate", "preview_snapshot", "preview_click", "preview_type", "preview_press", "preview_scroll", "preview_evaluate", "preview_wait_for", "preview_resize", "preview_status", "secret_request", "secret_list", "secret_run", "settings_inspect", "settings_propose"];
 const MAX_BODY: usize = 4 << 20;
 const MAX_CONNS: usize = 256;
 const MAX_PARKED_PER_THREAD: usize = 16;
@@ -167,15 +167,42 @@ async fn busy(mut s: TcpStream) { let b = error(&Value::Null, -32000, "the hub i
     let mut sink = [0u8; 4096]; let _ = tokio::time::timeout(Duration::from_secs(2), async { while matches!(s.read(&mut sink).await, Ok(n) if n > 0) {} }).await; } // the request read and dropped, so the close sends no reset over the answer
 pub struct Parked { pub thread: String, pub tool: String, pub input: Value, pub id: Value, pub tx: oneshot::Sender<String> }
 
-pub struct Mcp { pub port: u16, secret: String, ag: Weak<Agents>, tools: Vec<Value>, sem: Arc<Semaphore> }
+pub struct Mcp { pub port: u16, pub(crate) secret: String, ag: Weak<Agents>, tools: Vec<Value>, sem: Arc<Semaphore> }
 
 impl Mcp {
     pub async fn start(ag: &Arc<Agents>) -> anyhow::Result<Arc<Mcp>> {
-        let l = TcpListener::bind("127.0.0.1:0").await?; let port = l.local_addr()?.port();
-        let mut b = [0u8; 32]; crate::plat::fs::random(&mut b)?;
+        // The endpoint survives a hub restart: an ACP session is given its MCP URL once, at session/new, and a resume
+        // (session/load) never re-sends it — so a new port or secret would leave every resumed session's tools 401ing
+        // forever (Nov 30: a restart mid-job killed the running thread's kicad_edit and the agent fell back to editing
+        // the board as text). Port and secret are kept in <home>/mcp/endpoint.json and reused; only when the recorded
+        // port cannot be bound (another process took it) does the endpoint move, and the file says so.
+        let home = ag.hub.cfg.home.clone();
+        let file = home.join("mcp").join("endpoint.json");
+        let saved: Value = tokio::task::spawn_blocking(move || std::fs::read_to_string(&file).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null)).await.unwrap_or(Value::Null);
+        let want_port = saved["port"].as_u64().and_then(|p| u16::try_from(p).ok()).unwrap_or(0);
+        let mut secret = saved["secret"].as_str().filter(|s| s.len() == 64 && s.chars().all(|c| c.is_ascii_hexdigit())).map(str::to_string);
+        // a restart that follows a stop within milliseconds can race the old listener's release: the saved port is tried a few
+        // times before the endpoint moves (a moved endpoint is a resumed session's tools dead, never taken lightly)
+        let mut l = None;
+        if want_port != 0 {
+            for _ in 0..10 {
+                match tokio::net::TcpListener::bind(("127.0.0.1", want_port)).await {
+                    Ok(x) => { l = Some(x); break }
+                    Err(_) => tokio::time::sleep(Duration::from_millis(200)).await,
+                }
+            }
+        }
+        if l.is_none() { let mut b = [0u8; 32]; crate::plat::fs::random(&mut b)?; secret = Some(hex::encode(b)); }
+        let secret = match secret { Some(s) => s, None => { let mut b = [0u8; 32]; crate::plat::fs::random(&mut b)?; hex::encode(b) } };
+        let l = match l { Some(l) => l, None => TcpListener::bind("127.0.0.1:0").await? };
+        let port = l.local_addr()?.port();
         let all: Value = serde_json::from_str(TOOLS_JSON)?;
         let tools: Vec<Value> = all["result"]["tools"].as_array().cloned().unwrap_or_default().into_iter().filter(|t| IMPLEMENTED.contains(&sv(t, "name"))).collect();
-        let m = Arc::new(Mcp { port, secret: hex::encode(b), ag: Arc::downgrade(ag), tools, sem: Arc::new(Semaphore::new(MAX_CONNS)) });
+        let m = Arc::new(Mcp { port, secret, ag: Arc::downgrade(ag), tools, sem: Arc::new(Semaphore::new(MAX_CONNS)) });
+        if m.port != want_port || saved["secret"].as_str() != Some(m.secret.as_str()) {
+            let (file, body) = (home.join("mcp").join("endpoint.json"), json!({"port": m.port, "secret": m.secret}).to_string());
+            let _ = tokio::task::spawn_blocking(move || { let _ = std::fs::create_dir_all(file.parent().unwrap_or(std::path::Path::new("."))); let _ = std::fs::write(&file, body); }).await;
+        }
         let mm = m.clone();
         tokio::spawn(async move { loop { let (s, _) = match l.accept().await { Ok(x) => x, Err(e) => { trace(port, 0, &format!("accept error {e}")); continue } }; let cid = CID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1; trace(port, cid, &format!("accepted ({} free)", mm.sem.available_permits())); let Ok(p) = mm.sem.clone().try_acquire_owned() else { trace(port, cid, "busy: 503"); tokio::spawn(busy(s)); continue }; let m2 = mm.clone(); tokio::spawn(async move { let t0 = std::time::Instant::now(); let r = m2.conn(s, cid).await; trace(port, cid, &format!("closed after {}ms: {:?}", t0.elapsed().as_millis(), r.as_ref().err())); drop(p) }); } });
         Ok(m)
@@ -273,7 +300,7 @@ impl Mcp {
 
     async fn call(&self, ag: &Arc<Agents>, thread: &str, gen: &str, id: &Value, p: &Value, sock: &mut TcpStream) -> Option<Value> {
         let name = sv(p, "name"); let a = p.get("arguments").cloned().unwrap_or(Value::Null);
-        const READS: [&str; 6] = ["account_list", "orchestrator_capabilities", "thread_list", "thread_read", "thread_wait", "thread_wait_now"];
+        const READS: [&str; 7] = ["account_list", "orchestrator_capabilities", "model_list", "thread_list", "thread_read", "thread_wait", "thread_wait_now"];
         if !gen.is_empty() && ag.gen_of(thread).map_or(true, |g| g != gen) && !READS.contains(&name) { // Gen.refused
             return Some(result(id, content(false, &json!({"error":"stale process: this agent process is no longer the thread's, so it may read but not change anything"})))) }
         // Rules.gate: an enforced standing rule refuses the call (an error result; for the permission prompt, a deny) unless the person's latest message says its word
@@ -296,6 +323,8 @@ impl Mcp {
         let (ok, body) = match name {
             "machine_list" => ag.tool_machines(thread).await,
             "orchestrator_capabilities" => ag.tool_caps(thread).await,
+            // the exact model ids and efforts per agent, so a loose name ("sol6.2medium") is never passed on as a model (settings/model_find.rs)
+            "model_list" => (true, crate::settings::model_find::listing(&crate::settings::models::info_value(), sv(&a, "provider"), sv(&a, "query"))),
             "thread_list" => ag.tool_list(thread).await,
             "thread_read" => ag.tool_read(thread, &a).await,
             "review_comment" => ag.tool_review_comment(thread, &a).await,
@@ -516,6 +545,9 @@ mod tests {
         let desc = sv(ke, "description");
         assert!(desc.contains("load and follow the matching KiStack skill") && desc.contains("kistack:kicad-schematic"), "{desc}");
         assert!(!desc.contains("do not read or render the sheet to find room or to check the result"), "{desc}");
+        for op in ["reload_library", "import_netlist", "page_settings", "title_block", "place_footprint", "revert", "close"] {
+            assert!(desc.contains(op), "kicad_edit description should document `{op}`");
+        }
     }
     #[test] fn altium_schdoc_lint_flags_wall_of_labels_and_stays_quiet_when_wired() {
         let wall = json!({

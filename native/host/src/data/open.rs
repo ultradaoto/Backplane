@@ -6,7 +6,17 @@ use super::*;
 use sha2::{Digest, Sha256};
 
 /// A part's hash: the first 8 bytes of SHA-256 over its JSON, as hex. Opaque to clients.
-pub fn part_hash(v: &Value) -> String { hex::encode(&Sha256::digest(v.to_string().as_bytes())[..8]) }
+/// Streams JSON directly into the hasher without allocating an intermediate `String`.
+pub fn part_hash(v: &Value) -> String {
+    struct HashWriter(Sha256);
+    impl std::io::Write for HashWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> { self.0.update(buf); Ok(buf.len()) }
+        fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+    }
+    let mut w = HashWriter(Sha256::new());
+    let _ = serde_json::to_writer(&mut w, v);
+    hex::encode(&w.0.finalize()[..8])
+}
 fn held<'a>(have: &'a Value, key: &str) -> Option<&'a str> { have.get(key).and_then(Value::as_str) }
 /// A part into a reply: its hash into `h` under `key`, the part itself under `wire` unless the client holds it as it is. Whether it was sent.
 fn put(out: &mut serde_json::Map<String, Value>, h: &mut serde_json::Map<String, Value>, have: &Value, key: &str, wire: &str, v: Value) -> bool {
@@ -21,6 +31,13 @@ pub(super) async fn thread_open(hub: &Arc<Hub>, c: &mut Conn, subs: &mut Subs, p
     let th = s(p, "thread").to_string();
     let known = hub.model().await.threads.get(&th).map_or(false, |t| !t.deleted) || hub.far().map_or(false, |f| f.has(&th));
     if !known { return Err(err("unknown thread")) }
+    // Opening a local thread marks its newest reply read (same as view.open), so Recently finished clears Unread across Web/iOS/Android.
+    if !hub.far().map_or(false, |f| f.has(&th)) {
+        if let Some(pol) = crate::statehost::policies() {
+            let evs = pol.read(&th, crate::hub::now_ms() / 1000).await;
+            if !evs.is_empty() { let _ = hub.commit_many(&evs).await; }
+        }
+    }
     let have = p.get("have").filter(|h| h.is_object()).cloned().unwrap_or(json!({}));
     let page = entries(hub, &json!({"thread": th, "limit": limit_of(p, 40, 32)})).await?;
     let mut panels = serde_json::Map::new();
