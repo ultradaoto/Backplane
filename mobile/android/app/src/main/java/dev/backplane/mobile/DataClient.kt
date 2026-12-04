@@ -80,7 +80,8 @@ object DataClient {
     var pairingError by mutableStateOf(""); var pairingBusy by mutableStateOf(false)
     /** a pairing link that came from outside the app: nothing happens until the person says so */
     var askLink by mutableStateOf<String?>(null)
-    val hubName get() = link?.let { Pairing.key(it) } ?: ""
+    fun hubLabel(key: String): String = EnterpriseAuth.displayNameForKey(key) ?: key
+    val hubName get() = link?.let { Pairing.key(it)?.let(::hubLabel) } ?: ""
 
     private var ws: WebSocket? = null
     private var inflater: java.util.zip.Inflater? = null
@@ -138,6 +139,15 @@ object DataClient {
         if (Pairing.malformedInvitation(text)) { pairingError = Msg.android_pair_link_partial; return }
         adopt(text.trim())
     }
+    fun connectEnterpriseHub(link: String) {
+        pairingError = ""
+        adopt(link)
+    }
+    fun forgetEnterpriseHubs(baseUrl: String) {
+        val origin = HubList.origin(baseUrl) ?: return
+        val toForget = links.filter { Pairing.isRelayHub(it) && HubList.origin(it) == origin }.mapNotNull { Pairing.key(it) }.distinct()
+        toForget.forEach { forgetHub(it) }
+    }
     private fun save(next: List<String>) { links = next; prefs().edit().putString("links", HubList.encode(next)).remove("link").apply() }
     private fun adopt(l: String) {
         if (Pairing.key(l) == null) { pairingError = Msg.android_pair_link_none; return }
@@ -178,7 +188,7 @@ object DataClient {
         shellHashes.clear(); threadHashes.clear(); threadIds.clear(); subEntriesById.clear(); subEntryIds = emptyList()
         Swarms.reset(); restarting = null; hubBack = null; notice = HubNotice(); star = null; telemetryNotice = null; noProvider = null; migrating = null; migrateOpen = false
         projects = emptyList(); threads = emptyList(); entries = emptyMap(); older = emptyMap(); listsLoaded = false; open = null
-        sections = emptyList(); groupsTo = emptyList(); sectionsJson = null; groupsToJson = null; features = emptySet(); bots = emptyList(); rooms = emptyList()
+        sections = emptyList(); groupsTo = emptyList(); sideTabs = emptyList(); sectionsJson = null; groupsToJson = null; features = emptySet(); bots = emptyList(); rooms = emptyList()
         home = null
         if (clearDisk) link?.let { Pairing.key(it) }?.let { cacheFile(it).delete() }
     }
@@ -192,7 +202,9 @@ object DataClient {
         conn = Conn.CONNECTING
         heard = System.currentTimeMillis(); strip()
         val url = base + (if (base.contains("?")) "&" else "?") + "data=1&enc=json&z=deflate"
-        ws = http.newWebSocket(Request.Builder().url(url).build(), object : WebSocketListener() {
+        val rb = Request.Builder().url(url)
+        Pairing.token(l)?.takeIf { it.isNotEmpty() }?.let { rb.header("Authorization", "Bearer $it") }
+        ws = http.newWebSocket(rb.build(), object : WebSocketListener() {
             override fun onMessage(webSocket: WebSocket, text: String) { scope.launch { if (g == gen) { heard = System.currentTimeMillis(); handle(text, g) } } }
             override fun onMessage(webSocket: WebSocket, bytes: okio.ByteString) { val b = bytes.toByteArray(); scope.launch { if (g == gen) { heard = System.currentTimeMillis(); handleBinary(b, g) } } }
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) { scope.launch { lost(g, "closed") } }
@@ -352,8 +364,15 @@ object DataClient {
         val r = probe.newCall(Request.Builder().url(Pairing.http(l, "/client/capabilities", token = false) ?: throw Exception("no address")).header("Authorization", "Bearer " + (Pairing.token(l) ?: "")).header("X-Backplane-Client", "native").build()).execute()
         r.use { if (it.code != 200) throw Exception("HTTP ${it.code}") }
     }
-    /** whether a hub answers at all (/hello needs no credential) */
-    private suspend fun answers(l: String) = withContext(Dispatchers.IO) { runCatching { probe.newCall(Request.Builder().url(Pairing.http(l, "/hello", token = false)!!).build()).execute().use { it.code == 200 } }.getOrDefault(false) }
+    /** whether a hub answers at all (/hello needs no credential on local/tailnet; Enterprise relay requires Bearer) */
+    private suspend fun answers(l: String) = withContext(Dispatchers.IO) {
+        runCatching {
+            val u = Pairing.http(l, "/hello", token = false) ?: return@runCatching false
+            val rb = Request.Builder().url(u)
+            if (Pairing.isRelayHub(l)) Pairing.token(l)?.takeIf { it.isNotEmpty() }?.let { rb.header("Authorization", "Bearer $it") }
+            probe.newCall(rb.build()).execute().use { it.code == 200 }
+        }.getOrDefault(false)
+    }
     /** the hub in use has not answered for a while: the home, when it answers (HubList.onHome decides) */
     private fun failover() {
         if (onHome || probing || downSince == 0L) return
@@ -430,6 +449,7 @@ object DataClient {
                     groupsToJson = s.optJSONArray("groupsTo")
                     sections = DSection.list(sectionsJson)
                     groupsTo = DSection.groups(groupsToJson)
+                    sideTabs = DSideTab.list(s.optJSONArray("tabs") ?: s.optJSONArray("sideTabs"))
                 } ?: r.optJSONArray("sections")?.let { a ->
                     sectionsJson = a
                     sections = DSection.list(a)
@@ -456,6 +476,7 @@ object DataClient {
     // ---- the sidebar's sections (feature sections, docs/ALWAYS-ON.md section 8): Needs you, Pinned, Active, the groups, Quiet, as the hub presents them
     var sections by mutableStateOf<List<DSection>>(emptyList()); private set
     var groupsTo by mutableStateOf<List<Pair<String, String>>>(emptyList()); private set
+    var sideTabs by mutableStateOf<List<DSideTab>>(emptyList()); private set
     var sectionsOpen by mutableStateOf<Set<String>>(emptySet()); private set
     private fun openArr() = org.json.JSONArray().also { a -> sectionsOpen.forEach { a.put(it) } }
     suspend fun loadSections() {
@@ -464,6 +485,7 @@ object DataClient {
         val r = runCatching { call("sidebar.sections", JSONObject().put("open", openArr())) }.getOrNull() ?: return
         sectionsJson = r.optJSONArray("sections"); groupsToJson = r.optJSONArray("groupsTo")
         sections = DSection.list(sectionsJson); groupsTo = DSection.groups(groupsToJson)
+        sideTabs = DSideTab.list(r.optJSONArray("tabs") ?: r.optJSONArray("sideTabs"))
         save()
     }
     fun toggleSection(t: String) { sectionsOpen = if (t in sectionsOpen) sectionsOpen - t else sectionsOpen + t; prefs().edit().putStringSet("sections.open", sectionsOpen).apply(); scope.launch { loadSections() } }
@@ -689,7 +711,38 @@ object DataClient {
     private suspend fun subscribeThread(id: String, g: Int) {
         val s = call("subscribe", JSONObject().put("topic", "thread").put("thread", id)); if (g == gen) threadSub = s.optInt("sub")
     }
+    private val pendingText = LinkedHashMap<String, LinkedHashMap<String, StringBuilder>>()
+    private var textFlushJob: Job? = null
+
+    private fun queueTextDelta(tid: String, eid: String, add: String) {
+        if (add.isEmpty()) return
+        val byEntry = pendingText.getOrPut(tid) { LinkedHashMap() }
+        byEntry.getOrPut(eid) { StringBuilder() }.append(add)
+        if (textFlushJob == null) {
+            textFlushJob = scope.launch {
+                delay(33)
+                flushTextDeltas()
+            }
+        }
+    }
+
+    internal fun flushTextDeltas() {
+        textFlushJob?.cancel()
+        textFlushJob = null
+        if (pendingText.isEmpty()) return
+        val batch = pendingText.mapValues { (_, m) -> m.mapValues { it.value.toString() } }
+        pendingText.clear()
+        var nextEntries = entries
+        for ((tid, deltas) in batch) {
+            val l = nextEntries[tid] ?: continue
+            val updated = coalesceTextDeltas(l, deltas)
+            if (updated !== l) nextEntries = nextEntries + (tid to updated)
+        }
+        if (nextEntries !== entries) entries = nextEntries
+    }
+
     private suspend fun refreshThread(id: String) {
+        flushTextDeltas()
         val g = gen
         val r = runCatching { call("thread.entries", JSONObject().put("thread", id).put("limit", 40)) }.getOrNull() ?: return
         if (g != gen) return
@@ -709,6 +762,7 @@ object DataClient {
         scope.launch {
             val r = runCatching { call("thread.entries", JSONObject().put("thread", id).put("limit", 40).put("before", cursor)) }.getOrNull()
             if (r == null || g != gen) { older = older + (id to cursor); return@launch }
+            flushTextDeltas()
             val have = (entries[id] ?: emptyList()).map { it.id }.toSet()
             entries = entries + (id to parseEntries(r.optJSONArray("entries")).filter { it.id !in have } + (entries[id] ?: emptyList()))
             if (!r.isNull("next")) older = older + (id to r.optString("next"))
@@ -722,10 +776,13 @@ object DataClient {
             "btw" -> { val tid = o.optString("thread"); if (btw[tid]?.q == o.optString("q")) btw = btw + (tid to Btw(o.optString("q"), o.optString("a"))) }
             "secret" -> scope.launch { refreshSecretAsks(o.optString("thread")) }
             "bots" -> scope.launch { runCatching { loadBots() } } // the bots or the home moved: read them again (an open uberbot chat follows it)
-            "thread.removed" -> { val id = o.optString("id"); threads = threads.filter { it.id != id }; entries = entries - id; save() }
+            "thread.removed" -> { flushTextDeltas(); val id = o.optString("id"); threads = threads.filter { it.id != id }; entries = entries - id; save() }
             "project.removed" -> { val id = o.optString("id"); projects = projects.filter { it.id != id }; save() }
             "project" -> o.optJSONObject("project")?.let { val p = parseProject(it); projects = (projects.filter { x -> x.id != p.id } + p).sortedByDescending { x -> x.updatedAt }; save() }
-            "entry" -> o.optJSONObject("entry")?.let { put(parseEntry(it), o.optString("thread")) }
+            "entry" -> { flushTextDeltas(); o.optJSONObject("entry")?.let { put(parseEntry(it), o.optString("thread")) } }
+            // feature `delete`: the hub deleted a message of an open thread, or a room's post (the room's page reads its posts again)
+            "entry.removed" -> { flushTextDeltas(); dropEntry(o.optString("thread"), o.optString("id")) }
+            "room.post.removed" -> roomPostsMoved++
             "work" -> setWork(o.optString("thread"), o.optJSONObject("subs"))
             "sub" -> if (subOpen == o.optString("thread") to o.optString("key")) o.optJSONObject("view")?.let {
                 val parsed = parseSubView(it)
@@ -750,12 +807,11 @@ object DataClient {
             "swarm" -> Swarms.pushed(o.optString("room")) // a swarm's board, state or member turns moved: its list again, and an open board reads what is newer
             "text" -> {
                 val tid = o.optString("thread"); val eid = o.optString("entry"); val add = o.optString("append")
-                val l = entries[tid] ?: return
-                entries = entries + (tid to l.map { if (it.id == eid) it.copy(text = it.text + add, live = true) else it })
+                if (entries[tid] != null) queueTextDelta(tid, eid, add)
             }
             "notify" -> notify(o)
             "clear" -> cleared(o.optJSONArray("keys")?.let { a -> (0 until a.length()).map { a.getString(it) } } ?: emptyList())
-            "turn" -> { val tid = o.optString("thread"); val s = o.optString("state"); threads = threads.map { if (it.id == tid) it.copy(state = s) else it } }
+            "turn" -> { flushTextDeltas(); val tid = o.optString("thread"); val s = o.optString("state"); threads = threads.map { if (it.id == tid) it.copy(state = s) else it } }
         }
     }
     private fun upsert(t: DThread) {
@@ -893,6 +949,22 @@ object DataClient {
             call("ask.answer", JSONObject().put("thread", tid).put("ask", ask).put("answer", option))
             entries = entries + (tid to (entries[tid] ?: emptyList()).map { if (it.ask?.id == ask) it.copy(ask = it.ask.copy(state = "answered", answered = option)) else it })
         } catch (e: Exception) { failure = e.message ?: "" }
+    }
+    /** The hub removed a message (`entry.removed`, or this phone's own delete answered): it leaves the thread's entries and the cache. */
+    private fun dropEntry(tid: String, id: String) {
+        val l = entries[tid] ?: return; val n = MessageDelete.without(l, id) { it.id }
+        if (n !== l) { entries = entries + (tid to n); save() }
+    }
+    /** Delete message, confirmed (feature `delete`): the hub deletes it everywhere and says why when it does not: its sentence is the note over the
+     *  screen (`say`). `failure` is drawn only while offline, so a refusal put there was never seen. */
+    fun deleteMessage(tid: String, id: String) = scope.launch {
+        try { call("message.delete", JSONObject(MessageDelete.param(tid, id))); dropEntry(tid, id) } catch (e: Exception) { say(MessageDelete.refusal(e.message ?: "", post = false)) }
+    }
+    /** A room's posts changed by a delete: the open room reads them again. */
+    var roomPostsMoved by mutableStateOf(0); private set
+    /** Delete post, confirmed: the hub deletes it everywhere; a refusal is its sentence, in the note over the screen (`say`), as the desktop and the web show it. */
+    suspend fun roomPostDelete(room: String, id: String) {
+        try { call("room.post.delete", JSONObject(MessageDelete.postParam(room, id))); roomPostsMoved++ } catch (e: Exception) { say(MessageDelete.refusal(e.message ?: "", post = true)) }
     }
     /** A user message's Restore to before this, confirmed: the hub restores the project and says so in the thread. */
     fun restore(tid: String, r: DRestore) = scope.launch {
@@ -1158,8 +1230,8 @@ object DataClient {
         if (uberAfterPair) bots.firstOrNull { it.uber && it.thread.isNotEmpty() }?.let { uberAfterPair = false; linkTarget = LinkTarget(LinkTarget.Kind.THREAD, it.thread) }
         save()
     }
-    data class Post(val from: String, val text: String, val at: Long, val copy: List<CopyPiece>? = null)
-    suspend fun roomPosts(room: String): List<Post> = call("room.posts", JSONObject().put("room", room).put("limit", 60)).optJSONArray("posts")?.let { a -> (0 until a.length()).mapNotNull { a.optJSONObject(it) }.map { Post(it.optString("from"), it.optString("text"), it.optLong("at"), parseCopy(it.optJSONArray("copy"))) } } ?: emptyList()
+    data class Post(val from: String, val text: String, val at: Long, val copy: List<CopyPiece>? = null, val id: String = "")
+    suspend fun roomPosts(room: String): List<Post> = call("room.posts", JSONObject().put("room", room).put("limit", 60)).optJSONArray("posts")?.let { a -> (0 until a.length()).mapNotNull { a.optJSONObject(it) }.map { Post(it.optString("from"), it.optString("text"), it.optLong("at"), parseCopy(it.optJSONArray("copy")), it.optString("id")) } } ?: emptyList()
     suspend fun roomPost(room: String, text: String) { call("room.post", JSONObject().put("room", room).put("text", text).put("clientId", UUID.randomUUID().toString())) }
     /** Delete bot (`bot.delete`; the row asked first): the hub stops its chat, and the list is read again. */
     suspend fun botDelete(bot: String) { call("bot.delete", JSONObject().put("bot", bot)); loadBots() }
@@ -1278,6 +1350,12 @@ object DataClient {
         val r = call("viewer.rail", JSONObject().put("thread", tid).put("page", page).put("diff", diff))
         return ViewerRail.parseReply(r)
     }
+    suspend fun viewerRailProject(projectId: String, page: String = "", diff: Boolean = false, prefer: String = "", ensure: Boolean = false): ViewerRailReply {
+        val p = JSONObject().put("project", projectId).put("page", page).put("diff", diff)
+        if (prefer.isNotEmpty()) p.put("prefer", prefer)
+        if (ensure) p.put("ensure", true)
+        return ViewerRail.parseReply(call("viewer.rail", p))
+    }
     fun stopWatch(tid: String) { scope.launch { stopWatchAwait(tid) } }
     suspend fun stopWatchAwait(tid: String) { runCatching { call("viewer.watch", JSONObject().put("thread", tid).put("kind", "")) } }
     /** A viewer (tab, file, thread) opens: the last one's plots go at once and late ones for it are dropped (PlotStore.begin/shown);
@@ -1351,8 +1429,11 @@ object DataClient {
     }
     suspend fun browser(tid: String, op: String, extra: JSONObject.() -> Unit = {}) { call("browser", JSONObject().put("thread", tid).put("op", op).apply(extra)) }
     private fun httpGet(path: String, query: String): ByteArray? = runCatching {
-        val u = Pairing.http(link ?: return null, path, query) ?: return null
-        http.newCall(Request.Builder().url(u).build()).execute().use { r -> if (r.isSuccessful) r.body?.bytes() else null }
+        val l = link ?: return null
+        val u = Pairing.http(l, path, query, token = false) ?: return null
+        val rb = Request.Builder().url(u)
+        Pairing.token(l)?.takeIf { it.isNotEmpty() }?.let { rb.header("Authorization", "Bearer $it") }
+        http.newCall(rb.build()).execute().use { r -> if (r.isSuccessful) r.body?.bytes() else null }
     }.getOrNull()
     /** Choose a file: the picked document goes to the hub as it is (`POST /attach`, streamed, the hub's `files.max.mb` limit), into the thread's
      *  attachments folder; the answer is its path there. A refusal throws with the hub's words (over the limit: upload.cap). */
@@ -1363,7 +1444,8 @@ object DataClient {
             if (c.moveToFirst()) { name = c.getString(0).orEmpty(); if (!c.isNull(1)) size = c.getLong(1) } }
         name = name.ifEmpty { uri.lastPathSegment?.substringAfterLast('/').orEmpty() }.ifEmpty { "file" }
         val key = java.lang.Long.toHexString(System.nanoTime() and 0xffffffffL)
-        val u = Pairing.http(link ?: throw Exception(Msg.upload_network), "/attach", "thread=" + android.net.Uri.encode(tid) + "&key=" + key + "&name=" + android.net.Uri.encode(name)) ?: throw Exception(Msg.upload_network)
+        val l = link ?: throw Exception(Msg.upload_network)
+        val u = Pairing.http(l, "/attach", "thread=" + android.net.Uri.encode(tid) + "&key=" + key + "&name=" + android.net.Uri.encode(name), token = false) ?: throw Exception(Msg.upload_network)
         // a provider that does not say the size: read whole first (the hub takes a Content-Length body only)
         if (size < 0) size = runCatching { cr.openInputStream(uri)?.use { it.readBytes().size.toLong() } }.getOrNull() ?: throw Exception(Msg.upload_failed)
         val body = object : okhttp3.RequestBody() {
@@ -1371,7 +1453,9 @@ object DataClient {
             override fun contentLength() = size
             override fun writeTo(sink: okio.BufferedSink) { (cr.openInputStream(uri) ?: throw java.io.IOException()).use { i -> sink.writeAll(i.source()) } }
         }
-        val r = try { http.newCall(Request.Builder().url(u).post(body).build()).execute() } catch (e: java.io.IOException) { throw Exception(Msg.upload_network) }
+        val rb = Request.Builder().url(u).post(body)
+        Pairing.token(l)?.takeIf { it.isNotEmpty() }?.let { rb.header("Authorization", "Bearer $it") }
+        val r = try { http.newCall(rb.build()).execute() } catch (e: java.io.IOException) { throw Exception(Msg.upload_network) }
         val j = r.use { runCatching { JSONObject(it.body?.string().orEmpty()) }.getOrNull() } ?: throw Exception(Msg.upload_failed)
         val path = j.optString("attached")
         if (path.isEmpty()) throw Exception(if (j.optString("uiError") == "upload.cap") Msg.upload_cap(j.optString("uiDetail")) else j.optString("text").takeIf { it.isNotEmpty() }?.let(Tr::t) ?: Msg.upload_failed)
@@ -1574,4 +1658,20 @@ data class DNoProvider(val reason: String, val head: String, val text: String, v
         }
         fun isSendError(msg: String): Boolean = msg.startsWith("No AI provider connected yet.")
     }
+}
+
+/** Coalesce streaming `text` deltas into a single list update (pure helper for unit tests). */
+internal fun coalesceTextDeltas(list: List<DEntry>, deltas: Map<String, String>): List<DEntry> {
+    if (deltas.isEmpty() || list.isEmpty()) return list
+    var changed = false
+    val out = list.map { e ->
+        val add = deltas[e.id]
+        if (add != null && add.isNotEmpty()) {
+            changed = true
+            e.copy(text = e.text + add, live = true)
+        } else {
+            e
+        }
+    }
+    return if (changed) out else list
 }

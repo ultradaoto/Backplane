@@ -10,14 +10,14 @@ use super::watchdog;
 use crate::state::State;
 use serde_json::Value;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 /// Settings the lean copy keeps: what the policies read (autosettle, liveness, wakes, locks, launches, the star ledger, told/alert/summary
 /// records) and nothing that grows with the log for its own sake (`stopped.<msg>`, `failed.<msg>`, token totals, uber op lines, session and
 /// seen counts...). A policy that starts reading another family adds its prefix here.
-const KEEP: &[&str] = &["settle.", "autosettle.", "launch.", "launched.", "thread.parent.", "bg.", "watch.", "order.wait.", "wake.", "wakes.", "lock.", "locks.",
+const KEEP: &[&str] = &["settle.", "autosettle.", "launch.", "launched.", "thread.parent.", "bg.", "watch.", "order.wait.", "order.state.", "wake.", "wakes.", "lock.", "locks.",
     "secret.ask.", "liveness.", "star.nudge.", "restart.retry", "provider.resume.", "thread.config.hold.", "watchdog.", "alert.", "summary.", "notify.", "push.webhook", "told.", "project.dormant.",
-    "order.enabled", "order.estimates", "account.thread.", "allowance.", "sidebar.pin.", "sidebar.visit.", "sidebar.fold.", "sidebar.keys.moved.", "sidebar.archived.", "sidebar.group.", "sidebar.hide.", "sidebar.looked.", "sidebar.cut.", "sidebar.swarm.", "auth.wait.", "carry.wait.", "room.need.", "room.member.", "accounts.inventory", "fork.", "usage.", "effort.", "speed.", "buy."]; // fork.<id>: the source thread id, a thread screen's "back" button; the action dispatcher's facts (Fab.at / Fab.want, Accounts.named): tiny values, one account key per thread
+    "order.enabled", "order.estimates", "account.thread.", "allowance.", "sidebar.pin.", "sidebar.visit.", "sidebar.fold.", "sidebar.folder.", "sidebar.keys.moved.", "sidebar.archived.", "sidebar.wait.", "sidebar.swept", "sidebar.group.", "sidebar.hide.", "sidebar.pagehost.", "sidebar.looked.", "sidebar.cut.", "sidebar.swarm.", "auth.wait.", "carry.wait.", "room.need.", "room.member.", "accounts.inventory", "fork.", "usage.", "effort.", "speed.", "buy."]; // fork.<id>: the source thread id, a thread screen's "back" button; the action dispatcher's facts (Fab.at / Fab.want, Accounts.named): tiny values, one account key per thread
 // A thread screen must see its refusal gate's configuration even in the lean copy. Exact global keys keep their values;
 // per-thread keys keep only presence, never the possibly large body. stopped./failed. remain outside this allowlist.
 const GATE_EXACT: &[&str] = &["files.max.mb", "person.tz", "person.tz.device", "tz.machine", "think", "agent.thinking", "permissions.default"];
@@ -33,10 +33,10 @@ pub fn lean_keeps(k: &str) -> bool {
     // The GPUI recent root and existing sidebar read only bounded navigation settings.
     // a home move (net/homemove.rs): the uberbot's row says where it is going, and a moved chat is drawn from its new home
     if ["home.moving", "home.at"].contains(&k) { return true }
-    if ["ui.theme", "sidebar.view", "sidebar.groups", "sidebar.attention", "mail.on", "uber.bot", "order.enabled", "order.estimates", "import.v014.ack"].contains(&k)
+    if ["ui.theme", "sidebar.view", "sidebar.groups", "sidebar.attention", "sidebar.tabs", "sidebar.pane.shut", "sidebar.pane.size", "mail.on", "uber.bot", "order.enabled", "order.estimates", "import.v014.ack"].contains(&k)
         || ["thread.tree.", "project.icon.", "project.color.", "project.pick.", "project.link.", "buy.", "order.quote.", "order.pick.", "plan.once.", "review.ro.", "mail.private.owner.", "account.thread."].iter().any(|p| k.starts_with(p)) { return true }
     // the Context panel's readings (present/tokstats.rs): one short string a thread, and the epoch that names the thread totals' key; a provider's day (`.dv.`, Settings › Accounts)
-    if ["tok.epoch", "tok.recount"].contains(&k) || ["turn.last.", "turn.speed.", "turn.models.", "turn.live.", "turn.tier."].iter().any(|p| k.starts_with(p)) || (k.starts_with("tok.") && [".t.", ".td.", ".tr.", ".bl.", ".dv."].iter().any(|p| k.starts_with(&format!("tok{p}")) || k.contains(p))) { return true }
+    if ["tok.epoch", "tok.recount"].contains(&k) || ["turn.last.", "turn.speed.", "turn.models.", "turn.live.", "turn.tier."].iter().any(|p| k.starts_with(p)) || (k.starts_with("tok.") && [".t.", ".td.", ".tr.", ".tm.", ".bl.", ".dv."].iter().any(|p| k.starts_with(&format!("tok{p}")) || k.contains(p))) { return true }
     // the Settings pages' values (present/settings.rs): short strings, one per control
     if ["web.enabled", "settle.idle.minutes", "settle.personal.minutes", "settle.done", "restart.continue", "thread.env", "agent.provider", "agent.model", "models.favorites", "telemetry.share", "telemetry.usage.asked", "telemetry.asked", "telemetry.usage.generation", "telemetry.choice.revision", "telemetry.reset", "telemetry.notice", "onboard.usage", "update.channel", "text.provider", "text.model", "kicad.path", "freecad.path", "kicad.ipc", "viewer.board3d", "viewer.mech", "plan.routing", "fallback.chain", "fallback.on", "fallback.add.provider", "fallback.add.model", "recall.bots", "browser.start"].contains(&k) || ["push.webhook.", "notify.", "tz.rule."].iter().any(|p| k.starts_with(p)) { return true }
     // Settings, Voice (voice/page.rs, drawn by present/settings.rs from this copy): the engine, the model and the microphone, and the dictionary's
@@ -53,7 +53,6 @@ pub fn lean_keeps(k: &str) -> bool {
     if k.starts_with("layout:") { return true }
     // a halt card's facts (agents/halt.rs), one per turn that ended out of memory or out of context: the thread view draws the card from it (a few KB at most)
     if k.starts_with("halt.") { return true }
-    if k.starts_with("unanswered.") { return true } // #1304: the thread view draws the "hasn't answered" notice from it (agents/unanswered.rs)
     if k.starts_with("task.budget.") { return true } // optional per-task / per-thread spend budget (agents/budget.rs; off by default)
     if k.starts_with("quota.stop.") { return true } // optional unattended usage-window stop threshold (agents/quota.rs; off by default)
     // setup (present/onboard.rs): the step reached, the skipped and seen lists, done, and the last checks of this machine (a few KB, replaced each time)
@@ -124,22 +123,30 @@ struct Inner {
     booting: Option<Vec<(u64, Vec<Value>)>>,
 }
 /// The policies behind one short lock. `before_commit` is the writer's call; `tick` and `read` are the ticker's and the viewers'.
-pub struct Policy { inner: Mutex<Inner>, poisoned: AtomicBool, passive: AtomicBool, no_outward: AtomicBool }
+/// A read-write lock: the windows' views (`with_state`, the whole sidebar of every desktop and phone window) only read, so they draw side by
+/// side and wait only for a commit, never for each other (Dec 2026: behind a mutex, four windows made each switch of Bub, a swarm or a thread
+/// wait 0.7 to 2 s, as every agent's event moved every window to ask for its view again).
+pub struct Policy { inner: RwLock<Inner>, poisoned: AtomicBool, passive: AtomicBool, no_outward: AtomicBool }
 impl Policy {
-    pub fn new() -> Policy { Policy { inner: Mutex::new(Inner { core: Core::new(), booting: Some(vec![]) }), poisoned: AtomicBool::new(false), passive: AtomicBool::new(std::env::var("BACKPLANE_PASSIVE").map_or(false, |v| v == "1")), no_outward: AtomicBool::new(false) } }
+    pub fn new() -> Policy { Policy { inner: RwLock::new(Inner { core: Core::new(), booting: Some(vec![]) }), poisoned: AtomicBool::new(false), passive: AtomicBool::new(std::env::var("BACKPLANE_PASSIVE").map_or(false, |v| v == "1")), no_outward: AtomicBool::new(false) } }
     /// Read-only presentation over the same committed state the policies use. The closure must do no IO.
     pub fn with_state<R>(&self, f: impl FnOnce(&State) -> R) -> Option<R> {
-        let g = self.lock();
+        let g = self.shared();
         if g.booting.is_some() { None } else { Some(f(&g.core.st)) }
     }
     /// The lock, even after a panic inside it: the copy may be half-folded then, so it is flagged and the host folds the log again
     /// (`take_poisoned`); until that finishes the policies decide nothing, and a later batch never panics on the poisoned lock.
-    fn lock(&self) -> MutexGuard<'_, Inner> {
-        self.inner.lock().unwrap_or_else(|p| {
+    fn lock(&self) -> RwLockWriteGuard<'_, Inner> {
+        self.inner.write().unwrap_or_else(|p| {
             self.poisoned.store(true, Ordering::SeqCst);
             self.inner.clear_poison(); // the flag, not the lock, remembers it from here
             let mut g = p.into_inner(); g.booting = Some(vec![]); g
         })
+    }
+    /// The lock for reading (views, the ticker, a provider line): readers hold it together. Poisoned (a writer panicked), the write side
+    /// flags it and starts the refold first, as `lock` does.
+    fn shared(&self) -> RwLockReadGuard<'_, Inner> {
+        match self.inner.read() { Ok(g) => g, Err(p) => { drop(p); drop(self.lock()); self.inner.read().unwrap_or_else(|p| p.into_inner()) } }
     }
     /// true once after the lock was found poisoned: the caller starts the fold of the log again
     /// The star nudge's count (STARN Star.accept) for one accepted human prompt (the caller's accepted-input boundary: turn.start, bots.say/post/tell from a
@@ -158,7 +165,7 @@ impl Policy {
     }
     /// star.offer: the offer while it is out and undecided (null otherwise, and while the log is folded)
     pub fn star_offer(&self, now_s: u64) -> Value {
-        let g = self.lock();
+        let g = self.shared();
         if g.booting.is_some() { Value::Null } else { super::star::offer(&g.core.st.get(super::star::KEY, ""), now_s) }
     }
     /// star.replay: the offer made again (Settings, Setup, Developer)
@@ -169,7 +176,7 @@ impl Policy {
         if g.booting.is_some() { vec![] } else { super::star::decide(&g.core.st.get(super::star::KEY, ""), token, action, now_s) }
     }
     /// whether the log has been folded: until then the policies decide nothing (and a batch is only remembered)
-    pub fn booted(&self) -> bool { self.lock().booting.is_none() }
+    pub fn booted(&self) -> bool { self.shared().booting.is_none() }
     pub fn take_poisoned(&self) -> bool { self.poisoned.swap(false, Ordering::SeqCst) }
     /// The batch about to be written: the batch plus what the policies derive from it. While the log is being folded the batch is
     /// remembered (and returned as it came); `finish_boot` derives for it afterwards.
@@ -244,16 +251,16 @@ impl Policy {
     pub fn summaries_to_ask(&self, asks: Vec<(String, String)>) -> Vec<(String, String)> { if self.passive() || self.no_outward.load(Ordering::SeqCst) { vec![] } else { asks } }
     pub fn tick(&self, now_s: u64) -> Vec<Value> {
         if self.passive() { return vec![] }
-        let g = self.lock();
+        let g = self.shared();
         if g.booting.is_some() { vec![] } else { g.core.tick(now_s) }
     }
     /// Watchdog.line for one provider line of a thread's agent: the events that move its liveness record (to be committed by the caller)
     pub fn line(&self, thread: &str, now_s: u64, o: &Value) -> Vec<Value> {
-        let g = self.lock();
+        let g = self.shared();
         if g.booting.is_some() { vec![] } else { watchdog::line(&g.core.st, now_s, thread, o) }
     }
     pub fn read(&self, thread: &str, now_s: u64) -> Vec<Value> {
-        let g = self.lock();
+        let g = self.shared();
         if g.booting.is_some() { vec![] } else { let mut v = autosettle::read(&g.core.st, thread, now_s); v.extend(crate::state::visible::look(&g.core.st, thread, now_s)); v.extend(crate::state::visible::visit(&g.core.st, thread, now_s)); v }
     }
 }
@@ -278,12 +285,11 @@ mod tests {
         assert!(lean_keeps("plan.routing"), "Settings › CAD draws the Plan before routing switch from it");
         assert!(lean_keeps("halt.t1.oom5-1"), "the thread view draws a halt card from it");
         assert!(lean_keeps("review.ro.t1"), "the thread view draws the review bar from it (#1305)");
-        assert!(lean_keeps("unanswered.t1"), "the thread view draws the hasn't-answered notice from it");
         for k in ["task.budget.default_usd", "task.budget.thread.t1", "task.budget.paused.t1"] { assert!(lean_keeps(k), "{k}: optional per-task budget setting and pause prompt"); }
         for k in ["quota.stop.five_hour_pct", "quota.stop.weekly_pct", "quota.stop.override.t1", "quota.stop.paused.t1"] { assert!(lean_keeps(k), "{k}: optional unattended usage-window stop setting and pause prompt"); }
         for k in ["voice.engine", "voice.model", "voice.device", "voice.e.kicad", "voice.l.jason"] { assert!(lean_keeps(k), "{k}: Settings, Voice shows it"); }
         for k in ["tok.dv.2026-11-19|grok", "tok.1b.dv.2026-11-19|pi"] { assert!(lean_keeps(k), "{k}: Settings › Accounts says what a provider without a usage reading ran today (provider_usage.rs)"); }
-        for k in ["tok.t.t1", "tok.1b.t.t1", "turn.last.t1", "turn.speed.t1", "turn.models.t1", "turn.live.t1", "tok.epoch", "tok.recount"] { assert!(lean_keeps(k), "{k}"); }
+        for k in ["tok.t.t1", "tok.1b.t.t1", "tok.1b.tm.t1", "turn.last.t1", "turn.speed.t1", "turn.models.t1", "turn.live.t1", "tok.epoch", "tok.recount"] { assert!(lean_keeps(k), "{k}"); }
         for k in ["onboard.step", "onboard.skipped", "onboard.seen", "onboard.done", "onboard.checks", "onboard.usage", "freecad.path"] { assert!(lean_keeps(k), "{k}: setup reads it, and without it every press forgets the last"); }
         for k in ["alwayson.choice", "alwayson.other"] { assert!(lean_keeps(k), "{k}: setup's always-on step reads it to know a choice was made"); }
         for k in ["ride.t1", "tok.basis.t1", "uber.op.u.m.1", "todos.base.t1", "session.t1.claude"] { assert!(!lean_keeps(k), "{k}"); }
@@ -432,7 +438,7 @@ mod tests {
     #[test] fn a_poisoned_lock_does_not_panic_the_next_batch_and_asks_for_a_resync() {
         let p = std::sync::Arc::new(booted());
         let q = p.clone();
-        let _ = std::thread::spawn(move || { let _g = q.inner.lock().unwrap(); panic!("a panic inside the policy"); }).join();
+        let _ = std::thread::spawn(move || { let _g = q.inner.write().unwrap(); panic!("a panic inside the policy"); }).join();
         let out = p.before_commit(3, vec![json!({"$":"TurnChanged","thread":"t1","state":"completed","_end":true,"at":9})]);
         assert_eq!(out.len(), 1, "the batch goes through as it came, with no records and no marker");
         assert!(out[0].get("_end").is_none(), "the marker is stripped even then");
