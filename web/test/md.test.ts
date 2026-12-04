@@ -279,4 +279,65 @@ describe("web md in-place copy", () => {
     const codes = findAll(frag, (el) => el.classList.contains("bp-code-inline"));
     expect(codes.map((c) => c.textContent)).toEqual(["site"]);
   });
+
+  test("does not linkify bare relative paths or relative markdown links when allowRelativePaths is false", () => {
+    makeFakeDom();
+    const opened: Array<{ href: string; project?: string }> = [];
+    const tok = "0123456789abcdef0123456789abcdef0123456789abcdef";
+    const absPath = "/home/user/proj/mech/case_top.stl";
+    const md = [
+      "Print mech/case_top.stl and `docs/PLACEMENT_GUIDE.md`",
+      "and [Guide](docs/PLACEMENT_GUIDE.md)",
+      `vs ${absPath}`,
+      "and ~/proj/docs/GUIDE.md",
+      `and [Draft](file:///home/user/proj/dist/EMAIL_DRAFT.md)`,
+      `and [Share](/s/${tok}/bundle.zip)`,
+      "and [Ref](backplane://file/p1/docs/GUIDE.md).",
+    ].join(" ");
+    const frag = renderMarkdown(md, {
+      allowRelativePaths: false,
+      files: [{ path: absPath, absPath, project: "p1" }],
+      onOpenLink: (href, project) => opened.push({ href, project }),
+    });
+
+    const plainPaths = findAll(frag, (el) => el.classList.contains("bp-md-path"));
+    expect(plainPaths.map((p) => p.textContent)).toEqual([absPath, "~/proj/docs/GUIDE.md"]);
+    expect(plainPaths[0].getAttribute("data-bp-project")).toBe("p1");
+
+    const fileLinks = findAll(frag, (el) => el.classList.contains("bp-md-file"));
+    expect(fileLinks.map((a) => a.getAttribute("data-bp-link"))).toEqual([
+      "/home/user/proj/dist/EMAIL_DRAFT.md",
+      "backplane://file/p1/docs/GUIDE.md",
+    ]);
+
+    const shareLinks = findAll(frag, (el) => el.classList.contains("bp-md-share"));
+    expect(shareLinks.length).toBe(1);
+
+    plainPaths[0].click();
+    expect(opened).toEqual([{ href: absPath, project: "p1" }]);
+  });
+
+  test("renders /s/ share inline images and invokes onOpenLink on click while rejecting unsafe image sources", () => {
+    makeFakeDom();
+    const opened: Array<{ href: string; project?: string }> = [];
+    const tok = "0123456789abcdef0123456789abcdef0123456789abcdef";
+    const share = `/s/${tok}/chart.png`;
+    const frag = renderMarkdown(
+      `![chart](${share}?inline=1) ![bad-short](/s/short/a.png) ![ext](https://evil.example/leak.png) ![bad](javascript:alert(1))`,
+      { onOpenLink: (href, project) => opened.push({ href, project }) }
+    );
+    const imgs = findAll(frag, (el) => el.tagName === "IMG");
+    expect(imgs.length).toBe(1);
+    expect(imgs[0].classList.contains("bp-md-img")).toBe(true);
+    expect(imgs[0].classList.contains("bp-md-img-share")).toBe(true);
+    expect((imgs[0] as any).src).toBe(share);
+    expect((imgs[0] as any).alt).toBe("chart");
+    expect(imgs[0].getAttribute("data-bp-share")).toBe(share);
+
+    const badCodes = findAll(frag, (el) => el.classList.contains("bp-code-inline"));
+    expect(badCodes.length).toBe(3);
+
+    imgs[0].click();
+    expect(opened).toEqual([{ href: share, project: undefined }]);
+  });
 });

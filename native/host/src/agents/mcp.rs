@@ -51,7 +51,7 @@ pub fn altium_schdoc_lint(spec: &Value) -> Option<Value> {
     None
 }
 pub const TOOLS_JSON: &str = include_str!("../../../../test/agents/fixtures/mcp-tools.json");
-pub const IMPLEMENTED: &[&str] = &["orchestrator_capabilities", "review_comment", "review_comments", "work_run", "work_watch", "work_list", "work_cancel", "work_unwatch", "lock_acquire", "lock_release", "lock_cancel", "lock_list", "account_list", "thread_launch", "machine_list", "delegate_task", "task_status", "task_cancel", "thread_list", "thread_read", "thread_send", "thread_reply", "thread_update", "thread_wait", "thread_interrupt", "thread_settle", "viewer_show", "viewer_render", "permission_prompt", "ask_user", "kicad_ipc", "kicad_edit", "kicad_ipc_status", "kicad_select", "kicad_bring_back", "altium_status", "altium_script", "altium_write", "terminal_open", "terminal_read", "terminal_send", "terminal_close", "preview_open", "preview_navigate", "preview_snapshot", "preview_click", "preview_type", "preview_press", "preview_scroll", "preview_evaluate", "preview_wait_for", "preview_resize", "preview_status", "secret_request", "secret_list", "secret_run", "settings_inspect", "settings_propose"];
+pub const IMPLEMENTED: &[&str] = &["orchestrator_capabilities", "model_list", "review_comment", "review_comments", "work_run", "work_watch", "work_list", "work_cancel", "work_unwatch", "lock_acquire", "lock_release", "lock_cancel", "lock_list", "account_list", "thread_launch", "machine_list", "delegate_task", "task_status", "task_cancel", "thread_list", "thread_read", "thread_send", "thread_reply", "thread_update", "thread_wait", "thread_interrupt", "thread_settle", "viewer_show", "viewer_render", "permission_prompt", "ask_user", "kicad_ipc", "kicad_edit", "kicad_ipc_status", "kicad_select", "kicad_bring_back", "altium_status", "altium_script", "altium_write", "terminal_open", "terminal_read", "terminal_send", "terminal_close", "preview_open", "preview_navigate", "preview_snapshot", "preview_click", "preview_type", "preview_press", "preview_scroll", "preview_evaluate", "preview_wait_for", "preview_resize", "preview_status", "secret_request", "secret_list", "secret_run", "settings_inspect", "settings_propose"];
 const MAX_BODY: usize = 4 << 20;
 const MAX_CONNS: usize = 256;
 const MAX_PARKED_PER_THREAD: usize = 16;
@@ -248,7 +248,21 @@ impl Mcp {
                 // behind a tool search, a request of its own before the first edit)
                 if ag.has_design(thread).await { always_load(&mut tools, "kicad_edit"); always_load(&mut tools, "viewer_render");
                     // and `kicad_sim` (kicad/ksim.rs) where the KiCad runtime simulates
-                    if crate::files::kicad::ksim_tool::available(&ag).await { tools.push(crate::files::kicad::ksim_tool::def()) } }
+                    if crate::files::kicad::ksim_tool::available(&ag).await { tools.push(crate::files::kicad::ksim_tool::def()) }
+                    // dynamically advertise tscircuit autorouter on `kicad_edit` only when installed and not disabled
+                    let ar_setting = ag.hub.setting("kicad.autorouter").await.unwrap_or_else(|| "builtin".into());
+                    if ar_setting != "off" && crate::files::kicad::tscircuit::is_available().await {
+                        if let Some(ke) = tools.iter_mut().find(|t| sv(t, "name") == "kicad_edit") {
+                            let note = if ar_setting == "tscircuit" {
+                                " External tscircuit autorouter is active (default for multi-net `route` ops; pass `\"engine\": \"builtin\"` to override)."
+                            } else {
+                                " External tscircuit autorouter is installed: pass `\"engine\": \"tscircuit\"` on a `route` op for dense multi-net boards."
+                            };
+                            if let Some(d) = ke.get("description").and_then(Value::as_str).map(|s| format!("{s}{note}")) {
+                                ke["description"] = json!(d);
+                            }
+                        }
+                    } }
                 // SolidCraft's tools (agents/solidcad.rs): all of them where the project has something mechanical (or nothing yet), else the two entry tools
                 if let Some(cad) = super::solidcad::get() { cad.filter(thread, &mut tools).await }
                 Some(result(&id, json!({"tools":tools}))) }
@@ -273,7 +287,7 @@ impl Mcp {
 
     async fn call(&self, ag: &Arc<Agents>, thread: &str, gen: &str, id: &Value, p: &Value, sock: &mut TcpStream) -> Option<Value> {
         let name = sv(p, "name"); let a = p.get("arguments").cloned().unwrap_or(Value::Null);
-        const READS: [&str; 6] = ["account_list", "orchestrator_capabilities", "thread_list", "thread_read", "thread_wait", "thread_wait_now"];
+        const READS: [&str; 7] = ["account_list", "orchestrator_capabilities", "model_list", "thread_list", "thread_read", "thread_wait", "thread_wait_now"];
         if !gen.is_empty() && ag.gen_of(thread).map_or(true, |g| g != gen) && !READS.contains(&name) { // Gen.refused
             return Some(result(id, content(false, &json!({"error":"stale process: this agent process is no longer the thread's, so it may read but not change anything"})))) }
         // Rules.gate: an enforced standing rule refuses the call (an error result; for the permission prompt, a deny) unless the person's latest message says its word
@@ -296,6 +310,8 @@ impl Mcp {
         let (ok, body) = match name {
             "machine_list" => ag.tool_machines(thread).await,
             "orchestrator_capabilities" => ag.tool_caps(thread).await,
+            // the exact model ids and efforts per agent, so a loose name ("sol6.2medium") is never passed on as a model (settings/model_find.rs)
+            "model_list" => (true, crate::settings::model_find::listing(&crate::settings::models::info_value(), sv(&a, "provider"), sv(&a, "query"))),
             "thread_list" => ag.tool_list(thread).await,
             "thread_read" => ag.tool_read(thread, &a).await,
             "review_comment" => ag.tool_review_comment(thread, &a).await,
@@ -375,7 +391,16 @@ impl Mcp {
                     }
                 }
             }
-            "kicad_ipc_status" => match crate::files::kicad::ipc::kicad_ipc_status_in(&ag.hub, Some(thread), &crate::files::kicad::canonical::route(sv(&a, "path"))).await { Ok(v) => (true, v), Err(e) => fail(&e) },
+            "kicad_ipc_status" => match crate::files::kicad::ipc::kicad_ipc_status_in(&ag.hub, Some(thread), &crate::files::kicad::canonical::route(sv(&a, "path"))).await {
+                Ok(mut v) => {
+                    if let Some(o) = v.as_object_mut() {
+                        let ar_setting = ag.hub.setting("kicad.autorouter").await.unwrap_or_else(|| "builtin".into());
+                        o.insert("autorouter".into(), crate::files::kicad::tscircuit::status_json(&ar_setting).await);
+                    }
+                    (true, v)
+                }
+                Err(e) => fail(&e),
+            },
             "kicad_export10" => crate::files::export10::mcp(&ag.hub, &crate::files::kicad::canonical::route(sv(&a, "path")), a.get("force").and_then(Value::as_bool).unwrap_or(false)).await,
             "settings_inspect" => crate::settings::proposal::tool_inspect(&ag.hub, &ag.host.models).await,
             "settings_propose" => { let now = now_s(); let id = hub_id("settings", now, ag.seq_n()); crate::settings::proposal::tool_propose(ag, thread, &ag.host.models, &a, now, &id).await }
@@ -516,6 +541,9 @@ mod tests {
         let desc = sv(ke, "description");
         assert!(desc.contains("load and follow the matching KiStack skill") && desc.contains("kistack:kicad-schematic"), "{desc}");
         assert!(!desc.contains("do not read or render the sheet to find room or to check the result"), "{desc}");
+        for op in ["reload_library", "import_netlist", "page_settings", "title_block", "place_footprint", "revert", "close"] {
+            assert!(desc.contains(op), "kicad_edit description should document `{op}`");
+        }
     }
     #[test] fn altium_schdoc_lint_flags_wall_of_labels_and_stays_quiet_when_wired() {
         let wall = json!({

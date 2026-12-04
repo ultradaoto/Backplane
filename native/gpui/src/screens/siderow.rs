@@ -28,11 +28,33 @@ pub fn dot_of(status: &str, state: &str) -> Dot {
     }
 }
 
-/// The 6 px dot of a row.
+/// The colour token of a row's glyph: its tone's (the hub's `tone`: asks red, works blue, waits amber, finished green), else its dot's.
+pub fn glyph_token(t: &Value) -> &'static str {
+    match t["tone"].as_str().unwrap_or("") { "bad" => "bad", "run" => "accent", "wait" => "waiting", "ok" => "ok",
+        _ => if t["status"] == "snoozed" { "dim" } else { dot_of(t["status"].as_str().unwrap_or(""), t["state"].as_str().unwrap_or("")).token } }
+}
+/// The width of a row's glyph slot (its icon is 12 px), so every row's title starts on one edge.
+pub const GLYPH: f32 = 14.;
+/// The size of a project badge on Focus rows (larger than the 14 px project-tree mark so projects read at a glance).
+pub const FOCUS_BADGE: f32 = 18.;
+/// Whether a thread row carries its project's badge (`icon` or `css`: sent on Focus rows).
+pub fn has_project_badge(t: &Value) -> bool { !string(t, "icon").is_empty() || !string(t, "css").is_empty() }
+/// A row's leading mark: on Focus rows, the project's own larger badge (or chat icon for project-free Chats); elsewhere, its status glyph or 6 px dot.
 pub fn dot(light: bool, t: &Value) -> AnyElement {
+    if has_project_badge(t) {
+        return div().w(px(20.)).flex_shrink_0().flex().items_center().justify_center().child(super::badge::mark_sized(light, t, FOCUS_BADGE)).into_any_element()
+    }
+    if t["chat"] == true {
+        return div().w(px(20.)).flex_shrink_0().flex().items_center().justify_center().child(crate::art::icon("message-square", 15., theme::color(light, "dim"))).into_any_element()
+    }
+    let g = t["glyph"].as_str().unwrap_or("");
+    let g = if g.is_empty() && t["status"] == "snoozed" { "clock" } else { g };
+    if !g.is_empty() {
+        return div().w(px(GLYPH)).flex_shrink_0().flex().items_center().justify_center().child(crate::art::icon(super::badge::glyph_name(g), 12., theme::color(light, glyph_token(t)))).into_any_element()
+    }
     let k = dot_of(t["status"].as_str().unwrap_or(""), t["state"].as_str().unwrap_or(""));
     let col = theme::color(light, k.token);
-    div().size(px(6.)).flex_shrink_0().when(k.round, |d| d.rounded_full()).when(k.hollow, |d| d.border_1().border_color(col)).when(!k.hollow, |d| d.bg(col)).into_any_element()
+    div().w(px(GLYPH)).flex_shrink_0().flex().justify_center().child(div().size(px(6.)).when(k.round, |d| d.rounded_full()).when(k.hollow, |d| d.border_1().border_color(col)).when(!k.hollow, |d| d.bg(col))).into_any_element()
 }
 
 /// Whether the hub's open rename is this row's (`qid`, the row's qualified id) of this kind ("thread" or "project").
@@ -50,8 +72,8 @@ pub fn rename_in_sidebar(data: &Value, sidebar_open: bool) -> bool {
     let r = &data["renaming"];
     if !r.is_object() || !sidebar_open { return false }
     let id = string(r, "id"); let raw = id.rsplit('|').next().unwrap_or("").to_string();
-    // the hub's sections draw a thread's title box in its row, never a project's or a group's (those take the bar)
-    if crate::screens::sections::on(data) { return string(r, "kind") == "thread" && walk(&data["sections"], &raw) }
+    // the hub's sections draw a thread's or task folder's title box in its row, never a project's or a group's (those take the bar)
+    if crate::screens::sections::on(data) { return matches!(string(r, "kind").as_str(), "thread" | "folder") && walk(&data["sections"], &raw) }
     fn walk(v: &Value, raw: &str) -> bool {
         match v {
             Value::Object(m) => m.get("id").and_then(Value::as_str).map_or(false, |id| id.rsplit('|').next() == Some(raw) && m.contains_key("title")) || m.values().any(|x| walk(x, raw)),
@@ -103,7 +125,9 @@ pub fn bar(cx: &mut Context<Backplane>, light: bool, fields: &HashMap<String, Fi
 
 /// The height of the sidebar's fold row (the fold chevron, the search box, Add project), and of the folded strip's unfold row, so the chevron
 /// sits on the same spot folded and unfolded (0.14 style.css .side-fold / .side-strip).
-pub const FOLD_ROW: f32 = 46.;
+pub const FOLD_ROW: f32 = 34.;
+/// The sidebar's first row: the fold chevron, the machine's name (the hub picker) and New chat, Add project; the folded strip's unfold row is as tall.
+pub const HOST_ROW: f32 = 30.;
 /// The project badges the folded strip shows: (raw project id, title, the project) in the sidebar's order.
 /// The press a row's pin makes: Unpin on a pinned row, Pin on the others (the hub's `row-pin` / `row-unpin`, the context menu's too).
 pub fn pin_press(t: &Value) -> (&'static str, String) { (if t["pinned"].as_bool().unwrap_or(false) { "row-unpin" } else { "row-pin" }, t["id"].as_str().unwrap_or("").to_string()) }
@@ -132,15 +156,150 @@ pub fn pill(light: bool, t: &Value) -> Option<Pill> {
     let token = pill_token(t["tone"].as_str().unwrap_or(""));
     Some(Pill { filled: t["word"] == "needs", text, token, light })
 }
+/// The lines an Inbox row has under its title and its label line: the hub's `detail` (what it asks, the step it is on, what it did) and `next`
+/// (the decision it leaves the person). Present/home.rs writes them; a row with neither is the two lines it was.
+pub fn inbox_extra(t: &Value) -> usize { ["detail", "next"].iter().filter(|k| !string(t, k).trim().is_empty()).count() }
+/// An Inbox row's height at scale 1: title and label line with room above and below (42), and 16 for each line of `inbox_extra`.
+pub fn inbox_height(t: &Value) -> f32 { 42. + 16. * inbox_extra(t) as f32 }
+/// How the hub's `checks` word reads on a row: its mark and colour token ("passed": a tick in the ok colour, "failed": a cross in the bad one).
+pub fn checks_mark(word: &str) -> Option<(&'static str, &'static str)> { match word { "passed" => Some(("\u{2713}", "ok")), "failed" => Some(("\u{d7}", "bad")), _ => None } }
+/// What a row's label line says after its project: the pull requests and commits it names (`refs`), each opening its link
+/// in the browser when it has one (a press on one does not select the row).
+pub fn inbox_facts(light: bool, t: &Value, id: &str) -> Vec<AnyElement> {
+    let mut out = vec![];
+    for (i, r) in t["refs"].as_array().into_iter().flatten().take(3).enumerate() {
+        let (label, url) = (string(r, "label"), string(r, "url")); if label.is_empty() { continue }
+        let chip = div().id(SharedString::from(format!("ref-{id}-{i}"))).flex_shrink_0().text_size(crate::scale::tpx(11.)).text_color(theme::color(light, "dim")).child(label);
+        out.push(if url.is_empty() { chip.into_any_element() } else {
+            let (accent, u) = (theme::color(light, "accent"), url.clone());
+            chip.cursor_pointer().hover(move |s| s.text_color(accent)).tooltip(crate::keys::tip_raw(&url, "", light))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()).on_click(move |_, _, cx| { cx.open_url(&u); cx.stop_propagation(); }).into_any_element() });
+    }
+    out
+}
+/// The lines of `inbox_extra`: the detail in the dim colour, then "Next: …" with its word in the accent colour. One line each, cut with an ellipsis.
+pub fn inbox_lines(light: bool, t: &Value) -> Vec<AnyElement> {
+    let line = || div().w_full().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().text_size(crate::scale::tpx(11.)).line_height(crate::scale::tpx(16.));
+    let (detail, next) = (string(t, "detail"), string(t, "next"));
+    let mut out = vec![];
+    if !detail.trim().is_empty() { out.push(line().text_color(theme::color(light, "dim")).child(crate::streamer::shown(&detail)).into_any_element()); }
+    if !next.trim().is_empty() { out.push(line().flex().gap(px(4.)).text_color(theme::color(light, "text"))
+        .child(div().flex_shrink_0().text_color(theme::color(light, "accent")).child(format!("{}:", crate::i18n::t("gpui.f.next"))))
+        .child(div().min_w_0().overflow_hidden().text_ellipsis().child(crate::streamer::shown(&next))).into_any_element()); }
+    out
+}
+/// An agenda row's status as a label and its colour token: a task's doing, blocked or to do, a reminder that is due. None for a reminder still to come.
+pub fn agenda_label(kind: &str, status: &str) -> Option<(&'static str, &'static str)> {
+    match (kind, status) { ("task", "doing") => Some(("inbox.task.doing", "accent")), ("task", "blocked") => Some(("inbox.task.blocked", "bad")), ("task", _) => Some(("inbox.task.todo", "dim")),
+        ("reminder", "due") => Some(("inbox.reminder.due", "waiting")), _ => None }
+}
+/// A row of Reminders & tasks (the hub's `agenda` section: present/home.rs): a bell for a reminder, a tick for a task, its title, then its label,
+/// when it is due and the project or bot it belongs to. A reminder opens its bot's thread (`nav`); a task opens nothing.
+pub fn agenda_row(cx: &mut Context<Backplane>, light: bool, r: &Value) -> AnyElement {
+    let c = |n: &str| theme::color(light, n);
+    let (id, kind, nav) = (string(r, "id"), string(r, "kind"), string(r, "nav"));
+    let place = { let p = string(r, "project"); if p.is_empty() { string(r, "owner") } else { crate::streamer::project_shown(&p) } };
+    let label = agenda_label(&kind, &string(r, "status"));
+    let row = div().id(SharedString::from(format!("agenda-{id}"))).flex().items_center().gap_2().pl(px(super::sidetabs::GUTTER - 4.)).pr(px(super::sidetabs::GUTTER)).h(crate::scale::tpx(38.))
+        .child(div().flex_shrink_0().w(px(14.)).flex().justify_center().child(crate::art::icon(if kind == "reminder" { "bell" } else { "check" }, 12., c("dim"))))
+        .child(div().flex_1().min_w_0().flex().flex_col().justify_center().gap(px(1.))
+            .child(div().w_full().overflow_hidden().whitespace_nowrap().text_ellipsis().line_height(crate::scale::tpx(18.)).child(crate::streamer::shown(&string(r, "title"))))
+            .child(div().flex().items_center().gap(px(6.)).min_w_0().overflow_hidden().whitespace_nowrap().text_size(crate::scale::tpx(11.)).line_height(crate::scale::tpx(16.)).text_color(c("faint"))
+                .children(label.map(|(key, token)| div().flex_shrink_0().text_color(c(token)).child(crate::i18n::t(key))))
+                .children(Some(string(r, "when")).filter(|w| !w.is_empty()).map(|w| div().flex_shrink_0().text_color(c("dim")).child(w)))
+                .children((!place.is_empty()).then(|| div().min_w_0().overflow_hidden().text_ellipsis().child(place)))));
+    if nav.is_empty() { return row.into_any_element() }
+    row.cursor_pointer().hover(move |s| s.bg(theme::color(light, "raise"))).on_click(cx.listener(move |this, _, window, cx| this.select(nav.clone(), window, cx))).into_any_element()
+}
+/// A one-line thread row of the sections' lists (Running at rest, a snoozed thread in Waiting): its dot in the gutter, then its title on the
+/// same left edge as every two-line row's, its project (faint) and its age; under the pointer its actions lie over the row's end. A press
+/// opens the thread, a right press its menu.
+/// Whether a one-line row has room for its project after its whole title, in a sidebar `side` px wide: the title is never cut to make room
+/// for the project, and a project is named whole or (a long one) cut in a column of its own, never as a lone ellipsis. Pure; widths are
+/// the mono face's at scale 1 (13 px title, 11 px project).
+pub fn project_fits(title: &str, sub: &str, side: f32) -> bool {
+    let room = side - 2. * super::sidetabs::GUTTER - 14. - 36. - 16.; // the gutters, the dot and its gap, the age, the gaps
+    let (t, s) = (title.chars().count() as f32 * 7.8, (sub.trim().chars().count().min(9)) as f32 * 6.6);
+    !sub.trim().is_empty() && t + s <= room
+}
+pub fn compact_row(cx: &mut Context<Backplane>, light: bool, t: &Value, sub: &str, selected: bool, ctl: &mut Vec<crate::script::CtlEntry>) -> AnyElement {
+    let sub = if project_fits(&string(t, "title"), sub, t["sideWidth"].as_f64().unwrap_or(264.) as f32) { sub } else { "" };
+    let c = |n: &str| theme::color(light, n);
+    let id = string(t, "id"); let raw = id.rsplit('|').next().unwrap_or("").to_string();
+    let off = t["off"] == true;
+    if !off { ctl.push(crate::script::CtlEntry { id: format!("thread:{raw}"), label: string(t, "title"), ctl: crate::script::Ctl::Select(id.clone()) }); }
+    let group = SharedString::from(format!("row-in-{id}"));
+    let raise = c("raise");
+    crate::ui::with_rect(div().id(SharedString::from(format!("thread-in-{id}"))), { let r = raw.clone(); move || format!("thread:{r}") })
+        .group(group.clone()).relative().flex().items_center().gap(px(8.)).pl(px(super::sidetabs::GUTTER - 2.)).pr(px(super::sidetabs::GUTTER)).h(crate::scale::tpx(super::sidetabs::ROW)).when(off, |d| d.opacity(0.55))
+        .border_l_2().border_color(if selected { c("accent") } else { transparent_black().into() }).when(selected, |d| d.bg(raise)).cursor_pointer().hover(move |s| s.bg(raise))
+        .when(!off, |d| d.on_mouse_down(MouseButton::Left, cx.listener({ let sid = id.clone(); move |this, _, window, cx| this.select(sid.clone(), window, cx) })))
+        .on_mouse_down(MouseButton::Right, { let row = t.clone(); cx.listener(move |this, e: &MouseDownEvent, _, cx| { let items = crate::screens::ctxmenu::thread_items(&row, ""); this.ctx_open(e.position, items, cx); }) })
+        .child(dot(light, t))
+        // the title has the row; its project is a short column at its end (whole or cut at the column, never mid-row), then its age
+        // the title has the row: its project takes only the room the title leaves (a column of 64 at most, cut at its end, gone before the
+        // title loses a letter to it), then its age. Under the pointer the project and the age give their place whole to the row's actions
+        .child(div().flex_shrink().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(string(t, "title")))
+        .child(div().flex_1().min_w_0().flex().justify_end().group_hover(group.clone(), |s| s.min_w(px(40.)))
+            .children((!sub.trim().is_empty()).then(|| {
+                let proj_id = string(t, "projectId");
+                let accent = c("accent");
+                div().id(SharedString::from(format!("cproj-{id}"))).group_hover(group.clone(), |s| s.invisible()).min_w_0().max_w(crate::scale::tpx(76.)).overflow_hidden().whitespace_nowrap().text_ellipsis().text_size(crate::scale::tpx(11.)).text_color(c("dim"))
+                    .when(!proj_id.is_empty(), |d| d.cursor_pointer().hover(move |s| s.text_color(accent).underline())
+                        .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| { cx.stop_propagation(); this.open_project(proj_id.clone(), cx); })))
+                    .child(sub.trim().to_string())
+            })))
+        .children(crate::screens::badge::machine_mark(light, &t["mark"], false, &id))
+        .child(div().flex_shrink_0().group_hover(group.clone(), |s| s.invisible()).text_size(crate::scale::tpx(11.)).text_color(c("faint")).child(crate::i18n::trs(&string(t, "ago"))))
+        .child(actions_of(cx, light, t, group.clone(), &hover_actions(t)).absolute().right(px(8.)).top_0().bottom_0().pl(px(4.)).pr(px(2.)).group_hover(group, move |s| s.bg(raise)))
+        .into_any_element()
+}
+/// The faint point between two facts of a row's second line ("Approve · ecc83-preamp · 22m").
+pub fn sep(light: bool) -> Div { div().flex_shrink_0().text_color(theme::color(light, "faint")).child("\u{b7}") }
+/// A wait that is due, in Needs you (the hub's row of `kind` "wait": present/sections.rs `wait_due_row`): the project's name, then what it
+/// waited on as its label, how long, and the question; its answers (`actions`: Resume, +3 days) are small buttons under the pointer (three
+/// filled buttons at rest were the loudest thing in a calm list). A press on the row opens the project's page.
+pub fn wait_due_row(cx: &mut Context<Backplane>, light: bool, t: &Value, ctl: &mut Vec<crate::script::CtlEntry>) -> AnyElement {
+    let c = |n: &str| theme::color(light, n);
+    let (id, page) = (string(t, "id"), string(t, "page"));
+    let pid = page.rsplit('|').next().unwrap_or("").to_string();
+    // its answers (Resume, +3 days), plain words at the end of its second line: the first in the accent, the others dim
+    let mut buttons = div().flex_shrink_0().flex().items_center().gap(px(2.));
+    for (i, a) in t["actions"].as_array().into_iter().flatten().enumerate() {
+        let (label, action, value) = (string(a, "label"), string(a, "action"), string(a, "value"));
+        ctl.push(crate::script::CtlEntry { id: format!("wait-act:{pid}:{i}"), label: label.clone(), ctl: crate::script::Ctl::Node(action.clone(), value.clone()) });
+        buttons = buttons.child(crate::ui::with_rect(div().id(SharedString::from(format!("wait-act-{id}-{i}"))), { let p = pid.clone(); move || format!("wait-act:{p}:{i}") })
+            .px(px(4.)).h(px(16.)).flex().items_center().text_size(crate::scale::tpx(11.)).text_color(c(if i == 0 { "accent" } else { "dim" })).cursor_pointer()
+            .hover(move |s| s.bg(theme::color(light, "line")).text_color(theme::color(light, "text")))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(move |this, _, _, cx| { cx.stop_propagation(); this.go(&action, value.clone(), cx); }))
+            .child(crate::i18n::trs(&label)));
+    }
+    crate::ui::with_rect(div().id(SharedString::from(format!("wait-{id}"))), { let p = pid.clone(); move || format!("wait:{p}") })
+        .flex().items_center().pl(px(super::sidetabs::GUTTER - 2.)).pr(px(super::sidetabs::GUTTER - 4.)).h(crate::scale::tpx(38.)).border_l_2().border_color(transparent_black()).cursor_pointer().hover(move |s| s.bg(theme::color(light, "raise")))
+        .on_click(cx.listener(move |this, _, _, cx| this.open_project(pid.clone(), cx)))
+        .gap(px(8.)).child(div().w(px(20.)).flex_shrink_0().flex().items_center().justify_center().child(if has_project_badge(t) { super::badge::mark_sized(light, t, FOCUS_BADGE) } else { crate::art::icon("clock", 14., c(WAIT)) }))
+        .child(div().flex_1().min_w_0().flex().flex_col().justify_center().gap(px(1.))
+            .child(div().w_full().flex().items_center().gap_2().pr(px(4.)).line_height(crate::scale::tpx(18.))
+                .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().font_weight(FontWeight::SEMIBOLD).child(crate::streamer::project_shown(&string(t, "title"))))
+                .child(div().flex_shrink_0().text_size(crate::scale::tpx(11.)).text_color(c("faint")).child(crate::i18n::trs(&string(t, "ago")))))
+            .child(div().flex().items_center().gap(px(6.)).min_w_0().overflow_hidden().whitespace_nowrap().text_size(crate::scale::tpx(11.)).line_height(crate::scale::tpx(16.)).text_color(c("faint"))
+                .child(div().flex_shrink_0().text_color(c(WAIT)).child(crate::i18n::trs(&string(t, "label"))))
+                .child(sep(light))
+                .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().text_color(c("dim")).child(crate::i18n::trs(&string(t, "detail"))))
+                .child(buttons)))
+        .into_any_element()
+}
+/// The colour token of what waits on the world (Fab, Parts, Print, Bench, Review): amber, apart from the red of what asks and failed.
+pub const WAIT: &str = "warn";
 /// The colour token of a label's tone.
 pub fn pill_token(tone: &str) -> &'static str { match tone { "bad" => "bad", "run" => "accent", "wait" => "waiting", "ok" => "ok", _ => "dim" } }
 pub trait PillEl { fn clone_el(&self) -> Option<AnyElement>; }
 impl PillEl for Option<Pill> {
     fn clone_el(&self) -> Option<AnyElement> {
         let p = self.as_ref()?; let col = theme::color(p.light, p.token);
-        Some(div().flex_shrink_0().h(px(15.)).px(px(4.)).flex().items_center().text_size(crate::scale::tpx(10.)).line_height(px(13.)).border_1().border_color(col)
-            .when(p.filled, |d| d.bg(col).text_color(theme::color(p.light, "bg"))).when(!p.filled, |d| d.text_color(col))
-            .child(crate::i18n::trs(&p.text)).into_any_element())
+        // a plain word in its tone's colour, no box: the dot before it (the row's glyph) and this word say the row's state
+        Some(div().flex_shrink_0().text_size(crate::scale::tpx(11.)).text_color(col).child(crate::i18n::trs(&p.text)).into_any_element())
     }
 }
 /// Snooze, under the pointer: a clock that opens the hub's spans (`snooze`: 1 hour, Tomorrow, 1 week); on a snoozed row (`wake`) it wakes it in
@@ -242,9 +401,8 @@ impl Backplane {
     pub(crate) fn side_strip(&self, cx: &mut Context<Self>, light: bool) -> Vec<AnyElement> {
         let c = |n: &str| theme::color(light, n);
         let mut out = vec![
-            // the hub picker's row, empty and as tall as it (hubpick.rs: its ROW_H - 1 row and the rule under it): the unfold chevron lands on the fold chevron's height
-            div().flex_shrink_0().h(crate::scale::tpx(super::head::ROW_H)).border_b_1().border_color(c("rule")).into_any_element(),
-            div().h(crate::scale::tpx(FOLD_ROW)).px_2().flex().items_center().child(crate::ui::with_rect(div().id("unfold-sidebar"), || /* i18n-ok: a control id */ "ui:Unfold sidebar".to_string()).cursor_pointer()
+            // as tall as the open sidebar's first row (hubpick.rs), so the unfold chevron lands where the fold chevron is
+            div().h(crate::scale::tpx(HOST_ROW)).px_2().flex().items_center().child(crate::ui::with_rect(div().id("unfold-sidebar"), || /* i18n-ok: a control id */ "ui:Unfold sidebar".to_string()).cursor_pointer()
                 .tooltip(crate::keys::tip(&crate::i18n::trs("Unfold the sidebar"), &crate::keys::hint(&self.local, "sidebar"), light)).child(crate::ui::ic(light, "chevron-right", 16., "dim"))
                 .on_click(cx.listener(|this, _, _, cx| this.side_flip(cx)))).into_any_element(),
         ];
@@ -260,7 +418,24 @@ impl Backplane {
 
 #[cfg(test)]
 mod tests {
+    #[test] fn an_inbox_row_grows_a_line_for_its_detail_and_one_for_what_is_next() {
+        use serde_json::json;
+        assert_eq!(super::inbox_height(&json!({"title":"t"})), 42., "a row the hub says nothing more about is the two lines it was");
+        assert_eq!(super::inbox_height(&json!({"detail":"Running the tests (2/3)","next":""})), 58.);
+        assert_eq!(super::inbox_height(&json!({"detail":"Landed the fix","next":"Port it to the phones?"})), 74.);
+        assert_eq!(super::inbox_extra(&json!({"detail":"  ","next":null})), 0);
+        assert_eq!(super::agenda_label("task", "blocked"), Some(("inbox.task.blocked", "bad")));
+        assert_eq!(super::agenda_label("task", "todo"), Some(("inbox.task.todo", "dim")));
+        assert_eq!((super::agenda_label("reminder", "due"), super::agenda_label("reminder", "")), (Some(("inbox.reminder.due", "waiting")), None));
+        assert_eq!((super::checks_mark("passed"), super::checks_mark("failed"), super::checks_mark("")), (Some(("\u{2713}", "ok")), Some(("\u{d7}", "bad")), None));
+    }
     use super::*; use core::prelude::v1::test; use serde_json::json;
+    #[test] fn a_one_line_rows_project_is_named_only_when_the_whole_title_leaves_it_room() {
+        assert!(project_fits("Fix the registry", "hub", 264.));
+        assert!(!project_fits("Watch the nightly symbol check", "kicad-skills", 264.), "the title is not cut for its project");
+        assert!(project_fits("Watch the nightly symbol check", "kicad-skills", 420.), "a wider sidebar has the room");
+        assert!(!project_fits("Short", "  ", 264.));
+    }
     #[test] fn a_rows_pin_unpins_a_pinned_thread_and_pins_the_others() {
         assert_eq!(pin_press(&serde_json::json!({"id":"http://h:1|t7","pinned":true})), ("row-unpin", "http://h:1|t7".to_string()));
         assert_eq!(pin_press(&serde_json::json!({"id":"t1"})), ("row-pin", "t1".to_string()));
