@@ -145,6 +145,7 @@ pub fn plan(path: &str, opts: &Value, exists: bool, pros: &[String]) -> Result<V
         _ => return Err("create makes a schematic (.kicad_sch) or a board (.kicad_pcb): path must end in one of those".into()) };
     if stem.is_empty() || stem.starts_with('.') { return Err("the new file needs a name before its extension".into()) }
     let name = format!("{stem}.{ext}");
+    crate::files::ops::check_windows_reserved(&name)?;
     if exists { return Err(format!("{name} already exists, and create never overwrites or empties a file: nothing was changed. To edit it, send the call without create; for a new design choose a name that is free")) }
     if !opts.is_boolean() && !opts.is_object() { return Err("create is true, or the new file's settings: {paper, portrait, title, date, rev, company, comments} and for a board {layers, thickness, size, at}".into()) }
     let known: &[&str] = if board { &["paper", "portrait", "title", "date", "rev", "company", "comments", "layers", "thickness", "size", "at"] } else { &["paper", "portrait", "title", "date", "rev", "company", "comments"] };
@@ -252,8 +253,9 @@ mod tests {
         // a second schematic in a project's folder is a sheet of it: the way is said, nothing planned
         let e = plan("/p/boards/main/power.kicad_sch", &json!(true), false, &["main".into()]).unwrap_err(); assert!(e.contains("sheet symbol") && e.contains("/p/boards/main/main.kicad_sch") && e.contains("Nothing was created"), "{e}");
         assert!(plan("/p/boards/main/other.kicad_pcb", &json!(true), false, &["main".into()]).unwrap_err().contains("main.kicad_pcb"));
-        for (path, opts) in [("/p/x.kicad_pro", json!(true)), ("/p/x.txt", json!(true)), ("/p/.kicad_sch", json!(true)), ("/p/x.kicad_sch", json!("yes")), ("/p/x.kicad_sch", json!({"layers": 4})), ("/p/x.kicad_pcb", json!({"colour": 1})), ("/p/x.kicad_sch", json!({"paper": "Z"}))] {
+        for (path, opts) in [("/p/x.kicad_pro", json!(true)), ("/p/x.txt", json!(true)), ("/p/.kicad_sch", json!(true)), ("/p/aux.kicad_sch", json!(true)), ("/p/CON.kicad_pcb", json!(true)), ("/p/com1.kicad_sch", json!(true)), ("/p/x.kicad_sch", json!("yes")), ("/p/x.kicad_sch", json!({"layers": 4})), ("/p/x.kicad_pcb", json!({"colour": 1})), ("/p/x.kicad_sch", json!({"paper": "Z"}))] {
             assert!(plan(path, &opts, false, &[]).is_err(), "{path} {opts}") }
+        assert!(plan("/p/aux.kicad_sch", &json!(true), false, &[]).unwrap_err().contains("Windows reserved device name"));
     }
     #[test] fn writing_never_overwrites_and_takes_back_a_half_made_project() {
         let dg = crate::plat::tmp::dir("knew"); let d = dg.to_path_buf(); let ds = d.to_string_lossy().into_owned();
