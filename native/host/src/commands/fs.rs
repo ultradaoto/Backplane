@@ -15,7 +15,7 @@ const TMO: &str = "tmo() { t=$1; shift; if command -v timeout >/dev/null 2>&1; t
 fn list_sh() -> String { format!("exec 2>&1; set -e; {PATH}{SHOWN}{DIR}{NATIVE}echo \"$d\"; find \"$d\" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | sed 's|^.*/||' | LC_ALL=C sort | head -n 5000") }
 fn mkdir_sh() -> String { format!("exec 2>&1; set -e; {PATH}{SHOWN}if [ -e \"$d\" ] || [ -L \"$d\" ]; then echo \"already exists: $n\"; exit 3; fi; mkdir -p -- \"$d\"; {DIR}{NATIVE}echo \"$d\"") }
 fn resolve_sh() -> String { format!("exec 2>&1; set -e; {PATH}{SHOWN}{DIR}{NATIVE}echo \"$d\"") }
-fn find_sh() -> String { format!("exec 2>/dev/null; {TMO}echo \"$HOME\"; tmo 5 find \"$HOME\" -xdev -mindepth 1 -maxdepth 5 \\( -type d \\( -name node_modules -o -path \"$HOME/Library\" -o \\( -name '.*' ! -name .backplane \\) \\) -prune \\) -o \\( -type d -name .backplane -print -prune \\) -o \\( -name .backplane.json -print \\) | sed 's|/[^/]*$||' | grep -vxF \"$HOME\" | LC_ALL=C sort -u | head -n 500; true") }
+fn find_sh() -> String { format!("exec 2>/dev/null; {TMO}echo \"$HOME\"; tmo 5 find \"$HOME\" -xdev -mindepth 1 -maxdepth 5 \\( -type d \\( -name node_modules -o -path \"$HOME/Library\" -o -path \"$HOME/Pictures\" -o -path \"$HOME/Movies\" -o -path \"$HOME/Music\" -o -path \"$HOME/Applications\" -o -name '*.photoslibrary' -o -name '*.photolibrary' -o -name '*.migratedphotolibrary' -o -name '*.aplibrary' -o -name '*.musiclibrary' -o -name '*.tvlibrary' -o \\( -name '.*' ! -name .backplane \\) \\) -prune \\) -o \\( -type d -name .backplane -print -prune \\) -o \\( -name .backplane.json -print \\) | sed 's|/[^/]*$||' | grep -vxF \"$HOME\" | LC_ALL=C sort -u | head -n 500; true") }
 
 /// A Windows drive or UNC path with its backslashes as slashes (`C:\x\y` -> `C:/x/y`, `\\srv\s` -> `//srv/s`); any other path as it is.
 /// Git for Windows' sh reads a `-c` script from a command line that MSYS2 parses again, so the script's `[\\/]` reaches it as `[\/]` and a
@@ -140,6 +140,12 @@ mod slash_tests {
         assert_eq!(slashed("C:/already/fine"), "C:/already/fine");
         assert_eq!(slashed("/home/h/a\\b"), "/home/h/a\\b", "a POSIX name with a backslash is left alone");
         assert_eq!(slashed("~/x"), "~/x"); assert_eq!(slashed(""), "");
+    }
+    #[test] fn find_script_prunes_macos_tcc_media_and_library_dirs() {
+        let s = super::find_sh();
+        for pat in ["$HOME/Library", "$HOME/Pictures", "$HOME/Movies", "$HOME/Music", "*.photoslibrary", "*.photolibrary"] {
+            assert!(s.contains(pat), "find_sh must prune {pat}: {s}");
+        }
     }
 }
 

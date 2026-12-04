@@ -11,6 +11,8 @@ use std::sync::Arc;
 
 /// Bound on synchronous post-save / turn-end `commit_design` so a stalled `repo_lock` or git command never hangs `SaveDocument` / `kicad_edit` for 300 s or delays releasing document locks.
 pub const DESIGN_COMMIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+/// Bound on acquiring a free document lock in `kicad_gate_take` so a stalled `work_lock` never silently hangs `kicad_edit`.
+pub const LOCK_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
 fn fail(m: &str) -> (bool, Value) { (false, json!({"error":m})) }
 /// (agents/world.rs `cwd` reads the same key by its text: a fold input reaches nothing outside its inputs)
@@ -69,10 +71,21 @@ impl Agents {
     /// thread on the spot, as `lock_acquire` would (released when its turn ends), instead of an error that only says to call it.
     /// A document another thread holds is refused as before: nothing blocks, nobody is queued without asking.
     pub async fn kicad_gate_take(self: &Arc<Self>, thread: &str, path: &str, ty: &str) -> Result<String, String> {
+        self.kicad_gate_take_within(thread, path, ty, LOCK_WAIT_TIMEOUT).await
+    }
+    pub(crate) async fn kicad_gate_take_within(self: &Arc<Self>, thread: &str, path: &str, ty: &str, limit: std::time::Duration) -> Result<String, String> {
         match self.kicad_gate(thread, path, ty).await {
             Err(why) if why.starts_with("writes to") => {
-                let name = kc::doc_lock(&kc::doc_of(&kc::route(path)));
-                let (ok, r) = self.tool_lock_acquire(thread, &json!({"name": name, "note": "editing"})).await;
+                let doc = kc::doc_of(&kc::route(path));
+                let name = kc::doc_lock(&doc);
+                let (ok, r) = match tokio::time::timeout(limit, self.tool_lock_acquire(thread, &json!({"name": name, "note": "editing"}))).await {
+                    Ok(res) => res,
+                    Err(_) => {
+                        let secs = limit.as_secs_f64();
+                        let secs_str = if secs >= 1.0 && secs.fract() == 0.0 { format!("{} s", secs as u64) } else { format!("{secs:.2} s") };
+                        return Err(format!("document lock wait timed out after {secs_str} while acquiring lock `{name}` for {doc}"));
+                    }
+                };
                 if ok && r["held"] == true { self.kicad_gate(thread, path, ty).await } else { Err(why) }
             }
             r => r,
@@ -80,7 +93,10 @@ impl Agents {
     }
     /// One command of an agent's for the project's KiCad: the approval refusals, the document's gate, the command, and a save's commit
     /// to main. Ok is `kicad_ipc`'s answer ({type, message, ...}).
-    pub async fn kicad_call(self: &Arc<Self>, thread: &str, path: &str, ty: &str, msg: Value) -> Result<Value, String> {
+    pub async fn kicad_call(self: &Arc<Self>, thread: &str, path: &str, ty: &str, msg: Value) -> Result<Value, String> { self.kicad_call_on(thread, path, ty, msg, false).await }
+    /// The same, `beside`: to the project's headless KiCad beside the editor's KiCad that could not open the document (kicad_edit's file
+    /// edit, `embed::agent_open`).
+    pub async fn kicad_call_on(self: &Arc<Self>, thread: &str, path: &str, ty: &str, msg: Value, beside: bool) -> Result<Value, String> {
         use crate::files::kicad::ipc;
         if let Some(why) = ipc::approval_refused(ty, &msg) { return Err(why) }
         // #1163, before the gate and any save: a review refuses writes, the turn's first write is snapshotted, a mass deletion waits for the person (snapguard.rs)
@@ -90,7 +106,7 @@ impl Agents {
         let short = ty.rsplit('.').next().unwrap_or(""); let run_key = |id: &Value| format!("{}|{}", ipc::pro_of(&routed), id.as_str().map(String::from).unwrap_or_else(|| id.to_string()));
         if short == "StopSimulation" && sim_runs().lock().unwrap().get(&run_key(&msg["run_id"])).map(String::as_str) != Some(thread) {
             return Err("StopSimulation stops a run this thread started (its run_id, from RunSimulation): this one is not this thread's. The person stops any run in KiCad's Simulator".into()) }
-        let v = ipc::kicad_ipc_in(&self.hub, Some(thread), &routed, ty, msg).await?;
+        let v = if beside { ipc::kicad_ipc_beside(&self.hub, Some(thread), &routed, ty, msg).await? } else { ipc::kicad_ipc_in(&self.hub, Some(thread), &routed, ty, msg).await? };
         if short == "RunSimulation" && !v["message"]["run_id"].is_null() { let mut m = sim_runs().lock().unwrap(); if m.len() > 512 { m.clear() } m.insert(run_key(&v["message"]["run_id"]), thread.to_string()); }
         // a saved document is committed straight to main
         if ty.rsplit('.').next() == Some("SaveDocument") && v["not_saved"].is_null() { self.design_record_note(thread, "save", v["format_upgrade"].as_str().unwrap_or("")).await }
@@ -139,7 +155,11 @@ impl Agents {
             let gui = crate::files::kicad::embed::gui_route(&crate::files::kicad::ipc::pro_of(path)).is_some();
             let doc = match self.kicad_call(thread, path, "kiapi.common.commands.GetOpenDocuments", json!({"type": doc_kind})).await { Ok(v) => v["message"]["documents"].get(0).cloned(), Err(_) => None };
             match doc { Some(d) => kedit::fill(&mut msg, &d),
-                None if gui => return fail(&format!("{path} is not open in the person's KiCad, which has this project")),
+                // the person's KiCad has the project but not this document: Backplane opens its editor there (never the person)
+                None if gui => match crate::files::kicad::embed::gui_route(&crate::files::kicad::ipc::pro_of(path)) {
+                    Some(g) => match crate::files::kicad::embed::agent_open(&g, path, crate::files::kicad::embed::AGENT_OPEN_WAIT, false).await {
+                        Ok(Some(d)) => kedit::fill(&mut msg, &d), Ok(None) => return fail(&format!("{path} could not be opened")), Err(e) => return fail(&e) },
+                    None => match self.kicad_open(thread, path, doc_kind).await { Ok(d) => kedit::fill(&mut msg, &d), Err(e) => return fail(&e) } },
                 None => match self.kicad_open(thread, path, doc_kind).await { Ok(d) => kedit::fill(&mut msg, &d), Err(e) => return fail(&e) } }
         }
         match self.kicad_call(thread, path, &ty, msg.clone()).await {
@@ -168,14 +188,25 @@ impl Agents {
     /// The MCP tool `kicad_edit` (kicad/kedit.rs): a whole edit in one call, each of its commands through [`Self::kicad_call`].
     pub async fn tool_kicad_edit(self: &Arc<Self>, thread: &str, a: &Value) -> (bool, Value) {
         use crate::files::kicad::kedit;
-        struct Via<'a> { ag: &'a Arc<Agents>, thread: &'a str, path: &'a str, person: std::sync::Mutex<Value>, caps: Vec<String> }
+        // `file`: the KiCad that has the project could not open the document, so this edit goes to the file through the headless KiCad
+        // beside it (`started`: this edit started that KiCad, retired after)
+        struct Via<'a> { ag: &'a Arc<Agents>, thread: &'a str, path: &'a str, person: std::sync::Mutex<Value>, caps: Vec<String>, file: std::sync::atomic::AtomicBool, started: std::sync::atomic::AtomicBool }
         impl kedit::Call for Via<'_> {
             fn call<'b>(&'b self, ty: &'b str, msg: Value) -> kedit::Fut<'b> { Box::pin(async move {
-                // the person's KiCad has the project: a document it has not opened is theirs to open (no window is opened or raised for an agent)
-                if ty.ends_with(".OpenDocument") && crate::files::kicad::embed::gui_route(&crate::files::kicad::ipc::pro_of(self.path)).is_some() {
-                    return Err(format!("{} is not open in the person's KiCad, which has this project: ask them to open it there (Backplane opens no window for an agent)", self.path))
+                use std::sync::atomic::Ordering::SeqCst;
+                use crate::files::kicad::{embed, ipc};
+                // the person's KiCad has the project but not this document: Backplane opens its editor there and waits for it (never the
+                // person); when it cannot, the edit goes to the file, unless that KiCad holds unsaved edits it would lose (embed::agent_open)
+                if ty.ends_with(".OpenDocument") && !self.file.load(SeqCst) {
+                    let pro = ipc::pro_of(self.path);
+                    if let Some(g) = embed::gui_route(&pro) {
+                        match embed::agent_open(&g, self.path, embed::AGENT_OPEN_WAIT, true).await? {
+                            Some(doc) => return Ok(json!({"document": doc})),
+                            None => { self.started.store(!ipc::headless_active(&pro).await, SeqCst); self.file.store(true, SeqCst); }
+                        }
+                    }
                 }
-                let v = self.ag.kicad_call(self.thread, self.path, ty, msg).await?;
+                let v = self.ag.kicad_call_on(self.thread, self.path, ty, msg, self.file.load(SeqCst)).await?;
                 if !v["person"].is_null() { *self.person.lock().unwrap() = v["person"].clone() }
                 let mut m = v["message"].clone();
                 for k in ["not_saved", "format_upgrade", "kicad_load_changes"] { if v[k].is_string() { if !m.is_object() { m = json!({}) } m[k] = v[k].clone() } }
@@ -187,17 +218,33 @@ impl Agents {
                 if !self.path.ends_with(".kicad_sch") { return None }
                 fn walk(d: &std::path::Path, depth: u32, out: &mut Vec<String>) {
                     for e in std::fs::read_dir(d).into_iter().flatten().flatten() { let p = e.path();
-                        if p.is_dir() { if depth < 3 && !p.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.') || n.to_string_lossy().ends_with("-backups")) { walk(&p, depth + 1, out) } }
+                        if p.is_dir() { if depth < 3 && !p.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.') || n.to_string_lossy().ends_with("-backups")) && !crate::plat::tcc_skip_walk(&p) { walk(&p, depth + 1, out) } }
                         else if p.extension().is_some_and(|x| x == "kicad_sch") { if let Ok(t) = std::fs::read_to_string(&p) { out.push(t) } } }
                 }
                 let mut out = vec![]; walk(std::path::Path::new(&kc::route(self.path)).parent()?, 0, &mut out); Some(out)
             }
             fn nets<'b>(&'b self) -> kedit::Fut<'b> { Box::pin(async move { Ok(crate::files::kicad::checkrun::netlist_of(&self.ag.hub, &kc::route(self.path)).await.unwrap_or(Value::Null)) }) }
+            fn export_netlist<'b>(&'b self, sch_path: &'b str) -> kedit::Fut<'b> { Box::pin(async move {
+                let routed = kc::route(sch_path);
+                crate::files::kicad::checkrun::export_netlist(&self.ag.hub, &routed).await.map(|p| json!(p))
+            }) }
             fn check<'b>(&'b self) -> kedit::Fut<'b> { Box::pin(async move { Ok(crate::files::kicad::checkrun::report_of(&self.ag.hub, &kc::route(self.path)).await.unwrap_or(Value::Null)) }) }
             fn check_before<'b>(&'b self) -> kedit::Fut<'b> { Box::pin(async move { Ok(crate::files::kicad::checkrun::report_of_cached(&self.ag.hub, &kc::route(self.path)).await.unwrap_or(Value::Null)) }) }
+            // (a link that points nowhere counts as there: KiCad would write through it)
+            fn exists(&self, path: &str) -> Option<bool> { Some(std::path::Path::new(&kc::route(path)).symlink_metadata().is_ok()) }
+            fn routed(&self, path: &str) -> String { kc::route(path) }
+            fn make_dir(&self, dir: &str) { let _ = std::fs::create_dir_all(kc::route(dir)); }
         }
         let path = a["path"].as_str().unwrap_or("");
         if !crate::plat::fs::is_abs(path) { return fail("path must be the absolute path of the board (.kicad_pcb) or schematic (.kicad_sch) to edit") }
+        let creating = !a["create"].is_null() && a["create"] != json!(false);
+        let no_ops = a["ops"].as_array().map_or(a["ops"].is_null(), |o| o.is_empty());
+        // a new file is planned before anything else is asked: a path that exists, a second project in a folder or a bad setting is refused here
+        if creating { if let Err(e) = self.kicad_create_plan(path, &a["create"]).await { return fail(&e) } }
+        // (a `close` of a document that is not there is answered as already closed, kedit.rs)
+        else if (path.ends_with(".kicad_sch") || path.ends_with(".kicad_pcb")) && !a["ops"].as_array().is_some_and(|o| !o.is_empty() && o.iter().all(|x| x.get("close").is_some())) && !std::path::Path::new(&kc::route(path)).exists() && crate::files::kicad::embed::gui_route(&crate::files::kicad::ipc::pro_of(path)).is_none() {
+            return fail(&kedit::missing(path, &crate::files::kicad::ipc::pro_of(path)))
+        }
         // what an agent may never send is refused before anything is opened or locked
         for op in a["ops"].as_array().into_iter().flatten() {
             if let Some(why) = crate::files::kicad::ipc::approval_refused(&kedit::full_type(op["ipc"]["type"].as_str().unwrap_or("")), &op["ipc"]["message"]) { return fail(&why) }
@@ -206,14 +253,33 @@ impl Agents {
         if kedit::writes(&a["ops"]) && a["person_seen"].as_bool() != Some(true) {
             if let Some(p) = crate::files::kicad::coedit::person_now(&crate::files::kicad::ipc::pro_of(path)) { return (false, json!({"error": kedit::person_first(&p), "person": p})) }
         }
-        let via = Via { ag: self, thread, path, person: std::sync::Mutex::new(Value::Null), caps: crate::files::kicad::ipc::runtime(&self.hub).await.caps };
+        // the new file (and its project file, in a folder that has none), written before KiCad is asked to open it
+        let created: Vec<String> = if creating { match self.kicad_create(thread, path, &a["create"]).await { Ok(c) => c, Err(e) => return fail(&e) } } else { vec![] };
+        let names = |c: &[String]| c.iter().map(|p| p.rsplit('/').next().unwrap_or(p).to_string()).collect::<Vec<_>>();
+        if creating && no_ops {
+            // new files alone: committed to main as a save is, and shown
+            self.design_record_note(thread, "save", "").await;
+            let mut v = json!({"created": created, "results": [], "next": "The files are new and empty: send the ops for this path without create."});
+            if a["show"].as_bool().unwrap_or(true) && self.viewer_show(thread, path, "", false, false).await.0 { v["shown"] = json!(true) }
+            return (true, v)
+        }
+        let via = Via { ag: self, thread, path, person: std::sync::Mutex::new(Value::Null), caps: crate::files::kicad::ipc::runtime(&self.hub).await.caps, file: false.into(), started: false.into() };
+        let spill_dir = std::path::PathBuf::from(&self.hub.cfg.home).join("cache").join("kicad-edit");
         // which KiCad served this call's requests, counted as they are sent (ipc::SERVED, this call's own)
         use crate::files::kicad::ipc::{Served, SERVED};
-        let (r, served) = SERVED.scope(std::cell::RefCell::new(Served::default()), async { let r = kedit::run(&via, path, a).await; (r, SERVED.with(|s| s.borrow().word())) }).await;
+        let (r, served) = SERVED.scope(std::cell::RefCell::new(Served::default()), async {
+            let r = kedit::run_with_timeouts(&via, path, a, kedit::Timeouts::default(), Some(&spill_dir)).await;
+            (r, SERVED.with(|s| s.borrow().word()))
+        }).await;
         if kedit::writes(&a["ops"]) { crate::files::kicad::coedit::agent_wrote(&crate::files::kicad::ipc::pro_of(path)) }
+        let filed = via.file.load(std::sync::atomic::Ordering::SeqCst);
+        // the headless KiCad this edit started beside the editor's is retired: no second KiCad keeps the project's locks
+        if filed && via.started.load(std::sync::atomic::Ordering::SeqCst) { crate::files::kicad::ipc::retire(&crate::files::kicad::ipc::pro_of(path)).await; }
         let served = json!(served);
         match r {
             Ok(mut v) => { v["served_by"] = served;
+                if filed { v["file_edit"] = json!("The KiCad that has this project could not open this document, so the edit was made in the file (and saved there); that KiCad shows it when it opens the document. Nobody needs to open anything."); }
+                if !created.is_empty() { v["created"] = json!(created) }
                 let p = via.person.lock().unwrap().clone(); if !p.is_null() { v["person"] = p }
                 // a saved edit is shown: the person's viewer turns to the document, as `viewer_show` after the save would have it (show: false leaves it)
                 // (a thread whose person turned Follow agent on is brought to the edit's place even when `show` is false: kicad/follow.rs)
@@ -224,12 +290,37 @@ impl Agents {
                 // the thread's page holds the embedded KiCad: the edit never switches the frame the person's KiCad shows (Follow on or off; an
                 // agent's own viewer_show still does); Follow brings KiCad's view to it in the frame on show (kicad/follow.rs `pane`)
                 let in_pane = v["saved"].as_str() == Some(path) && crate::files::kicad::follow::in_pane(thread, path);
-                if followed && in_pane { crate::files::kicad::follow::pane(&self.hub, thread, path).await; self.hub.bump_views(); }
+                if followed && in_pane {
+                    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), crate::files::kicad::follow::pane(&self.hub, thread, path)).await;
+                    self.hub.bump_views();
+                }
                 if crate::files::kicad::follow::tool_shows(v["saved"].as_str() == Some(path), in_pane, followed || a["show"].as_bool().unwrap_or(true)) { if self.viewer_show(thread, path, "", false, false).await.0 { v["shown"] = json!(true) } }
+                kedit::cap_response(&mut v, kedit::RESPONSE_MAX_CHARS, Some(&spill_dir));
                 (true, v)
             }
+            // the new files stay (KiCad may have them open): the next call edits them, and must not ask for them again
+            Err(e) if !created.is_empty() => { self.design_record_note(thread, "save", "").await;
+                (false, json!({"error": format!("{e} This call created {} ({} there now, with nothing the ops did not save): send the ops again without create.", names(&created).join(" and "), if created.len() == 1 { "it is" } else { "they are" }), "created": created, "served_by": served})) }
             Err(e) => (false, json!({"error": e, "served_by": served})),
         }
+    }
+    /// What `kicad_edit`'s `create` would write for `path` (kicad/knew.rs): the new board or root schematic, and the project file when its
+    /// folder has none. Refused, with nothing written: a path that exists, a second project in a folder, a setting KiCad has no such value for.
+    async fn kicad_create_plan(&self, path: &str, opts: &Value) -> Result<Vec<(String, String)>, String> {
+        use crate::files::kicad::knew;
+        let (routed, opts) = (kc::route(path), opts.clone());
+        tokio::task::spawn_blocking(move || { let p = std::path::Path::new(&routed);
+            knew::plan(&routed, &opts, p.symlink_metadata().is_ok(), &p.parent().map(knew::pros_in).unwrap_or_default()) }).await.map_err(|e| e.to_string())?
+    }
+    /// `kicad_edit`'s `create`: the planned files written, each only if it is not there (`knew::write_new`), under what any write of the
+    /// thread to a design file is held to: never on a copy hub, never in a review, the turn's snapshot first, the document's lock taken.
+    async fn kicad_create(self: &Arc<Self>, thread: &str, path: &str, opts: &Value) -> Result<Vec<String>, String> {
+        if crate::copy::on() { return Err("this hub runs on a copy of a real log and writes no design files: nothing was created".into()) }
+        let files = self.kicad_create_plan(path, opts).await?;
+        let routed = kc::route(path);
+        self.write_guard(thread, &routed).await?;
+        self.kicad_gate_take(thread, path, "kiapi.common.commands.SaveDocument").await?;
+        tokio::task::spawn_blocking(move || crate::files::kicad::knew::write_new(&files)).await.map_err(|e| e.to_string())?
     }
     /// Whether the thread's project has a board or schematic (its canonical design files).
     pub async fn has_design(&self, thread: &str) -> bool {

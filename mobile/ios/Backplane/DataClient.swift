@@ -295,6 +295,35 @@ final class DataClient {
         if changed { reset(); loadCache() }
         connect()
     }
+    // MARK: Cloud Hubs (EnterprisePush.swift): a Cloud Hub is a hub like any other, reached at its address on the person's Enterprise server
+    /// Connect to one of the account's Cloud Hubs: it becomes the hub in use.
+    func connectCloud(_ id: String) {
+        guard let l = EnterprisePush.shared.link(for: id) else { return }
+        pairingError = ""; adopt(l)
+    }
+    /// Signing out of the account forgets its Cloud Hubs: their links carry its token.
+    func forgetCloudHubs() {
+        for k in links.filter({ Pairing.cloudId($0) != nil }).compactMap({ Pairing.key($0) }) { forgetHub(k) }
+    }
+    /// After signing in again: the Cloud Hub links take the account's new token, and the hub in use reconnects with it.
+    func refreshCloudLinks() {
+        let base = EnterprisePush.shared.baseURL
+        var changed = false
+        let next = links.map { l -> String in
+            guard let id = Pairing.cloudId(l), l.hasPrefix(EnterpriseLogic.hubBase(base: base, id: id)), let fresh = EnterprisePush.shared.link(for: id), fresh != l else { return l }
+            changed = true; return fresh
+        }
+        guard changed else { return }
+        let first = next.first != links.first
+        links = next; PairingStore.save(links)
+        if first, !onHome { needsRepair = false; pairingError = ""; connect() }
+    }
+    /// A hub's name on the screen: a Cloud Hub by its name in the account, any other by its address.
+    func hubLabel(_ key: String) -> String {
+        guard let at = key.lastIndex(of: "~") else { return key }
+        let name = EnterprisePush.shared.name(of: String(key[key.index(after: at)...]))
+        return name.isEmpty ? Tr.k("mobile.enterprise.cloud") : name
+    }
     /// Switch to another paired hub: it goes first, its disk cache paints at once, and the socket moves.
     func useHub(_ key: String) {
         guard Pairing.key(link ?? "") != key else { return }
@@ -334,7 +363,8 @@ final class DataClient {
         notice = HubNotice(); star = nil; telemetryNotice = nil; noProvider = nil; migration = DMigration(); migrationOpen = false; migrationError = ""
         dueThreads = []; dueProjects = []
         projects = []; threads = []; entries = [:]; older = [:]; loadedThreads = []; listsLoaded = false; open = nil; queues = [:]; queueError = [:]
-        features = []; sections = []; groupsTo = []; bots = []; rooms = []; swarms = []
+        features = []; sections = []; groupsTo = []; sideTabs = []; bots = []; rooms = []; swarms = []
+        needsSoundTracker.reset()
         mgmt = [:]; mgmtDigest = ""; mgmtProject = ""; mgmtAsked = ""; mgmtRev += 1
         if clearDisk, let k = link.flatMap({ Pairing.key($0) }) { try? FileManager.default.removeItem(at: Self.cacheURL(for: k)) }
     }
@@ -342,7 +372,7 @@ final class DataClient {
     // MARK: the Hub screen: plain HTTP from the pairing alone, whatever the socket is doing
     func hubHttp() -> HubHttp? {
         guard let link, let base = Pairing.http(link, path: "", token: false) else { return nil }
-        return HubHttp(base: base.absoluteString, token: Pairing.token(link))
+        return HubHttp(base: base.absoluteString, token: Pairing.token(link), always: Pairing.cloudId(link) != nil)
     }
     func heardNotice(_ n: HubNotice) { notice = n }
 
@@ -505,6 +535,8 @@ final class DataClient {
     private static func answers(_ link: String) async -> Bool {
         guard let url = Pairing.http(link, path: "/hello", token: false) else { return false }
         var r = URLRequest(url: url); r.timeoutInterval = 4
+        // a Cloud Hub's Enterprise server lets nothing through without the account's token
+        if Pairing.cloudId(link) != nil, let t = Pairing.token(link) { r.setValue("Bearer " + t, forHTTPHeaderField: "Authorization") }
         return ((try? await URLSession(configuration: .ephemeral).data(for: r))?.1 as? HTTPURLResponse)?.statusCode == 200
     }
     /// the hub in use has not answered for a while: the home, when it answers (HubList.onHome decides)
@@ -552,6 +584,8 @@ final class DataClient {
             Task { await self.synchronise(g) }
             heardOffer(o["hubOffer"] as? String ?? "")
             noProvider = DNoProvider.of(o["noProvider"])
+            if let s = o["notifySound"] as? Bool { notifySoundEnabled = s }
+            needsSoundTracker.reset()
         case "reply":
             guard let id = o["id"] as? Int ?? (o["id"] as? Double).map(Int.init), let k = calls.removeValue(forKey: id) else { return }
             if o["ok"] as? Bool == true {
@@ -571,6 +605,8 @@ final class DataClient {
         case "info":
             if let info = o["info"] as? [String: Any] {
                 if let v = info["hub.offer"] as? String { heardOffer(v) }
+                // back after a crash, said while this app stayed joined (Android: heardBack): once per note, as at hello
+                if let b = HubRestart.back(info["hub.back"]), b.at != backShown { backShown = b.at; hubBack = HubRestart.Note(text: b.text, heard: Date()); restartStrip() }
                 if info.keys.contains("provider.notice") { noProvider = DNoProvider.of(info["provider.notice"]) }
                 heardMgmt(info)
             }
@@ -642,8 +678,9 @@ final class DataClient {
                     if nextThreads != threads { threads = nextThreads }
                 }
                 if let s = r.sections {
-                    if s.sections != sections { sections = s.sections }
+                    if s.sections != sections { sections = s.sections; observeNeedsSound(s.sections) }
                     if s.groupsTo != groupsTo { groupsTo = s.groupsTo }
+                    if s.tabs != sideTabs { sideTabs = s.tabs }
                 }
                 if let h = r.h { shellHashes = h }
                 listsLoaded = true; scheduleSave()
@@ -675,12 +712,22 @@ final class DataClient {
     // MARK: The sidebar's sections (feature sections, docs/ALWAYS-ON.md section 8): Needs you, Pinned, Active, the groups, Quiet, as the hub presents them
     private(set) var sections: [DSection] = []
     private(set) var groupsTo: [DGroupTo] = []
+    private(set) var sideTabs: [DSideTab] = []
+    var notifySoundEnabled = true
+    @ObservationIgnored private var needsSoundTracker = NeedsSoundTracker()
+    private func observeNeedsSound(_ list: [DSection]) {
+        let ids = list.filter { $0.id == "needs" }.flatMap { $0.rows.map(\.id) }
+        if needsSoundTracker.observe(ids, enabled: notifySoundEnabled && AppSettings.shared.alertSound) {
+            NotifySound.play()
+        }
+    }
     private(set) var sectionsOpen = Set(UserDefaults.standard.stringArray(forKey: "data.sections.open") ?? [])
     func loadSections() async {
         guard has("sections"), let r: DSections = try? await call("sidebar.sections", ["open": Array(sectionsOpen)]) else { return }
         var changed = false
-        if r.sections != sections { sections = r.sections; changed = true }
+        if r.sections != sections { sections = r.sections; observeNeedsSound(r.sections); changed = true }
         if r.groupsTo != groupsTo { groupsTo = r.groupsTo; changed = true }
+        if r.tabs != sideTabs { sideTabs = r.tabs; changed = true }
         if changed { scheduleSave() }
     }
     func toggleSection(_ toggle: String) {
@@ -932,6 +979,7 @@ final class DataClient {
         threadSub = s.sub
     }
     private func refreshThread(_ id: String) async {
+        flushText()
         let g = gen
         guard let r: DEntriesPage = try? await call("thread.entries", ["thread": id, "limit": 40]), g == gen else { return }
         // keep what is still being sent
@@ -950,6 +998,7 @@ final class DataClient {
         let g = gen
         Task {
             guard let r: DEntriesPage = try? await call("thread.entries", ["thread": id, "limit": 40, "before": cursor]), g == gen else { older[id] = cursor; return }
+            flushText()
             let have = Set((entries[id] ?? []).map(\.id))
             entries[id] = r.entries.filter { !have.contains($0.id) } + (entries[id] ?? [])
             older[id] = r.next
@@ -975,11 +1024,19 @@ final class DataClient {
         flushLists()
         switch k {
         case "thread.removed":
+            flushText()
             if let id = o["id"] as? String { threads.removeAll { $0.id == id }; entries[id] = nil; scheduleSave() }
         case "project.removed":
             if let id = o["id"] as? String { projects.removeAll { $0.id == id }; scheduleSave() }
         case "entry":
+            flushText()
             if let tid = o["thread"] as? String, let e = decode("entry", DEntry.self) { put(e, in: tid); if e.kind == "user", queues[tid] != nil { Task { await self.loadQueue(tid) } } }
+        // feature `delete`: the hub deleted a message of an open thread, or a room's post (the room's page reads its posts again)
+        case "entry.removed":
+            flushText()
+            if let tid = o["thread"] as? String, let id = o["id"] as? String { dropEntry(tid, id) }
+        case "room.post.removed":
+            roomPostsMoved += 1
         case "work":
             if let tid = o["thread"] as? String { work[tid] = decode("subs", DWork.self) }
         case "sub":
@@ -1005,9 +1062,8 @@ final class DataClient {
         case "home":
             home = decode("home", DHome.self)
         case "text":
-            if let tid = o["thread"] as? String, let eid = o["entry"] as? String, let add = o["append"] as? String,
-               var l = entries[tid], let i = l.firstIndex(where: { $0.id == eid }) {
-                l[i].text += add; l[i].live = true; entries[tid] = l
+            if let tid = o["thread"] as? String, let eid = o["entry"] as? String, let add = o["append"] as? String, !add.isEmpty, entries[tid] != nil {
+                queueText(tid, eid, add)
             }
         case "swarm":
             if let r = o["room"] as? String { swarmMoved[r, default: 0] += 1; swarmsMoved() }
@@ -1016,11 +1072,51 @@ final class DataClient {
         case "clear":
             Task { await self.cleared(o["keys"] as? [String] ?? [], badge: o["badge"] as? Int) }
         case "turn":
+            flushText()
             if let tid = o["thread"] as? String, let s = o["state"] as? String, let i = threads.firstIndex(where: { $0.id == tid }) {
                 threads[i].state = s
                 if tid == open { Task { await self.loadQueue(tid) } }
             }
         default: break
+        }
+    }
+    @ObservationIgnored private var dueText: [String: [String: String]] = [:]
+    @ObservationIgnored private var dueTextTask: Task<Void, Never>?
+
+    /// Coalesce streaming `text` deltas into a single array update (pure helper for unit tests).
+    static func applyTextDeltas(_ entries: [DEntry], deltas: [String: String]) -> [DEntry] {
+        guard !deltas.isEmpty, !entries.isEmpty else { return entries }
+        var out = entries
+        var changed = false
+        for i in out.indices {
+            if let add = deltas[out[i].id], !add.isEmpty {
+                out[i].text += add
+                out[i].live = true
+                changed = true
+            }
+        }
+        return changed ? out : entries
+    }
+
+    private func queueText(_ tid: String, _ eid: String, _ add: String) {
+        dueText[tid, default: [:]][eid, default: ""] += add
+        guard dueTextTask == nil else { return }
+        dueTextTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(33))
+            self?.flushText()
+        }
+    }
+
+    func flushText() {
+        dueTextTask?.cancel()
+        dueTextTask = nil
+        guard !dueText.isEmpty else { return }
+        let batch = dueText
+        dueText.removeAll(keepingCapacity: true)
+        for (tid, deltas) in batch {
+            guard let cur = entries[tid] else { continue }
+            let next = Self.applyTextDeltas(cur, deltas: deltas)
+            if next != cur { entries[tid] = next }
         }
     }
     @ObservationIgnored private var dueThreads: [DThread] = []
@@ -1280,6 +1376,21 @@ final class DataClient {
             }
         } catch { failure = error.localizedDescription }
     }
+    /// The hub removed a message (`entry.removed`, or this phone's own delete answered): it leaves the thread's entries and the cache.
+    private func dropEntry(_ tid: String, _ id: String) {
+        guard let l = entries[tid], let n = MessageDelete.without(l, id: id, idOf: { $0.id }) else { return }
+        entries[tid] = n; scheduleSave()
+    }
+    /// Delete message, confirmed (feature `delete`): the hub deletes it everywhere and says why when it does not: its sentence is the note over the
+    /// screen (`say`). `failure` is drawn only while offline, so a refusal put there was never seen.
+    func deleteMessage(_ tid: String, _ id: String) async {
+        do { _ = try await call("message.delete", MessageDelete.param(thread: tid, id: id), as: DEmpty.self); dropEntry(tid, id) } catch { say(MessageDelete.refusal(error.localizedDescription, post: false)) }
+    }
+    /// A room's posts changed by a delete: the open room reads them again.
+    private(set) var roomPostsMoved = 0
+    func roomPostDelete(_ room: String, _ id: String) async {
+        do { _ = try await call("room.post.delete", MessageDelete.postParam(room: room, id: id), as: DEmpty.self); roomPostsMoved += 1 } catch { say(MessageDelete.refusal(error.localizedDescription, post: true)) }
+    }
     /// A user message's Restore to before this, confirmed: the hub restores the project and says so in the thread.
     func restore(_ tid: String, _ r: DRestore) async {
         do { _ = try await call("thread.restore", ["thread": tid, "turn": r.turn, "commit": r.commit], as: DEmpty.self) } catch { failure = error.localizedDescription }
@@ -1499,6 +1610,20 @@ final class DataClient {
         let target = pro.isEmpty ? mgmtProject : pro
         _ = try await call("plan.focus", ["pro": target, "id": id], as: DEmpty.self)
     }
+    // The BOM and Checks panels (DataMgmt.swift): the hub's own data, edit and fix, the calls Android's DataClient makes.
+    func mgmtObject(_ id: String) -> [String: Any]? { mgmtRaw(id).flatMap { (try? JSONSerialization.jsonObject(with: $0)) as? [String: Any] } }
+    /// A BOM line's MPN or DNP written as the person's own edit: into the open KiCad, else the saved schematic. The answer says where, and what it was.
+    func bomEdit(refs: [String], field: String, value: String) async throws -> [String: Any] {
+        let raw = try await callRaw("mgmt.bom.edit", ["project": mgmtProject, "refs": refs, "field": field, "value": value])
+        return ((try? JSONSerialization.jsonObject(with: raw)) as? [String: Any]) ?? [:]
+    }
+    /// The message that asks the agent to fix a finding (the hub writes it; the app sends it to the thread).
+    func checksFix(_ id: String) async throws -> String {
+        let raw = try await callRaw("kicad.checks.fix", ["project": mgmtProject, "id": id])
+        return (((try? JSONSerialization.jsonObject(with: raw)) as? [String: Any])?["text"] as? String) ?? ""
+    }
+    /// Shows a finding in the open KiCad, when there is one.
+    func checksFocus(_ id: String) async { _ = try? await callRaw("kicad.checks.focus", ["project": mgmtProject, "id": id]) }
     func mentions(_ q: String, kind: String) async -> [DMention] {
         ((try? await call("mentions.list", ["q": q, "kind": kind, "limit": 8]) as DMentions)?.items) ?? []
     }
@@ -1551,7 +1676,12 @@ final class DataClient {
 
     // MARK: alerts: only what the hub's gate lets through reaches here (native/host/src/push): an APNs push, or the same on the socket for a phone with no token
     private func notified(_ o: [String: Any]) {
-        guard pushToken == nil, UIApplication.shared.applicationState != .active else { return }
+        let soundOn = notifySoundEnabled && AppSettings.shared.alertSound && (o["sound"] as? Bool ?? true)
+        if UIApplication.shared.applicationState == .active {
+            if needsSoundTracker.takeSlot(enabled: soundOn) { NotifySound.play() }
+            return
+        }
+        guard pushToken == nil else { return }
         guard AppSettings.shared.alerts || o["through"] as? Bool == true else { return }
         let n = UNMutableNotificationContent()
         n.title = (o["title"] as? String ?? "").isEmpty ? "Backplane" : o["title"] as? String ?? ""
@@ -1560,7 +1690,7 @@ final class DataClient {
         n.threadIdentifier = thread
         n.userInfo = ["thread": thread, "ask": o["ask"] as? String ?? "", "key": key]
         if let b = o["badge"] as? Int { n.badge = NSNumber(value: b) }
-        if AppSettings.shared.alertSound { n.sound = .default }
+        if soundOn { n.sound = NotifySound.notificationSound }
         UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: key, content: n, trigger: nil))
     }
     /// A clear from the hub: what was dealt with leaves this phone, by its key.

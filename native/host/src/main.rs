@@ -1,7 +1,7 @@
 //! backplane-hub: the Backplane hub for native clients (GPUI, SwiftUI, Compose).
 //! HTTP + authenticated WebSocket; renderer `mobile`; the picture comes from the presenter.
-mod agents; mod memscope; mod scopeprobe; mod api; mod fab; mod plan; mod review; mod google; mod import014; mod auth; mod bots; mod cbor; mod commands; mod data; mod copy; mod delta; mod files; mod guard; mod hub; mod md; mod mcpx; mod skillx; mod mirror; mod model; mod mouse; mod net; mod plat; #[cfg(test)] #[path = "plat/tests.rs"] mod plat_tests; mod present;
-mod presenter; mod proc; mod restarting; mod push; mod session; mod settings; mod shelf; mod sidebar; mod signal; mod solidcraft; mod stamp; mod state; #[path = "state/host.rs"] mod statehost; mod ckpt; mod ckptrun; #[cfg(test)] mod fold_inputs; /* the build scripts it runs are the Linux and macOS build machines' (dev-build.sh), not the Windows hub's */ #[cfg(all(test, unix))] mod oneshot_script_tests; #[cfg(all(test, unix))] mod codex_apikey_tests; mod startup; mod store; mod term; mod update; mod voice; mod wire; mod window;
+mod agents; mod memscope; mod scopeprobe; mod api; mod enterprise; mod fab; mod plan; mod review; mod google; mod import014; mod auth; mod bots; mod cbor; mod commands; mod data; use bp_plat::copy; mod delta; mod files; mod guard; mod hub; use bp_md as md; mod mcpx; mod skillx; mod mirror; mod model; mod mouse; mod net; use bp_plat::plat; mod present;
+mod presenter; use bp_plat::proc; mod restarting; mod push; mod session; mod settings; mod shelf; mod sidebar; mod signal; mod solidcraft; mod stamp; mod state; #[path = "state/host.rs"] mod statehost; mod ckpt; mod ckptrun; #[cfg(test)] mod fold_inputs; /* the build scripts it runs are the Linux and macOS build machines' (dev-build.sh), not the Windows hub's */ #[cfg(all(test, unix))] mod oneshot_script_tests; #[cfg(all(test, unix))] mod codex_apikey_tests; mod startup; mod store; mod term; mod update; mod voice; mod wire; mod window;
 
 #[cfg(test)] #[path = "../../winres.rs"] mod winres; #[cfg(test)] mod winres_tests;
 
@@ -219,10 +219,12 @@ async fn run(a: Args) -> Result<()> {
     let bots = match &agents { Some(ag) => { let (h, ag) = (hub.clone(), ag.clone()); guard::step("bots", guard::step_budget(), async move { bots::start(h, ag).await }).await } None => None };
     startup::mark("bots started");
     let _google = agents.as_ref().map(|ag| google::start(&hub, ag, bots.clone())); // Gmail and Calendar for bots: the sign-in, the tools, /oauth/google
+    let _enterprise = enterprise::start(&hub); // Backplane Cloud / Enterprise sign-in, settings sync, /oauth/enterprise
     let _voice = voice::session::start(&hub); // bots.voice and /voice/in, before settings::start (which then leaves bots.voice alone)
     let _push = bots.as_ref().map(|b| push::start(&hub, b.clone())); // phone push: the uberbot's gate (none without bots)
     guard::step_now("settings-start", || settings::start(hub.clone(), agents));
     settings::models_probe::start(hub.clone()); // the agents' models: last time's at once, the CLIs asked after the window is up
+    agents::prices::start(hub.clone()); // the models' API rates for agents that report no cost: OpenRouter's list as kept, read again once a day
     settings::provider_usage::start(hub.clone()); // Antigravity's, Grok's, Muse's and Oh My Pi's remaining usage, read by their own CLIs every 5 minutes (#1337)
     startup::mark("settings start started");
     guard::step_now("commands", || commands::start(hub.clone()));
@@ -425,6 +427,20 @@ mod auth_wire_tests {
         assert!(post(port, "/open", "Transfer-Encoding: chunked\r\n", b"0\r\n\r\n").await.starts_with("HTTP/1.1 411"), "chunked");
         assert!(post(port, "/open", &format!("Content-Length: {}\r\n", (1 << 20) + 1), b"").await.starts_with("HTTP/1.1 413"), "over the cap");
         assert!(post(port, "/closed", "Content-Length: 5\r\n", b"hello").await.starts_with("HTTP/1.1 401"), "a handler that does not opt out gets no body and no credential-free answer");
+    }
+
+    // a linked machine that asks before the far routes exist is told "not yet" (it tries again), never "not found" (it would give up)
+    #[tokio::test] async fn a_far_route_asked_before_it_is_registered_answers_not_yet_and_any_other_unknown_path_not_found() {
+        let (_hub, port, _reg) = up("farearly").await; // (this hub has no far routes: the moment between "serving" and net::farhttp_start's end)
+        for path in ["/far/rpc", "/far/push", "/far/log", "/far/tunnel"] {
+            let r = post(port, path, "Content-Length: 2\r\n", b"{}").await;
+            assert!(r.starts_with("HTTP/1.1 503") && r.contains("Retry-After: 2") && r.ends_with("not ready yet"), "{path}: {r}");
+        }
+        let h = crate::net::farsend::Held { msg: "m".into(), thread: "L~t".into(), link: "L".into(), p: json!({}), since: 0, next: 0, tries: 0, state: String::new(), why: String::new(), m: "turn.start".into() };
+        assert_eq!(crate::net::farsend::outcome(&h, 503, "not ready yet", 5).unwrap().state, "away", "the held message is tried again");
+        assert_eq!(crate::net::farsend::outcome(&h, 404, "not found", 5).unwrap().state, "refused", "which a 404 would not be");
+        assert!(post(port, "/nowhere", "", b"").await.starts_with("HTTP/1.1 404"), "an unknown path is still not found");
+        assert!(post(port, "/farther", "", b"").await.starts_with("HTTP/1.1 404"), "and so is one that only begins like the far routes");
     }
 
     struct Up(&'static str);

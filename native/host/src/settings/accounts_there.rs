@@ -189,12 +189,25 @@ pub async fn state(hub: &Arc<Hub>, fresh: bool) -> Value {
             .map(|x| json!({"id": s(x, "id"), "label": s(x, "label"), "email": s(&x["identity"], "email"), "state": s(x, "state")})).collect(),
         None => vec![],
     };
+    // Google for this machine's bots (google/): its own sign-in, a refresh token of its own, never one copied from the machine that asks
+    if let Some(g) = google_of(hub) { providers.push(g.there().await) }
     json!({"providers": providers, "sync": sync, "os": hub.cfg.os})
 }
+
+/// The id of Google's row (not a CLI: the hub's own OAuth sign-in, google/mod.rs `there`).
+pub const GOOGLE: &str = "google";
+/// This hub's Google.
+fn google_of(hub: &Arc<Hub>) -> Option<Arc<crate::google::Google>> { crate::google::of(hub) }
+/// A provider the panel may act on: a CLI of PROVIDERS, or Google.
+pub fn known(id: &str) -> bool { id == GOOGLE || provider(id).is_some() }
 
 /// A press made on another machine, carried out here.
 async fn act_here(hub: &Arc<Hub>, prov: &str, action: &str, text: &str) -> Result<(), String> {
     if crate::copy::on() { return Err(crate::copy::refusal("a sign-in")) }
+    if prov == GOOGLE {
+        if text.len() > TYPED_MAX || text.contains(['\r', '\n', '\0']) { return Err("paste one line".into()) }
+        return google_of(hub).ok_or("Google is not running on that machine")?.there_act(action, text).await
+    }
     let p = provider(prov).ok_or("not a provider Backplane signs in")?;
     let key = key_of(p.id);
     let terms = || crate::term::get(hub).ok_or_else(|| "terminals are not running on that machine".to_string());
@@ -203,7 +216,8 @@ async fn act_here(hub: &Arc<Hub>, prov: &str, action: &str, text: &str) -> Resul
             let t = terms()?;
             let (prog, args): (String, Vec<String>) = if action == "shell" { (String::new(), vec![]) } else {
                 let path = crate::agents::proc::Cli::from_env().resolve(p.id).map_err(|_| format!("{} is not installed there", p.title))?;
-                (path.to_string_lossy().into_owned(), p.login.iter().map(|a| a.to_string()).collect())
+                // its link is shown on the machine that asked: no browser opens on this one (signin_remote.rs)
+                super::signin_remote::quiet_login(&path.to_string_lossy(), &p.login.iter().map(|a| a.to_string()).collect::<Vec<_>>(), cfg!(unix))
             };
             let cwd = hub.cfg.home.to_string_lossy().into_owned();
             t.run_alone(&key, &format!("Sign in to {}", p.title), &cwd, &prog, &args, COLS, ROWS).await.map(|_| ())
@@ -244,7 +258,7 @@ pub async fn serve(hub: &Arc<Hub>, _link: &str, m: &str, p: &Value) -> Value {
         "signin.state" => json!({"t":"reply","ok":true,"result": state(hub, p["fresh"] == true).await}),
         "signin.act" => match act_here(hub, s(p, "provider"), s(p, "action"), s(p, "text")).await {
             // a sign-in just started prints its link within a moment: the answer waits for it a little
-            Ok(()) => { if s(p, "action") == "start" { tokio::time::sleep(Duration::from_millis(1200)).await } json!({"t":"reply","ok":true,"result": state(hub, s(p, "action") == "check").await}) }
+            Ok(()) => { if s(p, "action") == "start" && s(p, "provider") != GOOGLE { tokio::time::sleep(Duration::from_millis(1200)).await } json!({"t":"reply","ok":true,"result": state(hub, s(p, "action") == "check").await}) }
             Err(e) => json!({"t":"reply","ok":false,"error": e}),
         },
         _ => json!({"t":"reply","ok":false,"error":"not a sign-in request"}),
@@ -300,6 +314,58 @@ async fn publish(hub: &Arc<Hub>) {
     let v = if p.link.is_empty() { Value::Null } else { json!({"link": p.link, "name": p.name, "data": p.data, "error": p.error, "at": p.at, "local": local(hub, &p.sync).await, "keymode": p.keymode}) };
     hub.set_info("signin.there", &v.to_string()).await;
 }
+// ---- every machine's summary (Settings, Machines' set-up checklist) ----
+// What each of the owner's linked machines last said of its agents, kept apart from the open panel: the Machines page says "Signed in: Claude.
+// Not signed in yet: Codex." on a machine's row before anyone opens its panel. Asked when the page is opened and when the panel reads that
+// machine; an answer is good for SUMMARY_FOR_S. The info `signin.summary` is `{<link>: {at, error, providers: [{id, title, installed, signed}]}}`.
+static SUMMARIES: Mutex<Vec<(PathBuf, String, Value)>> = Mutex::new(Vec::new());
+static SUMMARIZING: Mutex<Vec<(PathBuf, String)>> = Mutex::new(Vec::new());
+const SUMMARY_FOR_S: u64 = 120;
+const SUMMARY_TRIES: u32 = 6;
+/// A machine's answer cut down to what the checklist says: no session, no link, no code, no account name.
+pub fn summary_of(data: &Value, error: &str, at: u64) -> Value {
+    let providers: Vec<Value> = data["providers"].as_array().into_iter().flatten().filter(|p| s(p, "kind") != GOOGLE)
+        .map(|p| json!({"id": s(p, "id"), "title": s(p, "title"), "installed": p["installed"] == true, "signed": s(p, "signed")})).collect();
+    let synced = data["sync"].as_array().map_or(false, |a| a.iter().any(|x| s(x, "state") == "connected"));
+    json!({"at": at, "error": error, "known": data["providers"].is_array(), "providers": providers, "synced": synced})
+}
+fn keep_summary(hub: &Hub, link: &str, v: Value) {
+    let mut g = SUMMARIES.lock().unwrap();
+    // an error keeps the last good answer's providers: a machine that is away for a minute does not lose its ticks
+    let v = match g.iter().find(|(h, l, _)| *h == hub.cfg.home && l == link) { Some((_, _, old)) if v["known"] != true && old["known"] == true => { let mut o = old.clone(); o["error"] = v["error"].clone(); o["at"] = v["at"].clone(); o } _ => v };
+    g.retain(|(h, l, _)| !(*h == hub.cfg.home && l == link)); g.push((hub.cfg.home.clone(), link.to_string(), v));
+}
+async fn publish_summaries(hub: &Arc<Hub>) {
+    let live: Vec<String> = hub.far_machines().into_iter().map(|x| x.0).collect();
+    let mut m: serde_json::Map<String, Value> = { let mut g = SUMMARIES.lock().unwrap(); g.retain(|(h, l, _)| *h != hub.cfg.home || live.contains(l)); g.iter().filter(|(h, _, _)| *h == hub.cfg.home).map(|(_, l, v)| (l.clone(), v.clone())).collect() };
+    // the provider the uberbot runs on (`@uber`): the one a machine must be signed in to before the uberbot can move there
+    m.insert("@uber".into(), json!(crate::net::homemove::uber_provider(hub).await));
+    hub.set_info("signin.summary", &Value::Object(m).to_string()).await;
+}
+/// Ask every linked machine of the owner's whose summary is old (or all of them, `fresh`) what is installed and signed in there. Returns at once.
+pub fn summarize_soon(hub: &Arc<Hub>, fresh: bool) { summarize(hub, fresh, false); let hub = hub.clone(); tokio::spawn(async move { publish_summaries(&hub).await }); }
+/// The same for the machines never asked yet (one just paired): the finder's pass calls it, so a new machine's set-up list fills by itself.
+pub fn summarize_new(hub: &Arc<Hub>) { summarize(hub, false, true) }
+fn summarize(hub: &Arc<Hub>, fresh: bool, only_new: bool) {
+    let now = now_ms() / 1000;
+    for (link, _, _) in hub.far_machines() {
+        let (have, young) = { let g = SUMMARIES.lock().unwrap(); let x = g.iter().find(|(h, l, _)| *h == hub.cfg.home && *l == link); (x.is_some(), x.map_or(false, |(_, _, v)| now < v["at"].as_u64().unwrap_or(0) + SUMMARY_FOR_S)) };
+        if (only_new && have) || (young && !fresh) { continue }
+        { let mut g = SUMMARIZING.lock().unwrap(); if g.iter().any(|(h, l)| *h == hub.cfg.home && *l == link) { continue } g.push((hub.cfg.home.clone(), link.clone())); }
+        let hub = hub.clone();
+        tokio::spawn(async move {
+            // a machine just paired refuses for its first seconds (it has not yet counted this computer as the owner's), and one waking up
+            // is away for a few: asked again before the page says it could not be asked
+            let mut r = ask(&hub, &link, "signin.state", &json!({"fresh": fresh})).await;
+            for _ in 0..SUMMARY_TRIES { if r.is_ok() { break } tokio::time::sleep(Duration::from_secs(4)).await; r = ask(&hub, &link, "signin.state", &json!({"fresh": fresh})).await; }
+            let at = now_ms() / 1000;
+            keep_summary(&hub, &link, match &r { Ok(d) => summary_of(d, "", at), Err(e) => summary_of(&Value::Null, e, at) });
+            SUMMARIZING.lock().unwrap().retain(|(h, l)| !(*h == hub.cfg.home && *l == link));
+            publish_summaries(&hub).await;
+        });
+    }
+}
+
 /// Whether anything shown runs (a sign-in there, an install there, the sync token's sign-in here): then the panel is asked again soon.
 pub fn busy(info: &Value) -> bool {
     let running = info["data"]["providers"].as_array().into_iter().flatten().any(|p| p["session"]["running"] == true || s(&p["install"], "state") == "running");
@@ -323,6 +389,7 @@ async fn refresh(hub: &Arc<Hub>, fresh: bool) {
     let p = panel(hub); if p.link.is_empty() { return }
     let r = ask(hub, &p.link, "signin.state", &json!({"fresh": fresh})).await;
     let r = settled(hub, &p.link, &p.data, r).await;
+    if let Ok(d) = &r { keep_summary(hub, &p.link, summary_of(d, "", now_ms() / 1000)); publish_summaries(hub).await; }
     put(hub, |x| if x.link == p.link { match r { Ok(d) => { x.data = d; x.error.clear(); x.at = now_ms() / 1000 } Err(e) => x.error = e } });
     publish(hub).await;
 }
@@ -388,8 +455,10 @@ pub async fn act(hub: &Arc<Hub>, action: &str, value: &str, fields: &Value) -> R
             if !s(&r, "error").is_empty() { return Err(s(&r, "error").into()) } Ok(json!({}))
         }
         "machine-signin" | "machine-signin-shell" | "machine-signin-keys" | "machine-signin-secret" | "machine-signin-key" | "machine-signin-stop" | "machine-signin-install" | "machine-signin-check" => {
-            if link.is_empty() || provider(&prov).is_none() { return Err("which machine and which agent?".into()) }
+            if link.is_empty() || !known(&prov) { return Err("which machine and which agent?".into()) }
             let (a, text) = match action {
+                // Google sends the browser back to a loopback address: this hub's own, so a browser on this machine lands here and the address is relayed (`relay`)
+                "machine-signin" if prov == GOOGLE => ("start", google_of(hub).map(|g| g.own_redirect()).unwrap_or_default()),
                 "machine-signin" => ("start", String::new()), "machine-signin-shell" => ("shell", String::new()), "machine-signin-stop" => ("stop", String::new()),
                 "machine-signin-install" => ("install", String::new()), "machine-signin-check" => ("check", String::new()),
                 "machine-signin-key" => ("key", extra), "machine-signin-secret" => ("secret", s(fields, "sikeys").to_string()), _ => ("keys", s(fields, "sikeys").to_string()),
@@ -397,6 +466,8 @@ pub async fn act(hub: &Arc<Hub>, action: &str, value: &str, fields: &Value) -> R
             let before = panel(hub).data;
             let r = ask(hub, &link, "signin.act", &json!({"provider": prov, "action": a, "text": text})).await;
             let r = settled(hub, &link, &before, r).await;
+            if prov == GOOGLE && a == "start" { if let Ok(d) = &r { relay_note(hub, &link, d) } }
+            if let Ok(d) = &r { keep_summary(hub, &link, summary_of(d, "", now_ms() / 1000)); publish_summaries(hub).await; }
             put(hub, |x| if x.link == link { match &r { Ok(d) => { x.data = d.clone(); x.error.clear(); x.at = now_ms() / 1000 } Err(e) => x.error = e.clone() } });
             publish(hub).await; poll(hub);
             r.map(|_| json!({}))
@@ -405,9 +476,64 @@ pub async fn act(hub: &Arc<Hub>, action: &str, value: &str, fields: &Value) -> R
     }
 }
 
+// ---- Google's way back (the machine asking) ----
+// Google sends the browser to a loopback address, which is the machine the browser runs on, never the machine being signed in. A sign-in started
+// there from here names this hub's own `/oauth/google` as that address; when the browser lands on it, the state is one this hub relayed, and the
+// whole address goes to the machine that waits for it, over the signed far link. That machine checks the state and PKCE and keeps its own refresh
+// token; this hub keeps nothing of it. A browser on yet another device (a phone) never lands here: the person pastes the address in the panel.
+
+/// How long a relayed sign-in is remembered (as long as the machine there waits for its browser).
+const RELAY_S: u64 = 900;
+/// (home, state, link, when)
+static RELAYS: Mutex<Vec<(PathBuf, String, String, u64)>> = Mutex::new(Vec::new());
+/// The `state` of the Google sign-in waiting in a machine's answer ("" when none waits).
+pub fn google_state(data: &Value) -> String {
+    let url = data["providers"].as_array().into_iter().flatten().find(|p| s(p, "id") == GOOGLE).filter(|p| p["session"]["running"] == true).map(|p| s(&p["session"], "url").to_string()).unwrap_or_default();
+    crate::google::oauth::param(crate::google::oauth::query(&url), "state")
+}
+fn relay_put(home: &std::path::Path, state: &str, link: &str, now: u64) {
+    if state.is_empty() || link.is_empty() { return }
+    let mut g = RELAYS.lock().unwrap();
+    g.retain(|(h, st, _, at)| now < at + RELAY_S && !(h == home && st == state));
+    g.push((home.to_path_buf(), state.to_string(), link.to_string(), now)); if g.len() > 32 { g.remove(0); }
+}
+/// The machine a state was relayed for, once: a second landing with the same state finds nothing.
+fn relay_take(home: &std::path::Path, state: &str, now: u64) -> Option<String> {
+    if state.is_empty() { return None }
+    let mut g = RELAYS.lock().unwrap();
+    let at = g.iter().position(|(h, st, _, t)| h == home && st == state && now < t + RELAY_S)?;
+    Some(g.remove(at).2)
+}
+fn relay_note(hub: &Hub, link: &str, data: &Value) { relay_put(&hub.cfg.home, &google_state(data), link, now_ms() / 1000) }
+/// The browser came back to this hub with a state it relayed: the address is sent to the machine that started the sign-in. None: not one of ours.
+/// Some(Ok(name)): signed in on `name`; Some(Err): why not.
+pub async fn relay(hub: &Arc<Hub>, state: &str, address: &str) -> Option<Result<String, String>> {
+    let link = relay_take(&hub.cfg.home, state, now_ms() / 1000)?;
+    let name = hub.far_machines().into_iter().find(|(id, _, _)| *id == link).map_or_else(|| "that machine".to_string(), |x| x.1);
+    let r = ask(hub, &link, "signin.act", &json!({"provider": GOOGLE, "action": "keys", "text": address})).await;
+    put(hub, |x| if x.link == link { match &r { Ok(d) => { x.data = d.clone(); x.error.clear(); x.at = now_ms() / 1000 } Err(e) => x.error = e.clone() } });
+    publish(hub).await;
+    Some(r.map(|_| name))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test] fn a_google_sign_in_started_there_is_relayed_once_to_the_machine_that_waits() {
+        let home = std::path::Path::new("/tmp/relay-home-a");
+        let data = json!({"providers":[{"id":"claude","session":{"running":true,"url":"https://claude.ai/oauth?state=CL"}},
+            {"id":"google","session":{"running":true,"url":"https://accounts.google.com/o/oauth2/v2/auth?client_id=c&state=N0nce.aGk&access_type=offline"}}]});
+        assert_eq!(google_state(&data), "N0nce.aGk", "Google's own state, not another provider's link");
+        assert_eq!(google_state(&json!({"providers":[{"id":"google","session":{"running":false,"url":"https://x/?state=old"}}]})), "", "nothing waits");
+        relay_put(home, &google_state(&data), "p1", 1000);
+        assert_eq!(relay_take(std::path::Path::new("/tmp/relay-home-b"), "N0nce.aGk", 1001), None, "another hub's home relays nothing of it");
+        assert_eq!(relay_take(home, "other", 1001), None); assert_eq!(relay_take(home, "", 1001), None);
+        assert_eq!(relay_take(home, "N0nce.aGk", 1001).as_deref(), Some("p1"));
+        assert_eq!(relay_take(home, "N0nce.aGk", 1002), None, "once");
+        relay_put(home, "late", "p1", 1000); assert_eq!(relay_take(home, "late", 1000 + RELAY_S), None, "a sign-in that waited too long");
+        relay_put(home, "", "p1", 1000); relay_put(home, "s", "", 1000); assert_eq!(relay_take(home, "s", 1001), None, "no state or no machine: nothing kept");
+    }
+    #[test] fn google_is_a_provider_of_the_panel_beside_the_clis() { assert!(known("google") && known("claude") && known("codex") && !known("nope") && provider("google").is_none()); }
     #[test] fn a_link_is_found_whole_even_when_it_wraps() {
         let screen = "Browser didn't open? Use the url below to sign in:\n\nhttps://claude.com/cai/oauth/authorize?code=true&client_id=abc&state=XYZ\n\nPaste code here if prompted >";
         assert_eq!(link_in(screen, 500), "https://claude.com/cai/oauth/authorize?code=true&client_id=abc&state=XYZ");
