@@ -142,7 +142,7 @@ impl Backplane {
         // an installed release: the guard moves CURRENT once an update's hub has run cleanly for a while, after this window reconnected, so it is looked at every 20 s
         if std::env::current_exe().ok().and_then(|me|launch::guarded_install(&me)).is_some(){cx.spawn(async move|this,cx|loop{cx.background_executor().timer(Duration::from_secs(20)).await;if this.update(cx,|this,_|this.to_moved_build()).is_err(){break}}).detach();}
         {let weak=cx.entity().downgrade();window.on_window_should_close(cx,move|_,cx|{let _=weak.update(cx,|this,_|this.close_window());std::process::exit(0)});}
-        Self{pair,paired,hubs:hubs::load(),hub_menu:false,has_hub,input,data:Value::Null,status:"Connecting…".into(),note:String::new(),error:art::assets_missing().unwrap_or_default(),tx,selected:String::new(),drafts:saved.clone(),sent_wait:None,started,usable:false,first_frame:false,script_done:false,timeline:ListState::new(0,ListAlignment::Bottom,px(screens::timeline::RUNWAY)),cats:art::Cats::new(),links_sent:false,links_last:String::new(),sidebar_open:local.sidebar_open,models_pending:false,local,project_page:None,arm_new:None,echo_seq:0,thread_cache:Vec::new(),thread_source:"hub",confirm:None,ack_pending:None,recording:None,ui_epoch:0,controls:Vec::new(),ctl_last:String::new(),probes_last:String::new(),last_layout:String::new(),win_op:None,wake_at:None,reconnected:false,had_hello:false,hub_update_timer:false,app_update_timer:false,hub_upd_ready:false,click_info:None,timing:None,applied_at:None,apply_ms:0.0,render_us:0,swatches,gallery,fonts,theme_override:theme.as_deref().map(|t|t=="light"),script_window:window.window_handle(),steps,pending:None,seq:0,want_focus:false,script_total,screens:{let mut s=screens::Screens::new(cx,target,drafts_path,saved);s.elsewhere=elsewhere;s}}
+        Self{pair,paired,hubs:hubs::load(),hub_menu:false,has_hub,input,data:Value::Null,status:"Connecting…".into(),note:String::new(),error:art::assets_missing().unwrap_or_default(),tx,selected:String::new(),drafts:saved.clone(),sent_wait:None,started,usable:false,first_frame:false,script_done:false,timeline:ListState::new(0,ListAlignment::Bottom,px(screens::timeline::LIST_OVERDRAW)),cats:art::Cats::new(),links_sent:false,links_last:String::new(),sidebar_open:local.sidebar_open,models_pending:false,local,project_page:None,arm_new:None,echo_seq:0,thread_cache:Vec::new(),thread_source:"hub",confirm:None,ack_pending:None,recording:None,ui_epoch:0,controls:Vec::new(),ctl_last:String::new(),probes_last:String::new(),last_layout:String::new(),win_op:None,wake_at:None,reconnected:false,had_hello:false,hub_update_timer:false,app_update_timer:false,hub_upd_ready:false,click_info:None,timing:None,applied_at:None,apply_ms:0.0,render_us:0,swatches,gallery,fonts,theme_override:theme.as_deref().map(|t|t=="light"),script_window:window.window_handle(),steps,pending:None,seq:0,want_focus:false,script_total,screens:{let mut s=screens::Screens::new(cx,target,drafts_path,saved);s.elsewhere=elsewhere;s}}
     }
     /// What the window's close keeps before the process exits: the drafts written (bounded, normally a few ms) and a screen recording ended.
     /// (KiCad's holders first: out of every container before the process ends, kicad_pane::release_all)
@@ -213,7 +213,7 @@ impl Backplane {
             // holds something: the Add project dialog opens on it, where Add takes it as it is
             Event::Data(tag,v) if tag=="project-made" => { let now=self.input.read(cx).content.to_string(); if screens::sidebox::makes_project(&now) { self.input.update(cx,|i,cx|i.set(String::new(),cx)); self.drafts.remove(&self.selected); self.screens.drafts.set(&self.selected,""); let _=self.tx.try_send(Command::Draft(String::new())); } if let Some(n)=v.as_str().filter(|n|!n.is_empty()) { self.note=crate::i18n::trs(n); } cx.notify(); }
             Event::Data(tag,v) if tag=="project-exists" => { self.arm_new=None; if let Some(d)=v.as_str() { let _=self.tx.try_send(Command::Action("proj-exists".into(),d.to_string())); } cx.notify(); }
-            Event::Data(tag, v) if tag == "dock-probe" => screens::plotview::dock_probe_reply(self, &v),
+            Event::Data(tag, v) if tag == "dock-probe" => screens::plotview::dock_probe_reply(self, &v, cx),
             Event::Data(tag, v) if tag == "dock-watch" => self.dock_watch(&v, cx),
             Event::Data(tag,v) if tag==streamer::TAG => self.streamer_ids(&v,cx),
             Event::Data(tag,v) if tag=="hubupd" => { if self.hub_upd_ready && selfupdate::hub_said(&v) { self.app_check(cx); } cx.notify(); }
@@ -222,7 +222,7 @@ impl Backplane {
             Event::Data(tag,v) if tag=="xsel-tap" => { eprintln!("GPUI_LOG {}",serde_json::json!({"event":"xprobe_tap","ok":v["ok"],"kicad":v["kicad"],"found":v["found"],"error":v["error"]})); }
             Event::Data("thread-context", v) => screens::thread_context::got(self, v, cx),
             Event::Data("layout-refusal", v) => screens::tile_menu::refused(self, &v, cx),
-            Event::Data(tag,v)=>if tag=="google-changed" {screens::google::changed(self)} else if tag=="google" {screens::google::got(self,v,cx)} else if tag=="acct-moveall" {screens::accounts::moved(self,&v)} else {screens::accounts::got(self,v,cx)},
+            Event::Data(tag,v)=>if tag=="enterprise-changed" {screens::enterprise::changed(self)} else if tag=="enterprise" {screens::enterprise::got(self,v,cx)} else if tag=="google-changed" {screens::google::changed(self)} else if tag=="google" {screens::google::got(self,v,cx)} else if tag=="acct-moveall" {screens::accounts::moved(self,&v)} else {screens::accounts::got(self,v,cx)},
             Event::Voice(f)=>self.voice_frame(f,cx),
             Event::Rpc("voice",ok,why)=>{if !ok{self.error=why;}},
             // the first message of a thread a page's Send made: refused, the text comes back (never merged) and the error shows; taken, it is done
@@ -234,10 +234,14 @@ impl Backplane {
             Event::GpNotice(v)=>self.gp_notice(&v,cx),
             Event::Rpc("project-push",ok,why)=>{ if !ok { self.error=why; } let pid=self.screens.projects.home.pid.clone(); if !pid.is_empty() { screens::projects::ask_home(self,&pid); } cx.notify(); },
             Event::Rpc("hubchk",_,_)=>{cx.spawn(async move|this,cx|{for secs in [3,17] {cx.background_executor().timer(Duration::from_secs(secs)).await;if this.update(cx,|this,cx|this.ask_hub_update(cx)).is_err(){break}}}).detach();},
+            // Delete message (screens/msgdel.rs): the hub's refusal is shown; what it deleted leaves with the view's next picture
+            Event::Rpc("msg-delete",ok,why)=>{screens::msgdel::replied(&mut self.screens.delete_ask,&mut self.error,ok,&why);
+                if let Some(screens::msgdel::Target::Message{thread,id})=self.screens.delete_sent.take() {if ok&&thread==self.selected {self.drop_row(&id,cx);}}
+                cx.notify();},
             Event::Rpc("mgmt",ok,why)=>{self.screens.mgmt.error=if ok{String::new()}else{why};cx.notify();},
             Event::Rpc("models-fav",ok,why)=>self.picker_fav_replied(ok,&why,cx),
             Event::Rpc("models-fav-migrate",ok,why)=>self.picker_fav_migrate_replied(ok,&why,cx),
-            Event::Rpc(tag,ok,why)=>if tag=="term"{if !ok{self.error=format!("Terminal: {why}");}}else if tag=="google"{screens::google::done(self,ok,&why)}else if tag.starts_with("acct"){screens::accounts::done(self,tag,ok,&why,cx)}else if tag=="fileopen" {if !ok {self.error=why;}} else if tag=="plan" {screens::mgmt_plan::answered(self,ok,&why,cx)} else if tag.starts_with("files") {screens::filesui::rpc_done(self,tag,ok,&why,cx)} else {screens::settings::rpc_done(self,tag,ok,&why,cx)},
+            Event::Rpc(tag,ok,why)=>if tag=="term"{if !ok{self.error=format!("Terminal: {why}");}}else if tag=="enterprise"{screens::enterprise::done(self,ok,&why)}else if tag=="google"{screens::google::done(self,ok,&why)}else if tag.starts_with("acct"){screens::accounts::done(self,tag,ok,&why,cx)}else if tag=="fileopen" {if !ok {self.error=why;}} else if tag=="plan" {screens::mgmt_plan::answered(self,ok,&why,cx)} else if tag.starts_with("files") {screens::filesui::rpc_done(self,tag,ok,&why,cx)} else {screens::settings::rpc_done(self,tag,ok,&why,cx)},
             Event::PlotTooBig(n)=>self.screens.plot.too_big(n),
             Event::Refs(r)=>{ if r.get("resolved").is_some() { screens::histbar::resolved(self,&r,cx); } else { self.screens.plots[0].hist.refs=screens::plot::refs_of(&r); } cx.notify(); }
             Event::Steps(r)=>{ self.screens.plots[0].hist.steps=screens::histbar::steps_of(&r); screens::histbar::arrived(self); cx.notify(); }
@@ -245,7 +249,7 @@ impl Backplane {
             Event::BrowserDownload(owner,id,name,error)=>{if let Some((o,page))=&self.screens.browser {if *o==owner {let page=page.clone();page.update(cx,|p,cx|p.take_download(&id,&name,&error,cx));}}},
             Event::BrowserTabs(owner,text)=>{if let Some((o,page))=&self.screens.browser {if *o==owner {let page=page.clone();page.update(cx,|p,cx|p.set_tabs(&text,cx));}}},
             Event::ViewShow(thread,kind,path,frame,token)=>{self.view_show(&thread,&kind,&path,&token,cx);self.kicad_bring(&thread,&frame,cx);self.solidcraft_follow(&thread,&path,cx);},
-            Event::Pick(info)=>{ let slot=self.screens.pick_slot.unwrap_or(0); let card=screens::plot::card(&info); let pv=self.screens.pv(slot); if pv.picked.is_some() { pv.card=card.clone(); } if let Some(c)=card { screens::plotview::cross_probe(self,slot,&c); } screens::plotview::report_state(self); cx.notify(); }
+            Event::Pick(info)=>{ let slot=self.screens.pick_slot.unwrap_or(0); let card=screens::plot::card(&info); let pv=self.screens.pv(slot); if pv.picked.is_some() { pv.card=card.clone(); } if let Some(c)=card { screens::plotview::cross_probe(self,slot,&c); } screens::plotview::flush_pending_ctx(self, slot, cx); screens::plotview::report_state(self); cx.notify(); }
             Event::Probe(slot,m) if slot>=3=>{ screens::plotview::frame_on(self,slot-3,&m); cx.notify(); }
             Event::Probe(slot,m)=>{ eprintln!("GPUI_LOG {}",serde_json::json!({"event":"probe_lit","slot":slot,"n":m.len()})); let pv=self.screens.pv(slot); if pv.lit.len()<20000 { pv.lit.extend(m); } cx.notify(); }
             Event::Status(s)=>{let back=s!=self.status;if s!=self.status {eprintln!("GPUI_LOG {}",serde_json::json!({"status":s})); /* always-on dictation: the hub says whether it is wanted here */ if s=="Connected" {let _=self.tx.try_send(Command::Rpc("bots.voice".into(),screens::settings::Secret(serde_json::json!({"op":"always"})),"voice"));}}self.status=s;if self.status=="Connected"{/* (every shown view says Connected: while setup is up its refusal stays until the person presses something there, or it would be gone before it was read) */ if hub::clears_on_connect(&self.error,self.data["tour"].is_object(),back){self.error.clear();}screens::hubbar::connected(&mut self.screens.hubbar);self.send_unsent();}},
@@ -398,8 +402,32 @@ impl Backplane {
     /// The viewer of the project whose page is on show: the project's thread `id` becomes the one selected (its viewer is the project's) with the page left up,
     /// and the page of `kind` opens once that thread is here (projects::sync).
     pub(crate) fn page_viewer(&mut self,id:String,kind:&'static str,cx:&mut Context<Self>){
-        self.screens.projects.view_edit=Some((id.rsplit('|').next().unwrap_or("").to_string(),kind));
+        self.screens.projects.view_edit=Some((id.rsplit('|').next().unwrap_or("").to_string(),kind));self.page_under(id,cx);}
+    /// The project's thread `id` goes under the page on show (selected, the page and its box left as they are).
+    fn page_under(&mut self,id:String,cx:&mut Context<Self>){
         let (page,keep)=(self.project_page.clone(),self.input.read(cx).content.to_string());self.select_id(id,cx);self.project_page=page;self.input.update(cx,|i,cx|i.set(keep,cx));}
+    /// A rail press (`id`; `add`: its + or Shift) while a project's page is on show over a thread that is not the project's: it is done on the
+    /// project (screens::projects::page_do), on the thread that carries the page's panes. A project with no thread gets its first one here, once,
+    /// with no message and the page left up. False when the press is not the page's to take (no page, or the project's own thread is under it).
+    pub(crate) fn page_press(&mut self,id:&str,add:bool,cx:&mut Context<Self>)->bool{
+        let Some(pid)=self.project_page.clone().filter(|p|screens::projects::page_foreign(&self.data,Some(p),&self.selected)) else {return false};
+        let Some(what)=screens::projects::page_do(id,add) else {return id!="commands"};
+        let host=screens::projects::page_host(&self.data,&pid);
+        if !host.is_empty(){self.page_act(host,what,cx);return true}
+        if self.screens.projects.host_wait.is_none()&&self.status=="Connected" {let _=self.tx.try_send(Command::Action("new-thread".into(),pid.clone()));}
+        self.screens.projects.host_wait=Some((pid,what,Instant::now()));cx.notify();true}
+    /// `what` done on the page's host thread `id`, which goes under the page.
+    pub(crate) fn page_act(&mut self,id:String,what:screens::projects::PageDo,cx:&mut Context<Self>){
+        use screens::projects::PageDo;
+        let raw=id.rsplit('|').next().unwrap_or("").to_string();
+        match what {
+            PageDo::View(kind)=>self.page_viewer(id,kind,cx),
+            PageDo::Add(kind)=>{self.screens.projects.add_edit=Some((raw,kind));self.page_under(id,cx);}
+            // (the hub takes them in order: the thread selected, then its Diff)
+            PageDo::Diff=>{self.page_under(id,cx);let _=self.tx.try_send(Command::Action("diff".into(),String::new()));}
+            PageDo::Terminal=>{self.page_under(id,cx);self.screens.projects.term_want=true;}
+        }
+        cx.notify();}
     /// An action for the hub from a click or key; one that goes somewhere (projects::leaves_page) closes the project's page first.
     pub fn go(&mut self,action:&str,value:String,cx:&mut Context<Self>){if action=="open-thread" {if !value.is_empty() {self.select_id(value,cx);} return} if screens::projects::leaves_page(action)&&self.project_page.take().is_some(){self.ui_epoch+=1;}let _=self.tx.try_send(Command::Action(action.into(),value));cx.notify();}
     pub(crate) fn select_id(&mut self,id:String,cx:&mut Context<Self>) {let page_open=self.project_page.take().is_some();self.ui_epoch+=1;self.screens.panels.sub_view=None;
