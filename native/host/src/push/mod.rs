@@ -29,6 +29,9 @@ use tokio::sync::mpsc;
 pub const BOOK: &str = "push.book";
 pub const QUIET: &str = "notify.quiet";
 pub const QUIET_URGENT: &str = "notify.quiet.urgent";
+pub const SOUND: &str = "notify.sound";
+/// Whether notification sounds are enabled (on by default; only explicit `"off"` mutes).
+pub fn sound_on(v: Option<&str>) -> bool { v != Some("off") }
 pub const BURST: &str = "push.burst.s";
 /// Quiet hours until the person sets their own ("off" turns them off).
 pub const QUIET_DEFAULT: &str = "22:00-07:00";
@@ -380,7 +383,7 @@ impl Worker {
         let b: Value = serde_json::from_str(v).unwrap_or(Value::Null);
         let (thread, purpose) = (b["thread"].as_str().unwrap_or("").to_string(), b["purpose"].as_str().unwrap_or("").to_string());
         let at = b["at"].as_u64().filter(|a| *a > 0).unwrap_or_else(now_s);
-        let title = { let m = self.hub.model.lock().await; m.threads.get(&thread).map(|t| t.title.clone()).unwrap_or_default() };
+        let title = { let m = self.hub.model.read().await; m.threads.get(&thread).map(|t| t.title.clone()).unwrap_or_default() };
         let (e, home) = { let w = self.bots.world().await; (secret_order(&w, name, &thread, &secret_say(name, &purpose, &title, false), at), w.triage_thread()) };
         let Some(e) = e else { eprintln!("push: an agent asked for the secret {name} and there is no uberbot to alert the phones"); return };
         // the uberbot's conversation: the ask in its own words, linking to the masked box (a `tell:` line, as notify_person writes from a private turn)
@@ -430,18 +433,19 @@ impl Worker {
     async fn deliver(&mut self, mut items: Vec<Item>) {
         let now = now_s();
         let (devices, home) = { let w = self.bots.world().await; (w.devices.values().cloned().collect::<Vec<_>>(), w.triage_thread()) };
-        let title = { let m = self.hub.model.lock().await; items.first().and_then(|i| m.threads.get(&i.thread)).map(|t| t.title.clone()).unwrap_or_default() };
+        let title = { let m = self.hub.model.read().await; items.first().and_then(|i| m.threads.get(&i.thread)).map(|t| t.title.clone()).unwrap_or_default() };
         let say = collapse(&items, &title, &home, &format!("{now}-{}", items.len()));
         for i in &mut items { i.key = say.key.clone() }
         self.book.open.extend(items.iter().cloned()); self.book.last = now; self.book.trim(now);
         let through = self.hub.setting(QUIET_URGENT).await.as_deref() == Some("on") && say.reason == "needs_you";
         let badge = self.book.badge(self.asks());
-        let frame = apns::Frame::alert(&say, badge);
+        let sound = sound_on(self.hub.setting(SOUND).await.as_deref());
+        let frame = apns::Frame::alert_with_sound(&say, badge, sound);
         let hearing: Vec<&Device> = devices.iter().filter(|d| hears(d, through)).collect();
         // no APNs key of this hub's own: the person's Enterprise gateway holds it (the phone registers its token there). Test doubles and the sink keep the carrier's path.
         let gate = if std::env::var_os("BACKPLANE_PUSH_SINK").is_none() && apns::credentials(&self.hub).await.is_none() { enterprise::credentials(&self.hub).await } else { None };
         let (sent, why) = match &gate { Some((url, token)) => enterprise::send(&self.hub, url, token, &frame, through).await, None => self.send(hearing.iter().copied(), &frame).await };
-        let ev = json!({"$":"PushSent","key":say.key,"thread":say.thread,"ask":say.ask,"kind":say.reason,"title":say.title,"body":say.body,"badge":badge,"through":through,"sent":sent,"why":if sent > 0 { "" } else { why.as_deref().unwrap_or("") },"link":say.link,"at":now});
+        let ev = json!({"$":"PushSent","key":say.key,"thread":say.thread,"ask":say.ask,"kind":say.reason,"title":say.title,"body":say.body,"badge":badge,"through":through,"sound":sound,"sent":sent,"why":if sent > 0 { "" } else { why.as_deref().unwrap_or("") },"link":say.link,"at":now});
         let _ = self.hub.commit(&ev).await;
         if !hearing.is_empty() || sent > 0 || (gate.is_some() && why.is_some()) { self.undelivered(if sent > 0 { None } else { why }, &home, now).await }
         self.save().await;

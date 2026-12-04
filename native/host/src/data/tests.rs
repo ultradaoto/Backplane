@@ -70,10 +70,10 @@ async fn ask(ws: &mut Ws, id: u64, m: &str, p: Value) -> Value {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)] async fn data_hello_capabilities_and_both_encodings() {
-    assert_eq!(crate::hub::capabilities()["data"]["proto"], "data/1"); assert_eq!(crate::hub::capabilities()["data"]["features"], json!(["images", "actions", "search", "models", "mentions", "bots", "notify", "viewers", "files", "browser", "diff", "review", "fold", "picker", "voice", "order", "layers", "onboard", "push", "settled", "commands", "work", "star", "accounts", "machines", "history", "terms", "links", "devices", "queue", "buy", "status", "subview", "find", "notifysettings", "ring", "hubOffer", "swarm", "sections", "telemetryNotice", "mcpsettings", "skillsettings", "fabprofile", "plan", "mgmt", "replyImages", "cats", "projectcard", "termChat", "copy", "reviewmode", "rail", "gerbers", "follow", "unanswered", "browserstart", "restarting", "fileLinks", "layout", "clone", "reply", "deflate", "open", "shell", "home", "fork", "blobs", "keptChunks", "threadContext", "noProvider", "projecthome", "ringnotes", "chats", "solidcraftWeb"]));
+    assert_eq!(crate::hub::capabilities()["data"]["proto"], "data/1"); assert_eq!(crate::hub::capabilities()["data"]["features"], json!(["images", "actions", "search", "models", "mentions", "bots", "notify", "viewers", "files", "browser", "diff", "review", "fold", "picker", "voice", "order", "layers", "onboard", "push", "settled", "commands", "work", "star", "accounts", "machines", "history", "terms", "links", "devices", "queue", "buy", "status", "subview", "find", "notifysettings", "ring", "hubOffer", "swarm", "sections", "telemetryNotice", "mcpsettings", "skillsettings", "fabprofile", "plan", "mgmt", "replyImages", "cats", "projectcard", "termChat", "copy", "reviewmode", "rail", "gerbers", "follow", "browserstart", "restarting", "fileLinks", "layout", "clone", "reply", "deflate", "open", "shell", "home", "fork", "blobs", "keptChunks", "threadContext", "noProvider", "projecthome", "ringnotes", "chats", "solidcraftWeb", "delete", "rail.project"]));
     let (_h, port) = up("hello").await;
     let mut ws = open(port, "&enc=json").await; let v = next(&mut ws).await;
-    assert_eq!((v["t"].as_str(), v["proto"].as_str()), (Some("hello"), Some("data/1"))); assert_eq!(v["hub"], format!("127.0.0.1:{port}"), "the hub as asked (the Host header)"); assert!(v["name"].is_string(), "the machine's name: {v}"); assert_eq!(v["features"], json!(["images", "actions", "search", "models", "mentions", "bots", "notify", "viewers", "files", "browser", "diff", "review", "fold", "picker", "voice", "order", "layers", "onboard", "push", "settled", "commands", "work", "star", "accounts", "machines", "history", "terms", "links", "devices", "queue", "buy", "status", "subview", "find", "notifysettings", "ring", "hubOffer", "swarm", "sections", "telemetryNotice", "mcpsettings", "skillsettings", "fabprofile", "plan", "mgmt", "replyImages", "cats", "projectcard", "termChat", "copy", "reviewmode", "rail", "gerbers", "follow", "unanswered", "browserstart", "restarting", "fileLinks", "layout", "clone", "reply", "deflate", "open", "shell", "home", "fork", "blobs", "keptChunks", "threadContext", "noProvider", "projecthome", "ringnotes", "chats", "solidcraftWeb"]), "a hub from before images does not list it"); assert!(v["now"].as_u64().unwrap() > 1_600_000_000_000);
+    assert_eq!((v["t"].as_str(), v["proto"].as_str()), (Some("hello"), Some("data/1"))); assert_eq!(v["hub"], format!("127.0.0.1:{port}"), "the hub as asked (the Host header)"); assert!(v["name"].is_string(), "the machine's name: {v}"); assert_eq!(v["features"], json!(["images", "actions", "search", "models", "mentions", "bots", "notify", "viewers", "files", "browser", "diff", "review", "fold", "picker", "voice", "order", "layers", "onboard", "push", "settled", "commands", "work", "star", "accounts", "machines", "history", "terms", "links", "devices", "queue", "buy", "status", "subview", "find", "notifysettings", "ring", "hubOffer", "swarm", "sections", "telemetryNotice", "mcpsettings", "skillsettings", "fabprofile", "plan", "mgmt", "replyImages", "cats", "projectcard", "termChat", "copy", "reviewmode", "rail", "gerbers", "follow", "browserstart", "restarting", "fileLinks", "layout", "clone", "reply", "deflate", "open", "shell", "home", "fork", "blobs", "keptChunks", "threadContext", "noProvider", "projecthome", "ringnotes", "chats", "solidcraftWeb", "delete", "rail.project"]), "a hub from before images does not list it"); assert!(v["now"].as_u64().unwrap() > 1_600_000_000_000);
     // the default is binary CBOR with plain string keys
     let mut c = open(port, "").await; let m = tokio::time::timeout(Duration::from_secs(5), c.next()).await.unwrap().unwrap().unwrap();
     let Message::Binary(b) = m else { panic!("binary") }; assert!(b.windows(5).any(|w| w == b"proto"), "plain keys, not the hub's dictionary");
@@ -381,7 +381,7 @@ impl crate::api::RpcHandler for PushState {
 
 #[test] fn notify_says_what_the_gate_sent() {
     let n = ext::notify_of(&json!({"$":"PushSent","kind":"needs_you","thread":"t1","ask":"a1","key":"push-1","title":"Bub","body":"Approve?","badge":2,"through":false,"sent":1,"at":9}));
-    assert_eq!(n, json!({"kind":"needs_you","thread":"t1","ask":"a1","key":"push-1","title":"Bub","body":"Approve?","badge":2,"through":false,"link":""}));
+    assert_eq!(n, json!({"kind":"needs_you","thread":"t1","ask":"a1","key":"push-1","title":"Bub","body":"Approve?","badge":2,"through":false,"sound":true,"link":""}));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)] async fn data_activity_arrives_ready_to_fold_in_the_desktops_words() {
@@ -945,6 +945,7 @@ async fn viewer_rail_returns_hub_rail_for_local_and_far_threads() {
     let mut ws = open(port, "&enc=json").await;
     let hello = next(&mut ws).await;
     assert!(hello["features"].as_array().unwrap().iter().any(|f| f == "rail"));
+    assert!(hello["features"].as_array().unwrap().iter().any(|f| f == "rail.project"), "a client asks viewer.rail for a project only of a hub that says so");
 
     // Local thread: exact match against the shared rail builder for the thread's design root
     let root = crate::files::kicad::canonical::design_root("/tmp/alpha");
@@ -954,7 +955,7 @@ async fn viewer_rail_returns_hub_rail_for_local_and_far_threads() {
     assert_eq!(r["result"]["mode"], "viewer");
     let expected_local = serde_json::to_value(rail(RailInput {
         board: src.board, schematic: src.schematic, mech: src.mech, gerbers: src.gerbers,
-        simulation: false, altium: src.altium, page: "files", diff: false, no_project: false, present: &[],
+        simulation: false, altium: src.altium, page: "files", diff: false, no_project: false, ..Default::default()
     })).unwrap();
     assert_eq!(r["result"]["rail"], expected_local);
     assert_eq!(r["result"]["has"], json!({"board": src.board, "schematic": src.schematic, "mech": src.mech, "gerbers": src.gerbers}));
@@ -969,7 +970,7 @@ async fn viewer_rail_returns_hub_rail_for_local_and_far_threads() {
     assert_eq!(rd["ok"], true);
     let expected_diff = serde_json::to_value(rail(RailInput {
         board: src.board, schematic: src.schematic, mech: src.mech, gerbers: src.gerbers,
-        simulation: false, altium: src.altium, page: "files", diff: true, no_project: false, present: &[],
+        simulation: false, altium: src.altium, page: "files", diff: true, no_project: false, ..Default::default()
     })).unwrap();
     assert_eq!(rd["result"]["rail"], expected_diff);
 
@@ -979,10 +980,44 @@ async fn viewer_rail_returns_hub_rail_for_local_and_far_threads() {
     assert_eq!(rf["result"]["mode"], "viewer");
     let expected_far = serde_json::to_value(rail(RailInput {
         board: true, schematic: true, mech: true, gerbers: false,
-        simulation: false, altium: false, page: "board", diff: false, no_project: false, present: &[],
+        simulation: false, altium: false, page: "board", diff: false, no_project: false, ..Default::default()
     })).unwrap();
     assert_eq!(rf["result"]["rail"], expected_far);
     assert_eq!(rf["result"]["has"], json!({"board": true, "schematic": true, "mech": true, "gerbers": false}));
+
+    // A room's page has no thread: the hub's list folds every entry but the terminal, for every client alike
+    let rr = ask(&mut ws, 5, "viewer.rail", json!({"room":"r1"})).await;
+    assert_eq!((rr["ok"].clone(), rr["result"]["mode"].clone()), (json!(true), json!("room")), "{rr}");
+    let drawn: Vec<&str> = rr["result"]["rail"].as_array().unwrap().iter().filter(|r| r["fold"] != true).map(|r| r["id"].as_str().unwrap()).collect();
+    assert_eq!(drawn, ["terminal"]);
+    assert!(rr["result"]["rail"].as_array().unwrap().iter().filter(|r| r["id"] != "terminal").all(|r| r["state"] == "disabled" && r["why"] == "Open a thread to use this"));
+
+    // A project's page: the list of the project's thread that carries its panes (`host`), which every thread-keyed call takes as it is
+    let rp = ask(&mut ws, 30, "viewer.rail", json!({"project":"p1","page":"files"})).await;
+    assert_eq!((rp["ok"].clone(), rp["result"]["mode"].clone()), (json!(true), json!("project")), "{rp}");
+    let host = rp["result"]["host"].as_str().unwrap().to_string();
+    assert!(!host.is_empty(), "{rp}");
+    let same = ask(&mut ws, 31, "viewer.rail", json!({"thread":host,"page":"files"})).await;
+    assert_eq!((&rp["result"]["rail"], &rp["result"]["has"]), (&same["result"]["rail"], &same["result"]["has"]), "one source: the host's own list");
+    assert!(rp["result"]["rail"].as_array().unwrap().iter().all(|r| r["why"] != "Open a thread to use this"), "never the room's fold");
+    // `prefer` holds the host while it is one of the project's; a thread of another project is not taken
+    assert_eq!(ask(&mut ws, 32, "viewer.rail", json!({"project":"p1","prefer":"t1"})).await["result"]["host"], "t1");
+    assert_eq!(ask(&mut ws, 33, "viewer.rail", json!({"project":"p1","prefer":"t_noroot"})).await["result"]["host"], json!(host));
+    // a project with no thread: its own folder's list, nothing folded for want of a thread, carried by the folder's standing name until `ensure` makes the one thread
+    let dir = crate::plat::tmp::dir("data-viewer-rail-proj");
+    hub.commit(&json!({"$":"ProjectCreated","id":"p_new","title":"fresh","root":dir.to_string_lossy(),"at":1700000050})).await.unwrap();
+    let r0 = ask(&mut ws, 34, "viewer.rail", json!({"project":"p_new","page":"files"})).await;
+    assert_eq!((r0["result"]["mode"].clone(), r0["result"]["host"].clone()), (json!("project"), json!("project-home-p_new")), "{r0}");
+    let drawn: Vec<&str> = r0["result"]["rail"].as_array().unwrap().iter().filter(|r| r["fold"] != true && r["group"] != "layout").map(|r| r["id"].as_str().unwrap()).collect();
+    assert_eq!(drawn, ["files", "diff", "browser", "terminal"], "a folder with no design is a code project's rail");
+    let made = ask(&mut ws, 35, "viewer.rail", json!({"project":"p_new","ensure":true})).await;
+    let first = made["result"]["host"].as_str().unwrap().to_string();
+    assert!(!first.is_empty(), "{made}");
+    assert_eq!(ask(&mut ws, 36, "viewer.rail", json!({"project":"p_new","ensure":true})).await["result"]["host"], json!(first), "one thread, however often it is asked");
+    assert_eq!(hub.model().await.threads.iter().filter(|(_, t)| t.project == "p_new").count(), 1);
+    for (i, pr) in ["nope", "L~p1", crate::sidebar::CHATS].iter().enumerate() {
+        assert_eq!(ask(&mut ws, 40 + i as u64, "viewer.rail", json!({"project":pr})).await["ok"], false, "{pr}");
+    }
 
     // Refused cases: unknown/deleted/unshown/rootless linked threads, unknown local, rootless local
     for (i, th) in ["L~nope", "L~del", "L~noroot", "H~t1", "nope", "t_noroot"].iter().enumerate() {
@@ -1133,14 +1168,12 @@ async fn socket_with_browser_enforces_policy_activity_and_revoke_over_generic_st
 }
 
 #[tokio::test]
-async fn viewer_follow_and_hello_theme_and_unanswered_on_data1() {
-    let unans = crate::agents::unanswered::value(&[("m1".into(), "Status?".into(), 100)]);
+async fn viewer_follow_and_hello_theme_on_data1() {
     let more = format!(
-        "{}\n{}\n{}\n{}\n",
+        "{}\n{}\n{}\n",
         json!({"$":"SettingSet","key":"ui.theme","value":"light","at":1700000040}),
         json!({"$":"SettingSet","key":"ui.lang","value":"en","at":1700000041}),
         json!({"$":"TurnChanged","thread":"t1","state":"running","at":1700000042}),
-        json!({"$":"SettingSet","key":crate::agents::unanswered::key("t1"),"value":unans,"at":1700000043}),
     );
     let (hub, port) = up_with("viewer-follow-unans", &more).await;
     let (mut ws, _) = connect_async(format!("ws://127.0.0.1:{port}/ws?data=1&enc=json&token=tok")).await.unwrap();
@@ -1148,12 +1181,12 @@ async fn viewer_follow_and_hello_theme_and_unanswered_on_data1() {
     assert_eq!(hello["theme"], "light");
     assert_eq!(hello["locale"], "en");
     let feats: Vec<&str> = hello["features"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
-    for f in ["follow", "unanswered"] { assert!(feats.contains(&f), "missing feature {f}"); }
+    assert!(feats.contains(&"follow"), "missing feature follow"); assert!(!feats.contains(&"unanswered"), "the hasn't-answered notice is gone");
 
     ws.send(Message::Text(json!({"id":1,"m":"thread.entries","p":{"thread":"t1"}}).to_string().into())).await.unwrap();
     let en: Value = serde_json::from_str(&ws.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
     assert_eq!(en["ok"], true);
-    assert_eq!(en["result"]["unanswered"]["text"], "Status?");
+    assert!(en["result"].get("unanswered").is_none(), "no hasn't-answered notice");
 
     ws.send(Message::Text(json!({"id":2,"m":"viewer.follow","p":{"thread":"t1","action":"on"}}).to_string().into())).await.unwrap();
     let f1: Value = serde_json::from_str(&ws.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
@@ -1242,7 +1275,7 @@ async fn socket_with_browser_closes_immediately_on_web_enabled_setting_set() {
 async fn socket_with_browser_drops_in_flight_handle_reply_when_disabled_mid_call() {
     struct HeldRpc { started: Arc<tokio::sync::Notify>, release: Arc<tokio::sync::Notify> }
     impl RpcHandler for HeldRpc {
-        fn methods(&self) -> &'static [&'static str] { &["thread.again"] }
+        fn methods(&self) -> &'static [&'static str] { &["thread.quota"] }
         fn call<'a>(&'a self, _h: &'a Arc<Hub>, _w: &'a Caller, id: &'a Value, _m: &'a str, _p: &'a Value) -> Fut<'a, Vec<Value>> {
             let (started, release, id) = (self.started.clone(), self.release.clone(), id.clone());
             Box::pin(async move {
@@ -1269,7 +1302,7 @@ async fn socket_with_browser_drops_in_flight_handle_reply_when_disabled_mid_call
     let (mut ws, _) = tokio_tungstenite::client_async("ws://bp.ts.net/ws?data=1&enc=json", client_io).await.unwrap();
     let _hello: Value = serde_json::from_str(&ws.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
 
-    ws.send(Message::Text(json!({"id":1,"m":"thread.again","p":{"thread":"t1"}}).to_string().into())).await.unwrap();
+    ws.send(Message::Text(json!({"id":1,"m":"thread.quota","p":{"thread":"t1","action":"x"}}).to_string().into())).await.unwrap();
     tokio::time::timeout(Duration::from_secs(1), started.notified()).await.unwrap();
     // Disable web access while handle() is mid-flight, then release the handler
     hub.hub.commit(&json!({"$":"SettingSet","key":"web.enabled","value":"0","at":1700000051})).await.unwrap();
@@ -1785,6 +1818,53 @@ fn probed_models(installed: &[&str]) -> Value {
     assert_eq!(r5["result"]["kind"], "none", "{r5}");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)] async fn bot_thread_rejects_relative_paths_and_routes_absolute_to_longest_project() {
+    let base = crate::plat::tmp::canonical("bot-rel-resolve");
+    let bot_dir = base.join("bots/b1");
+    let parent_proj = base.join("parent");
+    let nested_proj = parent_proj.join("sub");
+    for d in [bot_dir.join("mech"), parent_proj.join("docs"), nested_proj.join("mech")] {
+        std::fs::create_dir_all(&d).unwrap();
+    }
+    std::fs::write(bot_dir.join("mech/case_top.stl"), b"solid").unwrap();
+    let parent_guide = parent_proj.join("docs/GUIDE.md");
+    let nested_stl = nested_proj.join("mech/case_top.stl");
+    std::fs::write(&parent_guide, b"# Parent\n").unwrap();
+    std::fs::write(&nested_stl, b"solid nested").unwrap();
+
+    let more = format!(
+        "{{\"$\":\"ProjectCreated\",\"id\":\"pp\",\"title\":\"Parent\",\"root\":{},\"at\":1700000100}}\n\
+         {{\"$\":\"ProjectCreated\",\"id\":\"pn\",\"title\":\"Nested\",\"root\":{},\"at\":1700000101}}\n\
+         {{\"$\":\"ThreadCreated\",\"id\":\"tp\",\"project\":\"pp\",\"title\":\"ParentTh\",\"env\":\"local\",\"branch\":\"\",\"worktree\":\"\",\"provider\":\"claude\",\"model\":\"\",\"at\":1700000110}}\n\
+         {{\"$\":\"ThreadCreated\",\"id\":\"tn\",\"project\":\"pn\",\"title\":\"NestedTh\",\"env\":\"local\",\"branch\":\"\",\"worktree\":\"\",\"provider\":\"claude\",\"model\":\"\",\"at\":1700000111}}\n\
+         {{\"$\":\"ThreadCreated\",\"id\":\"bot_th\",\"project\":\"\",\"title\":\"Bot\",\"env\":\"local\",\"branch\":\"\",\"worktree\":{},\"provider\":\"claude\",\"model\":\"\",\"at\":1700000112}}\n\
+         {{\"$\":\"BotSet\",\"id\":\"b1\",\"name\":\"Bub\",\"thread\":\"bot_th\",\"look\":0,\"persona\":\"\",\"at\":1700000113}}\n",
+        json!(parent_proj.to_string_lossy()),
+        json!(nested_proj.to_string_lossy()),
+        json!(bot_dir.to_string_lossy()),
+    );
+    let (_h, port) = up_with("bot-rel", &more).await;
+    let mut ws = open(port, "&enc=json").await;
+    next(&mut ws).await;
+
+    // Relative path from bot thread with a real bot worktree containing that path must still return kind: "none"
+    let r_rel = ask(&mut ws, 1, "link.resolve", json!({"url": "mech/case_top.stl", "thread": "bot_th"})).await;
+    assert_eq!(r_rel["result"]["kind"], "none", "{r_rel}");
+
+    // Absolute path resolves to the longest matching project root (nested over parent)
+    let r_nested = ask(&mut ws, 2, "link.resolve", json!({"url": nested_stl.to_string_lossy(), "thread": "bot_th"})).await;
+    assert_eq!(r_nested["result"]["kind"], "file", "{r_nested}");
+    assert_eq!(r_nested["result"]["project"], "pn", "{r_nested}");
+    assert_eq!(r_nested["result"]["thread"], "tn", "{r_nested}");
+    assert_eq!(r_nested["result"]["path"], "mech/case_top.stl", "{r_nested}");
+
+    let r_parent = ask(&mut ws, 3, "link.resolve", json!({"url": format!("file://{}", parent_guide.to_string_lossy()), "thread": "bot_th"})).await;
+    assert_eq!(r_parent["result"]["kind"], "file", "{r_parent}");
+    assert_eq!(r_parent["result"]["project"], "pp", "{r_parent}");
+    assert_eq!(r_parent["result"]["thread"], "tp", "{r_parent}");
+    assert_eq!(r_parent["result"]["path"], "docs/GUIDE.md", "{r_parent}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)] async fn cross_project_file_links_and_shares_resolve_and_serve_safely() {
     let base = crate::plat::tmp::canonical("cross-proj-links");
     let proj_a = base.join("alpha");
@@ -1958,7 +2038,7 @@ fn probed_models(installed: &[&str]) -> Value {
     let vr = ask(&mut ws, 10, "viewer.rail", json!({"thread": &cid, "page": "files"})).await;
     assert_eq!(vr["ok"], true, "{vr}");
     let rids: Vec<_> = vr["result"]["rail"].as_array().unwrap().iter().map(|x| x["id"].as_str().unwrap()).collect();
-    assert_eq!(rids, ["files", "browser", "terminal", "commands"]);
+    assert_eq!(rids, ["files", "browser", "terminal"]);
 
     // thread.move_project moves the chat into p1
     let mv = ask(&mut ws, 11, "thread.move_project", json!({"thread": &cid, "project": "p1"})).await;
@@ -1972,4 +2052,92 @@ fn probed_models(installed: &[&str]) -> Value {
     let act = ask(&mut ws, 15, "sidebar.act", json!({"action":"row-move-project","value":format!("{cid2}\u{1f}p1")})).await;
     assert_eq!(act["ok"], true, "{act}");
     assert_eq!(ask(&mut ws, 16, "chats.list", json!({})).await["result"]["count"], 0);
+}
+
+// feature "delete": one message of a thread goes for good. The delete is a log line of its own; the model, the search index, the open thread and the lists all follow it,
+// and a hub started again on the same log (from the checkpoint or from the whole log) still has it gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)] async fn message_delete_drops_the_entry_live_and_for_good() {
+    use crate::session::msgdel;
+    let (h, port) = up_with("delete", "{\"$\":\"MessagePosted\",\"thread\":\"t2\",\"msg\":\"k1\",\"role\":\"user\",\"text\":\"keep me\",\"at\":1700000040}\n").await;
+    let hub = h.hub.clone(); hub.register_rpc(Arc::new(msgdel::MsgDelete));
+    let mut ws = open(port, "&enc=json").await; let hello = next(&mut ws).await;
+    assert!(hello["features"].as_array().unwrap().iter().any(|f| f == "delete"), "{hello}");
+    let lists = ask(&mut ws, 1, "subscribe", json!({"topic":"lists"})).await["result"]["sub"].clone();
+    let thr = ask(&mut ws, 2, "subscribe", json!({"topic":"thread","thread":"t1"})).await["result"]["sub"].clone();
+    let ids = |r: &Value| -> Vec<String> { r["result"]["entries"].as_array().unwrap().iter().map(|e| e["id"].as_str().unwrap().to_string()).collect() };
+    let before = ids(&ask(&mut ws, 3, "thread.entries", json!({"thread":"t1"})).await); assert!(before.contains(&"m1".to_string()) && before.contains(&"m2".to_string()), "{before:?}");
+    // the agent's reply (the thread's newest message): gone from the page, the open thread hears entry.removed, the lists get the row again with the preview that is left
+    let r = ask(&mut ws, 4, "message.delete", json!({"thread":"t1","id":"m2"})).await; assert_eq!(r["ok"], true, "{r}");
+    let mut got = vec![]; while !(got.iter().any(|v: &Value| v["k"] == "entry.removed") && got.iter().any(|v: &Value| v["k"] == "thread" && v["sub"] == lists)) { got.push(next(&mut ws).await) }
+    let gone = got.iter().find(|v| v["k"] == "entry.removed").unwrap(); assert_eq!((gone["sub"].clone(), gone["thread"].as_str(), gone["id"].as_str()), (thr.clone(), Some("t1"), Some("m2")), "{gone}");
+    let row = got.iter().find(|v| v["k"] == "thread" && v["sub"] == lists).unwrap(); assert_eq!(row["thread"]["preview"], "hello there", "the preview is the newest message left: {row}");
+    let after = ids(&ask(&mut ws, 5, "thread.entries", json!({"thread":"t1"})).await); assert!(!after.contains(&"m2".to_string()) && after.contains(&"m1".to_string()) && after.contains(&"a1".to_string()), "{after:?}");
+    // the person's own message too; then the thread has no message left and its row says so
+    let r = ask(&mut ws, 6, "message.delete", json!({"thread":"t1","id":"m1"})).await; assert_eq!(r["ok"], true, "{r}");
+    let row = loop { let v = next(&mut ws).await; if v["k"] == "thread" && v["sub"] == lists { break v } }; assert_eq!(row["thread"]["preview"], "", "{row}");
+    let after = ids(&ask(&mut ws, 7, "thread.entries", json!({"thread":"t1"})).await); assert!(!after.contains(&"m1".to_string()) && after.contains(&"a1".to_string()), "the tool row and the ask stay: {after:?}");
+    // refused, each with its sentence: gone already, a tool row, a thread that is not there, a thread of another machine
+    for (p, why) in [(json!({"thread":"t1","id":"m1"}), msgdel::NO_MESSAGE), (json!({"thread":"t1","id":"a1"}), msgdel::NO_MESSAGE), (json!({"thread":"zz","id":"m1"}), "unknown thread"), (json!({"thread":"L~t1","id":"m1"}), msgdel::ELSEWHERE)] {
+        let r = ask(&mut ws, 8, "message.delete", p.clone()).await; assert_eq!((r["ok"].as_bool(), r["error"].as_str()), (Some(false), Some(why)), "{p}: {r}");
+    }
+    // nothing else moved: the other thread's message, and the log still holds every line (a delete adds one, it rewrites none)
+    assert_eq!(ids(&ask(&mut ws, 9, "thread.entries", json!({"thread":"t2"})).await), vec!["k1".to_string()]);
+    let log = hub.store.all(); assert!(log.iter().any(|l| l.contains("\"msg\":\"m1\"") && l.contains("MessagePosted")), "the message's own line is kept");
+    assert_eq!(log.iter().filter(|l| l.contains("\"$\":\"MessageDeleted\"")).count(), 2);
+    // search finds it no more
+    let mut ix = crate::session::index::Index::default(); ix.sync(&hub.store);
+    let q = |ix: &crate::session::index::Index, w: &str| ix.query(&hub.store, &[w.to_string()], None, &|_| true, None, 10, true).0.len();
+    assert_eq!((q(&ix, "hello"), q(&ix, "keep")), (0, 1));
+    // a restart: the whole log folded again, and the checkpoint with the lines past it
+    let page = |m: &crate::model::Model| -> Vec<String> { m.page(&hub.store, "t1", 0, 32).unwrap().rows.iter().map(|r| r.id.clone()).collect() };
+    let fresh = crate::model::Model::build(&hub.store).unwrap(); assert_eq!(page(&fresh), vec!["a1".to_string()], "folded from the log");
+    assert_eq!((fresh.threads["t1"].last_entry.as_str(), fresh.threads["t1"].last_user_msg.as_str()), ("a1", ""));
+    assert!(hub.model().await.save(&hub.store).unwrap(), "a model with every delete settled is checkpointed");
+    hub.commit(&json!({"$":"MessagePosted","thread":"t1","msg":"m3","role":"user","text":"next","at":1700000200})).await.unwrap();
+    hub.commit(&json!({"$":"MessageDeleted","thread":"t1","msg":"m3","role":"user","at":1700000201})).await.unwrap();
+    let again = crate::model::Model::open(&hub.store).unwrap(); assert_eq!(page(&again), vec!["a1".to_string()], "from the checkpoint, the delete past it folded on");
+    assert_eq!(again.digest(), crate::model::Model::build(&hub.store).unwrap().digest(), "checkpoint and whole fold agree");
+}
+
+// a turn in flight: its prompt and what it has written so far are the agent's to read, so they stay until it ends; the reply being streamed is no message yet;
+// older messages can go meanwhile. A message posted again under a deleted id is a new message.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)] async fn message_delete_keeps_the_running_turn_whole() {
+    use crate::session::msgdel;
+    let (h, port) = up("delete-turn").await; let hub = h.hub.clone(); hub.register_rpc(Arc::new(msgdel::MsgDelete));
+    let mut ws = open(port, "&enc=json").await; let _ = next(&mut ws).await;
+    hub.commit_many(&[json!({"$":"MessagePosted","thread":"t1","msg":"m5","role":"user","text":"do it","at":1700000100}), json!({"$":"TurnChanged","thread":"t1","state":"running","at":1700000100}),
+        json!({"$":"MessagePosted","thread":"t1","msg":"m6","role":"assistant","text":"on it","at":1700000101})]).await.unwrap();
+    let del = |id: &str| json!({"thread":"t1","id":id});
+    for id in ["m5", "m6"] { let r = ask(&mut ws, 1, "message.delete", del(id)).await; assert_eq!((r["ok"].as_bool(), r["error"].as_str()), (Some(false), Some(msgdel::IN_TURN)), "{id}: {r}") }
+    let r = ask(&mut ws, 2, "message.delete", del("live:t1")).await; assert_eq!(r["error"], msgdel::STREAMING, "{r}");
+    let r = ask(&mut ws, 3, "message.delete", del("m1")).await; assert_eq!(r["ok"], true, "a message from before the turn goes while it runs: {r}");
+    hub.commit(&json!({"$":"TurnChanged","thread":"t1","state":"completed","at":1700000102})).await.unwrap();
+    for id in ["m6", "m5"] { let r = ask(&mut ws, 4, "message.delete", del(id)).await; assert_eq!(r["ok"], true, "{id} once the turn is over: {r}") }
+    // queued and not yet taken: the queue's own Remove is the way
+    hub.commit_many(&[json!({"$":"MessagePosted","thread":"t1","msg":"m7","role":"user","text":"later","at":1700000103}), json!({"$":"PendingChanged","thread":"t1","count":1,"at":1700000103})]).await.unwrap();
+    let r = ask(&mut ws, 5, "message.delete", del("m7")).await; assert_eq!(r["error"], msgdel::QUEUED, "{r}");
+    let r = ask(&mut ws, 6, "message.delete", del("m2")).await; assert_eq!(r["ok"], true, "{r}");
+    hub.commit(&json!({"$":"PendingChanged","thread":"t1","count":0,"at":1700000104})).await.unwrap();
+    // the same id posted again after its delete is a message again, here and after a refold
+    hub.commit(&json!({"$":"MessagePosted","thread":"t1","msg":"m5","role":"user","text":"do it again","at":1700000105})).await.unwrap();
+    let page = |m: &crate::model::Model| -> Vec<String> { m.page(&hub.store, "t1", 0, 32).unwrap().rows.iter().filter(|r| r.kind == "msg").map(|r| r.text.clone()).collect() };
+    assert_eq!(page(&*hub.model().await), vec!["do it again".to_string(), "later".to_string()]);
+    assert_eq!(page(&crate::model::Model::build(&hub.store).unwrap()), vec!["do it again".to_string(), "later".to_string()]);
+}
+
+/// A paired browser's accounts pages (webpolicy.rs): every button the hub lists for it is one it may press, and the ones that end access, hand a
+/// Google account to a bot or mint a travelling token are not listed at all.
+#[test] fn a_browsers_accounts_pages_offer_only_the_steps_of_a_sign_in() {
+    use super::webpolicy::{policy, Policy};
+    let acct = json!({"account":{"id":"p1","provider":"claude","state":"connected","remove":"Remove Work? Threads on it stop.","signin":{"attempt":"a1","url":"https://claude.ai/oauth/authorize?x=1","paste":true,"busy":true},
+        "actions":[{"label":"Sign in again","action":"signin"},{"label":"Check now","action":"check"},{"label":"Calendar: allowed","action":"bot:b1"},{"label":"Remove","action":"remove","danger":true}]}});
+    let v = super::ext::for_browser(acct.clone());
+    let acts: Vec<&str> = v["account"]["actions"].as_array().unwrap().iter().map(|a| a["action"].as_str().unwrap()).collect();
+    assert_eq!(acts, ["signin", "check"]); assert_eq!(v["account"]["remove"], ""); assert_eq!(v["account"]["web"], true);
+    assert_eq!(v["account"]["signin"], acct["account"]["signin"], "the sign-in's link and box are the same as a phone's");
+    for a in acts { assert_eq!(policy("account.act", &json!({"profile":"p1","action":a})), Policy::Activity) }
+    let busy = super::ext::for_browser(json!({"account":{"id":"p1","actions":[{"label":"Cancel sign-in","action":"cancel"}]}})); assert_eq!(busy["account"]["actions"][0]["action"], "cancel");
+    let page = super::ext::for_browser(json!({"providers":[{"provider":"claude","add":"Add a Claude account"},{"provider":"claude-sync","add":"Add a Claude sync token"},{"provider":"codex","add":"Add a Codex account"},{"provider":"google","add":"Add Google account"}]}));
+    let adds: Vec<&str> = page["providers"].as_array().unwrap().iter().map(|p| p["add"].as_str().unwrap()).collect();
+    assert_eq!(adds, ["Add a Claude account", "", "Add a Codex account", "Add Google account"]); assert_eq!(page["web"], true);
 }

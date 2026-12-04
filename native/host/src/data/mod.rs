@@ -24,7 +24,7 @@ use tokio_tungstenite::tungstenite::{protocol::WebSocketConfig, Message};
 
 pub const PROTO: &str = "data/1";
 /// What this hub does beyond the base of data/1; a hub from before an addition does not list it (the app can warn instead of sending what would be dropped).
-pub const FEATURES: &[&str] = &["images", "actions", "search", "models", "mentions", "bots", "notify", "viewers", "files", "browser", "diff", "review", "fold", "picker", "voice", "order", "layers", "onboard", "push", "settled", "commands", "work", "star", "accounts", "machines", "history", "terms", "links", "devices", "queue", "buy", "status", "subview", "find", "notifysettings", "ring", "hubOffer", "swarm", "sections", "telemetryNotice", "mcpsettings", "skillsettings", "fabprofile", "plan", "mgmt", "replyImages", "cats", "projectcard", "termChat", "copy", "reviewmode", "rail", "gerbers", "follow", "unanswered", "browserstart", "restarting", "fileLinks", "layout", "clone", "reply", "deflate", "open", "shell", "home", "fork", "blobs", "keptChunks", "threadContext", "noProvider", "projecthome", "ringnotes", "chats", "solidcraftWeb"];
+pub const FEATURES: &[&str] = &["images", "actions", "search", "models", "mentions", "bots", "notify", "viewers", "files", "browser", "diff", "review", "fold", "picker", "voice", "order", "layers", "onboard", "push", "settled", "commands", "work", "star", "accounts", "machines", "history", "terms", "links", "devices", "queue", "buy", "status", "subview", "find", "notifysettings", "ring", "hubOffer", "swarm", "sections", "telemetryNotice", "mcpsettings", "skillsettings", "fabprofile", "plan", "mgmt", "replyImages", "cats", "projectcard", "termChat", "copy", "reviewmode", "rail", "gerbers", "follow", "browserstart", "restarting", "fileLinks", "layout", "clone", "reply", "deflate", "open", "shell", "home", "fork", "blobs", "keptChunks", "threadContext", "noProvider", "projecthome", "ringnotes", "chats", "solidcraftWeb", "delete", "rail.project"];
 const PREVIEW: usize = 140;
 const ASK_SCAN: usize = 4000;
 
@@ -571,7 +571,30 @@ fn with_refs(en: &mut Value) { with_refs_with(en, None); }
 /// What of a message there is to copy (feature `copy`, md/copy.rs `spans`): `copy: [{text, cmd}]`, each fenced block and each inline code span with a
 /// kind, in order; left out when there is none. A phone that draws the Markdown itself gives a span a copy button when its text is listed.
 pub(crate) fn with_copy(en: &mut Value) {
-    let c = crate::md::copy::spans(en["text"].as_str().unwrap_or("")); if !c.is_empty() { en["copy"] = json!(c) }
+    let text = en["text"].as_str().unwrap_or("");
+    if !text.contains('`') { return }
+    let key = crate::present::thread::Blocks::key(text);
+    static COPY_CACHE: std::sync::LazyLock<Mutex<(HashMap<(usize, u64), Value>, HashMap<(usize, u64), Value>)>> = std::sync::LazyLock::new(Default::default);
+    if let Some(v) = {
+        let mut g = COPY_CACHE.lock().unwrap();
+        if let Some(v) = g.0.get(&key) { Some(v.clone()) }
+        else if let Some(v) = g.1.remove(&key) {
+            if g.0.len() >= 512 { g.1 = std::mem::take(&mut g.0); }
+            g.0.insert(key, v.clone());
+            Some(v)
+        } else { None }
+    } {
+        if !v.is_null() { en["copy"] = v; }
+        return;
+    }
+    let c = crate::md::copy::spans(text);
+    let val = if c.is_empty() { Value::Null } else { json!(c) };
+    {
+        let mut g = COPY_CACHE.lock().unwrap();
+        if g.0.len() >= 512 { g.1 = std::mem::take(&mut g.0); }
+        g.0.insert(key, val.clone());
+    }
+    if !val.is_null() { en["copy"] = val; }
 }
 /// The paths of attached images are told to the agent in the message's text (`[attachment: <path>]` lines, the ones agents/inputs.rs reads as image
 /// blocks; messages from before said `[Attached image: <path>]`, which the agent got as words only); the phone shows the pictures instead.
@@ -598,16 +621,26 @@ async fn entries(hub: &Hub, p: &Value) -> Result<Value, Value> {
         let mut r = far_entries(&f, th, p, far_bot(hub, th))?; let g = hub.model().await; let join = with_far(hub, "", |_, un, _| un.far.clone());
         if let Some(t) = thread_row(hub, &g, th, &HashMap::new(), &join) { r["thread"] = t } // (the mirror knows its title, project and machine)
         return Ok(r) } }
-    let m = hub.model().await;
-    let asks = open_ask_counts(hub);
-    let thread = thread_json(hub, &m, th, &asks).ok_or_else(|| err("unknown thread"))?;
     let before: u64 = s(p, "before").parse().unwrap_or(0);
-    let page = m.page(&hub.store, th, before, limit_of(p, 40, 32)).map_err(err)?;
+    let bot = bot_chat(th);
+    let (thread, picks, older_picks) = {
+        let m = hub.model().await;
+        let asks = open_ask_counts(hub);
+        let thread = thread_json(hub, &m, th, &asks).ok_or_else(|| err("unknown thread"))?;
+        let picks = m.page_picks(th, before, limit_of(p, 40, 32));
+        let older_picks = if bot {
+            picks.picks.iter().map(|e| e.ord as u64).min().filter(|&o| o > 1).map(|o| m.page_picks(th, o, 32))
+        } else { None };
+        (thread, picks, older_picks)
+    };
+    let page = crate::model::Model::hydrate_page(&hub.store, picks).map_err(err)?;
     let ids: HashSet<u64> = page.ids.iter().filter_map(|i| i.parse().ok()).collect();
     let mut rows: Vec<&crate::model::Row> = page.rows.iter().filter(|r| ids.contains(&r.ord) && r.thread == th).collect();
     rows.sort_by_key(|r| r.ord);
-    let bot = bot_chat(th);
-    let backend = if bot { let o = oldest_ord(&page.rows); backend_of(&page.rows, if o > 1 { m.page(&hub.store, th, o, 32).map(|p| p.rows).unwrap_or_default() } else { vec![] }) } else { HashSet::new() };
+    let backend = if bot {
+        let older_rows = older_picks.and_then(|op| crate::model::Model::hydrate_page(&hub.store, op).ok()).map(|p| p.rows).unwrap_or_default();
+        backend_of(&page.rows, older_rows)
+    } else { HashSet::new() };
     // routine bookkeeping and a warning said again are no entries; the person's message carries its turn's snapshot (`present::thread::Noise`, `restore_points`)
     let mut all: Vec<&crate::model::Row> = page.rows.iter().filter(|r| r.thread == th).collect(); all.sort_by_key(|r| r.ord);
     let mut noise = crate::present::thread::Noise::default();
@@ -621,15 +654,11 @@ async fn entries(hub: &Hub, p: &Value) -> Result<Value, Value> {
     // older entries exist when the page read more ordinals than it returns (its lookahead) or has rows below it
     let more = page.below > 0 || page.rows.iter().map(|r| r.ord).collect::<HashSet<_>>().len() > ids.len();
     let next = if more { rows.first().map(|r| json!(r.ord.to_string())).unwrap_or(Value::Null) } else { Value::Null };
-    let running = m.threads.get(th).is_some_and(|t| t.turn == "running");
-    drop(m);
     if before == 0 {
         out.extend(open_asks_for(hub, th).await);
         if let Some((_, text)) = hub.live_snapshot().into_iter().find(|(t, _)| t == th) { out.push(live_entry(th, &text)) }
     }
-    let unans_val = hub.setting(&crate::agents::unanswered::key(th)).await.unwrap_or_default();
-    let unanswered = crate::agents::unanswered::picture(&unans_val, running);
-    let mut resp = json!({"thread":thread,"entries":out,"next":next,"unanswered":unanswered});
+    let mut resp = json!({"thread":thread,"entries":out,"next":next});
     if before == 0 {
         let now_s = now_ms() / 1000;
         let read_meta = |st: &crate::state::State| {
@@ -695,11 +724,28 @@ async fn restore_push(hub: &Hub, th: &str, act: &str) -> Option<Value> {
 }
 /// A user message's images: on its own line (the built-in turn.start) or on the MessageAttached line the agents' turn.start commits a few lines after it.
 fn attachments_of(hub: &Hub, line: usize, msg: &str) -> Option<Value> {
+    if let Some(cached) = hub.store.cached_attachments(line) { return cached }
     let own = hub.store.get(line).ok()?;
-    if own.contains("\"attachments\"") { return serde_json::from_str::<Value>(&own).ok().and_then(|v| v.get("attachments").cloned()) }
-    let hi = (line + 14).min(hub.store.len());
-    for l in hub.store.range(line + 1, hi).ok()? { if l.contains("\"MessageAttached\"") && l.contains(msg) { if let Ok(v) = serde_json::from_str::<Value>(&l) { if s(&v, "msg") == msg { return v.get("attachments").cloned() } } } }
-    None
+    if own.contains("\"attachments\"") {
+        let res = serde_json::from_str::<Value>(&own).ok().and_then(|v| v.get("attachments").cloned());
+        hub.store.cache_attachments(line, res.clone());
+        return res;
+    }
+    let store_len = hub.store.len();
+    let hi = (line + 14).min(store_len);
+    let mut found = None;
+    for l in hub.store.range(line + 1, hi).ok()? {
+        if l.contains("\"MessageAttached\"") && l.contains(msg) {
+            if let Ok(v) = serde_json::from_str::<Value>(&l) {
+                if s(&v, "msg") == msg { found = v.get("attachments").cloned(); break }
+            }
+        }
+    }
+    // Cache `Some` always; cache `None` once all 14 following lines exist (log is append-only).
+    if found.is_some() || store_len >= line + 14 {
+        hub.store.cache_attachments(line, found.clone());
+    }
+    found
 }
 
 fn dirs(p: &Value) -> Result<Value, Value> {
@@ -850,6 +896,8 @@ async fn call(hub: &Arc<Hub>, c: &mut Conn, m: &str, p: &Value, is_browser: bool
             pol.with_state(|st| crate::present::merged::merged_of(st, hub.mirrors(), |rows| {
                 let c = crate::present::sections::Ctx { hub: "", now, query: &q, open: &open, selected: "" };
                 let mut v = json!({"sections": crate::present::sections::build(st, &rows, &Value::Null, &c), "groupsTo": crate::present::sections::move_targets(st, &rows)});
+                // the sidebar's tabs (in the person's saved order, defaulting to Focus, Projects, Crew) with their counts, as the window's `sideTabs`
+                v["tabs"] = crate::present::sections::tabs_for(st, &v["sections"], 0);
                 if p["jump"] == true { v["jump"] = crate::present::sections::jump(st, &rows, &c); }
                 if !key.is_empty() { v["page"] = crate::present::sections::page(st, &rows, &key, &c, done); }
                 v
@@ -875,7 +923,7 @@ async fn call(hub: &Arc<Hub>, c: &mut Conn, m: &str, p: &Value, is_browser: bool
                 return Ok(json!({}))
             }
             // `project-page` <key>: the person opened a project's page on this client, a visit (the bench orders by it; at most one write in ten minutes)
-            if !matches!(a, "project-pin" | "project-fold" | "thread-hide" | "swarm-settle" | "group-rename" | "group-move" | "project-archive" | "project-page") { return Err(err("no such action")) }
+            if !matches!(a, "project-pin" | "project-fold" | "thread-hide" | "swarm-settle" | "group-rename" | "group-move" | "project-archive" | "project-wait" | "projects-settle" | "projects-unsettle" | "project-page" | "recent-read-all" | "tabs-order" | "pane-fold" | "pane-size" | "folder-new" | "folder-rename" | "folder-delete" | "folder-fold" | "thread-file") { return Err(err("no such action")) }
             let Some(pol) = crate::statehost::policies() else { return Err(err("state is starting")) };
             let now = crate::hub::now_ms() / 1000;
             let sets = pol.with_state(|st| crate::present::merged::merged_of(st, hub.mirrors(), |rows| crate::present::sections::act(st, &rows, a, v, &json!({}), now).map(|x| x.sets))).flatten().ok_or_else(|| err("unknown project or group"))?;
@@ -1052,9 +1100,13 @@ async fn deltas(hub: &Hub, lines: &[String], subs: &mut Subs) -> Vec<Value> {
             "LockChanged" => locks_moved = true,
             // the bots, the uberbot or where the home is changed (a home move): the phones read bots.list again, and an open chat of the uberbot follows it
             "BotSet" | "BotDeleted" | "UberSet" => bots_moved = true,
-            "SettingSet" if matches!(s(&e, "key"), "home.moving" | "home.at") => bots_moved = true,
+            "SettingSet" if matches!(s(&e, "key"), "home.moving" | "home.at" | crate::present::sections::SIDE_TABS | crate::present::sections::PANE_SHUT | crate::present::sections::PANE_SIZE) => bots_moved = true,
             "SettingSet" if s(&e, "key").starts_with("plan.once.") || s(&e, "key").starts_with("plan.executing.") => {
                 let t = s(&e, "key").rsplit_once('.').map(|x| x.1).unwrap_or("");
+                if !t.is_empty() && !upsert.contains(&t.to_string()) { upsert.push(t.to_string()) }
+            }
+            "SettingSet" if s(&e, "key").starts_with("autosettle.read.") => {
+                let t = s(&e, "key").strip_prefix("autosettle.read.").unwrap_or("");
                 if !t.is_empty() && !upsert.contains(&t.to_string()) { upsert.push(t.to_string()) }
             }
             "SettingSet" if s(&e, "key") == crate::settings::models::FAVORITES_KEY => {
@@ -1103,6 +1155,9 @@ async fn deltas(hub: &Hub, lines: &[String], subs: &mut Subs) -> Vec<Value> {
                 let open: Vec<(u64, String)> = subs.subs.iter().filter_map(|(i, t)| match t { Topic::Thread(x) if at.is_empty() || *x == at => Some((*i, x.clone())), _ => None }).collect(); // (an ended ask names no thread: each open thread looks again)
                 for (sub, x) in open { out.push(d(sub, "secret", json!({"thread":x}))) }
             }
+            // a message or a room's post was deleted (session/msgdel.rs): an open thread drops the entry; every list hears of the room's (a room has no subscription of its own)
+            "MessageDeleted" => { for sub in subs.threads(&th) { out.push(d(sub, "entry.removed", json!({"thread":th,"id":s(&e, "msg")}))) } }
+            "RoomPostDeleted" => { for sub in subs.lists() { out.push(d(sub, "room.post.removed", json!({"room":s(&e, "room"),"id":s(&e, "id")}))) } }
             "TurnChanged" => { for sub in subs.threads(&th) { out.push(d(sub, "turn", json!({"thread":th,"state":turn_word(s(&e, "state"))}))) }
                 if let Some(r) = swarm_of(&th) { if !swarms.contains(&r) { swarms.push(r) } } },
             // a swarm's board or members moved (docs/SWARM.md): the phone reads `swarm.get {since}` again
@@ -1372,7 +1427,8 @@ async fn socket_with_reg<S: AsyncRead + AsyncWrite + Unpin + Send>(
     let no_provider = crate::settings::provider_notice::for_hub(&hub).await.map_or(Value::Null, |n| n.json());
     let mut no_provider_sent = no_provider.clone();
     let favorite_models = crate::settings::models::parse_favorite_keys(&hub.setting(crate::settings::models::FAVORITES_KEY).await.unwrap_or_default());
-    let mut hello = json!({"t":"hello","proto":PROTO,"hub":host,"name":name,"version":hub.cfg.version,"epoch":hub.epoch,"now":now_ms(),"features":FEATURES,"theme":theme,"locale":locale,"favoriteModels":favorite_models,"hubOffer":hub_offer,"hubBack":hub.info_now()["hub.back"].as_str().unwrap_or(""),"commands":crate::session::composer::words(),"notice":notice,"migrating":migrating,"noProvider":no_provider}); if let Some(c) = z { hello["z"] = json!(c) }
+    let notify_sound = crate::push::sound_on(hub.setting(crate::push::SOUND).await.as_deref());
+    let mut hello = json!({"t":"hello","proto":PROTO,"hub":host,"name":name,"version":hub.cfg.version,"epoch":hub.epoch,"now":now_ms(),"features":FEATURES,"theme":theme,"locale":locale,"favoriteModels":favorite_models,"hubOffer":hub_offer,"hubBack":hub.info_now()["hub.back"].as_str().unwrap_or(""),"commands":crate::session::composer::words(),"notice":notice,"migrating":migrating,"noProvider":no_provider,"notifySound":notify_sound}); if let Some(c) = z { hello["z"] = json!(c) }
     // the home (feature "home", net/home.rs): where the uberbot lives, as this hub sees it; `k:"home"` pushes follow it on a lists subscription
     let mut home_sent = crate::net::home::now(&hub).await; hello["home"] = home_sent.clone();
     tx.send(pack(&hello, json_mode)).await?;
