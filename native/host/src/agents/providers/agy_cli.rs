@@ -55,8 +55,39 @@ pub const UNSET_VAR: &str = "BACKPLANE_AGY_UNSET";
 // So each run uses the store that holds the sign-in now: the file when it holds one (a refresh token), the keyring otherwise, when there is
 // a session bus to reach it. Backplane reads only whether the file has a refresh token, never a token's value, and never writes the file.
 pub const SSH_VARS: [&str; 3] = ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"];
-/// agy's token file under `home`.
+/// agy's legacy / file-based token file under `home`.
 pub fn token_file(home: &Path) -> PathBuf { home.join(".gemini/antigravity-cli/antigravity-oauth-token") }
+/// Where agy 1.5.22+ writes its keyring sign-in scope marker (`credential-user-scope`), under Go's `os.UserConfigDir()/antigravity`:
+/// Linux `$XDG_CONFIG_HOME/antigravity` or `$HOME/.config/antigravity`, macOS `$HOME/Library/Application Support/antigravity`,
+/// Windows `%APPDATA%\antigravity` or `%USERPROFILE%\AppData\Roaming\antigravity`.
+pub fn credential_scope_files_in(os: crate::plat::dirs::Os, home: &Path, env: crate::plat::dirs::Env) -> Vec<PathBuf> {
+    use crate::plat::dirs::{join, win_abs, Os};
+    let mut out = vec![];
+    let mut push = |p: PathBuf| if !out.contains(&p) { out.push(p) };
+    let env_abs = |k: &str| env(k).filter(|v| match os { Os::Windows => win_abs(v), _ => v.starts_with('/') });
+    match os {
+        Os::Linux => {
+            if let Some(x) = env_abs("XDG_CONFIG_HOME") { push(PathBuf::from(join(os, &x, &["antigravity", "credential-user-scope"]))) }
+            if !home.as_os_str().is_empty() { push(home.join(".config/antigravity/credential-user-scope")) }
+        }
+        Os::Mac => {
+            if !home.as_os_str().is_empty() {
+                push(home.join("Library/Application Support/antigravity/credential-user-scope"));
+                push(home.join(".config/antigravity/credential-user-scope"));
+            }
+            if let Some(x) = env_abs("XDG_CONFIG_HOME") { push(PathBuf::from(join(os, &x, &["antigravity", "credential-user-scope"]))) }
+        }
+        Os::Windows => {
+            if let Some(a) = env_abs("APPDATA") { push(PathBuf::from(join(os, &a, &["antigravity", "credential-user-scope"]))) }
+            if !home.as_os_str().is_empty() { push(home.join("AppData").join("Roaming").join("antigravity").join("credential-user-scope")) }
+        }
+    }
+    out
+}
+/// Whether agy has a sign-in on record under `home` / `env`: either the legacy/SSH token file or agy 1.5.22+'s keyring `credential-user-scope`.
+pub fn has_sign_in_in(os: crate::plat::dirs::Os, home: &Path, env: crate::plat::dirs::Env) -> bool {
+    (!home.as_os_str().is_empty() && token_file(home).exists()) || credential_scope_files_in(os, home, env).iter().any(|p| p.exists())
+}
 /// Whether the token file's text holds the sign-in itself (a non-empty `token.refresh_token`), rather than the metadata the keyring store leaves.
 pub fn file_has_token(text: &str) -> bool {
     serde_json::from_str::<Value>(text).ok().and_then(|v| v.get("token")?.get("refresh_token")?.as_str().map(|t| !t.is_empty())).unwrap_or(false)
@@ -194,7 +225,7 @@ pub fn tool_line(info: &Value, name: &str) -> String {
         _ => name.to_string(),
     }
 }
-pub const QUOTA_MSG: &str = "Antigravity's quota for this Google account is used up. Backplane does not retry or move to another account: send again once it resets (agy -p /quota shows it).";
+pub const QUOTA_MSG: &str = "Antigravity's quota for this Google account is used up. Backplane does not retry or move to another account: send again once it resets (agy usage shows it).";
 pub const BROKEN_SIG_MSG: &str = "Antigravity's saved conversation can no longer be sent to the model (lost thinking signature). The next message will start a fresh Antigravity session.";
 /// Whether `msg` reports an invalid/missing Claude thinking block signature in the saved Antigravity conversation (every later prompt on that `--conversation` fails the same way).
 pub fn invalid_thinking_signature(msg: &str) -> bool {
@@ -220,7 +251,7 @@ pub fn denied_note(xs: &[Value]) -> String {
 
 /// One turn's state: the conversation, the reply text of the step being written, whether the model has answered in this turn, any still-open tool calls, and whether the turn has ended.
 #[derive(Debug, Default)]
-pub struct St { pub session: String, pub step: i64, pub buf: String, pub done: bool, pub note: String, pub last_err: String, pub reached_model: bool, pub emitted_text: bool, pub open_tools: Vec<String> }
+pub struct St { pub session: String, /** the model init says runs the turn, its level taken off ("gemini-3.8-flash") */ pub model: String, pub step: i64, pub buf: String, pub done: bool, pub note: String, pub last_err: String, pub reached_model: bool, pub emitted_text: bool, pub open_tools: Vec<String> }
 
 /// One stdout line from agy, as Codex shapes.
 pub fn line(s: &mut St, o: &Value) -> Vec<Value> {
@@ -230,6 +261,7 @@ pub fn line(s: &mut St, o: &Value) -> Vec<Value> {
         "init" => {
             let c = gs(o, "conversation_id");
             if !c.is_empty() && c != s.session { s.session = c.into(); out.push(ev("thread.started", json!({"thread_id": c}))) }
+            if let Some(m) = o.get("init").and_then(|i| i.get("model")).and_then(Value::as_str).filter(|m| !m.is_empty()) { s.model = super::agy::split_variant(m).0.to_string() }
             if !s.note.is_empty() { out.push(ev("notice", json!({"message": std::mem::take(&mut s.note)}))) }
         }
         "step_update" => {
@@ -265,7 +297,9 @@ pub fn line(s: &mut St, o: &Value) -> Vec<Value> {
             if gs(r, "status") == "SUCCESS" {
                 if !s.emitted_text { let resp = gs(r, "response"); if !resp.trim().is_empty() { out.push(ev("item.completed", json!({"item":{"type":"agent_message","text":resp}}))) } }
                 let u = r.get("usage").unwrap_or(&Value::Null);
-                out.push(ev("turn.completed", json!({"usage":{"input_tokens":n(u, "input_tokens"),"cached_input_tokens":n(u, "cache_read_tokens"),"output_tokens":n(u, "output_tokens"),"reasoning_output_tokens":n(u, "thinking_tokens")}})));
+                // the result's usage is this run's own (the sum of its steps), not the conversation's: `turn`, counted as it is. agy counts cached
+                // reads apart from input (a step of 2,214 input read 6,166 from the cache), so input takes them in, as Codex's does.
+                out.push(ev("turn.completed", json!({"usage":{"input_tokens":n(u, "input_tokens") + n(u, "cache_read_tokens"),"cached_input_tokens":n(u, "cache_read_tokens"),"output_tokens":n(u, "output_tokens"),"reasoning_output_tokens":n(u, "thinking_tokens"),"turn":true,"model":s.model}})));
             } else {
                 let e = { let e = gs(r, "error"); if !e.is_empty() { e.to_string() } else if !s.last_err.is_empty() { s.last_err.clone() } else { format!("Antigravity ended the turn: {}", { let st = gs(r, "status"); if st.is_empty() { "no result" } else { st } }) } };
                 if invalid_thinking_signature(&e) {
@@ -326,7 +360,7 @@ mod tests {
         assert!(got.contains(&r#"{"type":"tool.done","id":"agy-e6a565ab-b096-4285-a77b-0e43cf2c73ed-2"}"#.to_string()));
         assert!(got.iter().filter(|l| l.contains("item.delta")).count() >= 3, "the reply streams");
         let msg: Vec<&String> = got.iter().filter(|l| l.contains("agent_message")).collect(); assert_eq!(msg.len(), 1); assert!(msg[0].contains("The files in the current directory"));
-        assert_eq!(got.last().unwrap(), r#"{"type":"turn.completed","usage":{"input_tokens":10434,"cached_input_tokens":6166,"output_tokens":168,"reasoning_output_tokens":52}}"#);
+        assert_eq!(got.last().unwrap(), r#"{"type":"turn.completed","usage":{"input_tokens":16600,"cached_input_tokens":6166,"output_tokens":168,"reasoning_output_tokens":52,"turn":true,"model":""}}"#);
         assert!(s.done);
     }
     // test/fixtures/antigravity/cli-turn-1.5.5.jsonl: agy 1.5.5 (Nov 10), same flags and events as 1.4: a command, then the reply
