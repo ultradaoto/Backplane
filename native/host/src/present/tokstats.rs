@@ -31,13 +31,18 @@ pub fn short(n: u64) -> String {
 /// The composer's token button (0.14's Ts.chip): the thread's tokens, its cost and the context held, each only once known ("18k tok · $0.0123 · ctx 9%"), "" for none.
 /// `tv` and `usage` as in `sections`; `live` the running turn's "in/cread/cwrite/out/cost" so far (agents/lines.rs, "" when none), counted in at once:
 /// its cost is an estimate ("~$0.0150"), or "+" after the counted cost while no result has priced the turn's model yet.
-pub fn chip(usage: &str, tv: &str, live: &str) -> String {
+/// `mix` the thread's turns by agent and model (`mix_lines`): a cost Backplane estimated is "~" too, and one that leaves out unpriced tokens "+".
+pub fn chip(usage: &str, tv: &str, live: &str, mix: &str) -> String {
     let (used, window) = (part(usage, 0), part(usage, 1));
     let lt = part(live, 0) + part(live, 1) + part(live, 2) + part(live, 3);
     let lc = live.split('/').nth(4).filter(|c| !c.is_empty()).map(|_| part(live, 4));
+    let (est, unpriced) = mix_flags(mix);
     let mut v = vec![];
     if part(tv, 0) > 0 || lt > 0 { v.push(format!("{} tok", short(part(tv, 1) + part(tv, 2) + part(tv, 3) + part(tv, 4) + lt))) }
-    if part(tv, 7) > 0 || lc.is_some() { v.push(match (lt > 0, lc) { (true, Some(c)) => format!("~{}", money(part(tv, 6) + c)), (true, None) => format!("{}+", money(part(tv, 6))), _ => money(part(tv, 6)) }) }
+    if part(tv, 7) > 0 || lc.is_some() {
+        let (live_est, live_open) = (lt > 0 && lc.is_some(), lt > 0 && lc.is_none());
+        v.push(format!("{}{}{}", if est || live_est { "~" } else { "" }, money(part(tv, 6) + if lt > 0 { lc.unwrap_or(0) } else { 0 }), if unpriced || live_open { "+" } else { "" }))
+    }
     if used > 0 { v.push(if window == 0 { format!("{} ctx", short(used)) } else { format!("ctx {}", pct(used, window)) }) }
     v.join(" · ")
 }
@@ -97,8 +102,21 @@ pub struct In<'a> {
     /// when its session last began afresh, and when it was last handed the conversation and why (0: never)
     pub began: u64, pub handed: (u64, &'a str), pub now: u64, pub running: bool,
     pub bot: Option<Bot>,
-    /// the tasks this thread delegated (and theirs): their totals summed as `tv` is, and how many (present/keys.rs `task_tree`); ("", 0) for none
-    pub tasks: (String, usize),
+    /// the tasks this thread delegated (and theirs): their totals summed as `tv` is, how many (present/keys.rs `task_tree`), and their lines by
+    /// agent and model as `mix`; ("", 0, "") for none
+    pub tasks: (String, usize, String),
+    /// the thread's turns by agent and model (`tok.tm.<t>`, state/fam.rs `mix_add`)
+    pub mix: &'a str,
+    /// the thread's configured reasoning effort (`effort.<t>`, "" for provider default)
+    pub effort: &'a str,
+    /// lowest remaining percentage across applicable plan quota windows (None when unknown)
+    pub quota_left: Option<u64>,
+    /// label of that binding quota window (e.g. "5-hour", "Weekly")
+    pub quota_window: &'a str,
+    /// formatted reset time for that quota window ("" when unknown)
+    pub quota_reset: &'a str,
+    /// whether automatic unattended Quota Stop is enabled in Settings
+    pub quota_stop_on: bool,
 }
 /// Totals ("turns/in/cread/cwrite/out/reasoning/cost/costs known/tokens known", state/fam.rs `tok_add`) of several threads, added field by field.
 pub fn tv_sum(vs: &[&str]) -> String {
@@ -106,6 +124,22 @@ pub fn tv_sum(vs: &[&str]) -> String {
     if vs.iter().all(|v| v.is_empty()) { return String::new() }
     (0..n).map(|i| vs.iter().map(|v| part(v, i)).sum::<u64>().to_string()).collect::<Vec<_>>().join("/")
 }
+/// Tok.mix (state/fam.rs `mix_add`): a thread's lines as (provider, model, its totals as `tv`, turns Backplane priced, tokens no one priced).
+pub fn mix_lines(mix: &str) -> Vec<(String, String, String, u64, u64)> {
+    mix.split('\n').filter_map(|l| { let (k, v) = l.split_once('\t')?; let (pv, mo) = k.split_once('|').unwrap_or((k, ""));
+        Some((pv.to_string(), mo.to_string(), v.split('/').take(9).collect::<Vec<_>>().join("/"), part(v, 9), part(v, 10))) }).collect()
+}
+/// Whether any of a thread's costs is Backplane's estimate, and whether it has tokens no one priced.
+pub fn mix_flags(mix: &str) -> (bool, bool) { let ls = mix_lines(mix); (ls.iter().any(|l| l.3 > 0), ls.iter().any(|l| l.4 > 0)) }
+/// A total's cost as the panel says it: "~" when Backplane estimated some of it, "+ unpriced" when tokens went unpriced; "" when nothing was priced.
+fn cost_words(tv: &str, mix: &str) -> String {
+    if part(tv, 7) == 0 { return String::new() }
+    let (est, unpriced) = mix_flags(mix);
+    let c = format!("{}{}", if est { "~" } else { "" }, money(part(tv, 6)));
+    if unpriced { format!("{c} + unpriced") } else { c }
+}
+/// An agent's name for a person ("antigravity" is "Antigravity"); settings/fallback.rs `provider_name` says the same.
+pub fn agent_name(p: &str) -> String { match p { "claude" => "Claude".into(), "codex" => "Codex".into(), "antigravity" => "Antigravity".into(), "grok" => "Grok".into(), "muse" => "Muse".into(), "opencode" => "OpenCode".into(), "pi" => "Pi".into(), "omp" => "Oh My Pi".into(), x => x.into() } }
 pub fn totals(tv: &str) -> (u64, u64) { (part(tv, 1) + part(tv, 2) + part(tv, 3) + part(tv, 4), part(tv, 6)) }
 /// Tone.ctx: how a context reading reads as it fills ("" fine, "warn" from 60%, "bad" from 85%)
 pub fn ctx_tone(pct: u64) -> &'static str { if pct >= 85 { "bad" } else if pct >= 60 { "warn" } else { "" } }
@@ -160,29 +194,31 @@ pub fn usage(x: &In) -> Value {
         // a turn run past Normal says so where its cost is, with what that mode costs: "Fast ×2 cost"
         if !x.tier.is_empty() { let c = crate::agents::speed::cost(x.provider, x.tier); meta.push(format!("{}{}", crate::agents::speed::label(x.tier), if c.is_empty() { String::new() } else { format!(" {c}") })) }
         meta.push(ago(x.now, part(x.last, 6)));
-        let cost = if kn.contains('c') { money(part(x.last, 5)) } else { String::new() };
+        let cost = if kn.contains('e') { format!("~{}", money(part(x.last, 5))) } else if kn.contains('c') { money(part(x.last, 5)) } else { String::new() };
+        let cost_tip = if kn.contains('e') { format!("{}: an estimate at the model's API rates; the agent reports no cost", usd(part(x.last, 5))) } else { format!("{}: what the agent reported, at the model's API rates", usd(part(x.last, 5))) };
         if kn.is_empty() { turns.push(json!({"title": "Last turn", "live": false, "parts": [], "total": "", "cost": "", "meta": "Not counted: the session ran before Backplane counted turns"})) }
         else { turns.push(json!({"title": "Last turn", "live": false, "parts": parts_of(i, r, w, o, kn), "total": human(i + r + w + o), "totalTip": format!("{} tokens{}", num(i + r + w + o), if part(x.last, 4) > 0 { format!(" ({} reasoning)", num(part(x.last, 4))) } else { String::new() }),
-            "cost": cost, "costTip": format!("{}: what the agent reported, at the model's API rates", usd(part(x.last, 5))), "meta": meta.join(" · ")})) }
+            "cost": cost, "costTip": cost_tip, "meta": meta.join(" · ")})) }
     }
     // the thread's totals, with its day and its last turns
     let mut tots = vec![];
     if part(x.tv, 0) > 0 {
-        let (tok, cost) = totals(x.tv); let ins = part(x.tv, 1) + part(x.tv, 2) + part(x.tv, 3);
+        let (tok, _) = totals(x.tv); let ins = part(x.tv, 1) + part(x.tv, 2) + part(x.tv, 3);
         let mut sub = vec![format!("{} turn{}", num(part(x.tv, 0)), if part(x.tv, 0) == 1 { "" } else { "s" })];
         if ins > 0 && part(x.tv, 2) > 0 { sub.push(format!("{} cache hits", pct(part(x.tv, 2), ins))) }
         let ring: Vec<u64> = x.ring.split(' ').filter(|s| !s.is_empty()).map(|s| part(s, 0)).collect();
         let top = ring.iter().copied().max().unwrap_or(0).max(1) as f64;
         let spark: Vec<f64> = if ring.len() >= 3 { ring.iter().map(|v| *v as f64 / top).collect() } else { vec![] };
-        tots.push(json!({"title": if x.bot.is_some() { "This chat" } else { "This thread" }, "tokens": human(tok), "cost": if part(x.tv, 7) == 0 { String::new() } else { money(cost) }, "sub": sub.join(" · "),
+        tots.push(json!({"title": if x.bot.is_some() { "This chat" } else { "This thread" }, "tokens": human(tok), "cost": cost_words(x.tv, x.mix), "sub": sub.join(" · "),
             "tip": format!("{} tokens: {} input, {} cache read, {} cache write, {} output{}", num(tok), num(part(x.tv, 1)), num(part(x.tv, 2)), num(part(x.tv, 3)), num(part(x.tv, 4)), if part(x.tv, 8) < part(x.tv, 0) { format!("; tokens unknown for {} turns", part(x.tv, 0) - part(x.tv, 8)) } else { String::new() }),
             "spark": spark, "sparkTip": format!("Tokens of the last {} turns", ring.len())}));
     }
     // the tasks it delegated, each its own thread: counted here too, so what the thread's work cost is whole (the chip shows this sum)
     if x.tasks.1 > 0 && part(&x.tasks.0, 0) > 0 {
-        let all = tv_sum(&[x.tv, &x.tasks.0]); let (tok, cost) = totals(&all); let (ttok, tcost) = totals(&x.tasks.0);
-        tots.push(json!({"title": format!("With its {} task{}", x.tasks.1, if x.tasks.1 == 1 { "" } else { "s" }), "tokens": human(tok), "cost": if part(&all, 7) == 0 { String::new() } else { money(cost) },
-            "sub": format!("tasks: {} tok{}", human(ttok), if part(&x.tasks.0, 7) == 0 { String::new() } else { format!(" · {}", money(tcost)) }),
+        let all = tv_sum(&[x.tv, &x.tasks.0]); let (tok, _) = totals(&all); let (ttok, _) = totals(&x.tasks.0);
+        let all_mix = [x.mix, x.tasks.2.as_str()].iter().filter(|m| !m.is_empty()).copied().collect::<Vec<_>>().join("\n");
+        tots.push(json!({"title": format!("With its {} task{}", x.tasks.1, if x.tasks.1 == 1 { "" } else { "s" }), "tokens": human(tok), "cost": cost_words(&all, &all_mix),
+            "sub": format!("tasks: {} tok{}", human(ttok), if part(&x.tasks.0, 7) == 0 { String::new() } else { format!(" · {}", cost_words(&x.tasks.0, &x.tasks.2)) }),
             "tip": format!("{} tokens with the threads it delegated tasks to", num(tok)), "spark": [], "sparkTip": ""}));
     }
     let day_of = |v: &str| -> Option<String> { let mut it = v.splitn(3, '|'); (it.next() == Some(x.day)).then(|| it.next().unwrap_or("").to_string()) };
@@ -235,26 +271,139 @@ pub fn usage(x: &In) -> Value {
             "tip": format!("{} in · {} out · {} cache read · {} cache write{}", num(p(1)), num(p(2)), num(p(3)), num(p(4)), if p(6) == 0 { String::new() } else { format!(" · {} web searches", p(6)) })}));
     }
     if models.len() < 2 { models.clear() }
+    // more than one agent on this thread (a switch, Claude → Antigravity → Codex): each one's share of the totals above
+    let ml = mix_lines(x.mix);
+    let mut pvs: Vec<&str> = vec![]; for l in &ml { if !pvs.contains(&l.0.as_str()) { pvs.push(&l.0) } }
+    let agents: Vec<Value> = if pvs.len() < 2 { vec![] } else { pvs.iter().map(|pv| {
+        let mine: Vec<_> = ml.iter().filter(|l| l.0 == *pv).collect();
+        let tv = tv_sum(&mine.iter().map(|l| l.2.as_str()).collect::<Vec<_>>()); let (tok, _) = totals(&tv);
+        let m = mine.iter().map(|l| format!("{}|{}\t{}/{}/{}", l.0, l.1, l.2, l.3, l.4)).collect::<Vec<_>>().join("\n");
+        json!({"name": agent_name(pv), "tokens": human(tok), "cost": cost_words(&tv, &m),
+            "tip": format!("{} turn{} · {} tokens", num(part(&tv, 0)), if part(&tv, 0) == 1 { "" } else { "s" }, num(tok))}) }).collect() };
+    // the models it ran that nobody priced: their tokens count above, their cost is left out
+    let mut unpriced: Vec<String> = vec![];
+    for (pv, mo, _, _, u) in &ml { if *u == 0 { continue }
+        let name = if mo.is_empty() || mo == "default" { agent_name(pv) } else { model_nice(mo).0 };
+        let line = format!("No cost data for {name}"); if !unpriced.contains(&line) { unpriced.push(line) } }
     let mut actions = vec![];
     if x.provider == "claude" && used > 0 && !x.running { actions.push(json!({"id": "compact", "label": "Compact", "tip": "Summarize the conversation to free context (/compact)"})) }
     actions.push(json!({"id": "model", "label": "Switch model", "tip": "Pick another model or agent for this thread"}));
+    let eff = efficiency(x);
+    let ins = insights(x);
     json!({"kind": if x.bot.is_some() { "bot" } else { "thread" }, "model": name, "window": win_words, "provider": x.provider, "ctx": ctx, "ctxNote": ctx_note,
-        "session": session, "feeds": feeds, "turns": turns, "totals": tots, "lanes": lanes, "lanesNote": lanes_note,
-        "models": models, "note": "Costs are estimates at the model's API rates.", "actions": actions})
+        "session": session, "feeds": feeds, "turns": turns, "totals": tots, "efficiency": eff, "insights": ins, "lanes": lanes, "lanesNote": lanes_note,
+        "models": models, "agents": agents, "unpriced": unpriced, "note": "Costs are estimates at the model's API rates.", "actions": actions})
+}
+
+/// Compact per-thread token efficiency metrics: avg tokens/cost per turn, cache reuse %, and delegated task share %.
+/// Returns `Value::Null` when no turns have been counted yet.
+pub fn efficiency(x: &In) -> Value {
+    let turns = part(x.tv, 0);
+    if turns == 0 { return Value::Null }
+    let (tok, cost_nano) = totals(x.tv);
+    let avg_tok = tok / turns;
+    let avg_cost = if part(x.tv, 7) > 0 { cost_nano / part(x.tv, 7) } else { 0 };
+    let ins = part(x.tv, 1) + part(x.tv, 2) + part(x.tv, 3);
+    let cache_pct = (ins > 0 && (part(x.tv, 2) > 0 || part(x.tv, 3) > 0)).then(|| part(x.tv, 2) * 100 / ins);
+    let task_tok = if x.tasks.1 > 0 { totals(&x.tasks.0).0 } else { 0 };
+    let task_share = (task_tok > 0 && tok + task_tok > 0).then(|| task_tok * 100 / (tok + task_tok));
+    let mut parts_s = vec![format!("{}/turn", human(avg_tok))];
+    if avg_cost > 0 { parts_s.push(format!("{}/turn", money(avg_cost))); }
+    if let Some(cp) = cache_pct { parts_s.push(format!("{cp}% cached")); }
+    if let Some(ts) = task_share { parts_s.push(format!("tasks {ts}%")); }
+    let mut out = json!({"avgTokens": human(avg_tok), "avgTokensRaw": avg_tok, "line": parts_s.join(" · ")});
+    if avg_cost > 0 { out["avgCost"] = json!(money(avg_cost)); out["avgCostNano"] = json!(avg_cost); }
+    if let Some(cp) = cache_pct { out["cacheHitPct"] = json!(cp); }
+    if let Some(ts) = task_share { out["taskSharePct"] = json!(ts); }
+    out
+}
+
+/// Actionable spend & quota diagnostics for a thread (especially helpful on smaller plans).
+/// Returns at most 4 prioritized insights, and an empty list when nothing needs attention.
+pub fn insights(x: &In) -> Vec<Value> {
+    let mut out = vec![];
+    let push = |out: &mut Vec<Value>, tone: &str, title: String, detail: String| {
+        if out.len() < 4 { out.push(json!({"tone": tone, "title": title, "detail": detail})); }
+    };
+    // 1. Fast / UltraFast multiplier warning
+    if !x.tier.is_empty() {
+        let lbl = crate::agents::speed::label(x.tier);
+        let c = crate::agents::speed::cost(x.provider, x.tier);
+        let mult = if c.is_empty() { "extra quota".to_string() } else { c.to_string() };
+        push(&mut out, "warn", format!("{lbl} speed ({mult})"),
+            "Switch to Normal speed in the model chip when latency isn't critical to conserve plan quota.".into());
+    }
+    // 2. Low plan quota warning
+    if let Some(left) = x.quota_left {
+        if left <= 25 {
+            let win = if x.quota_window.is_empty() { "Plan" } else { x.quota_window };
+            let reset = if x.quota_reset.is_empty() { String::new() } else { format!(" (resets {})", x.quota_reset) };
+            let stop_hint = if x.quota_stop_on { "Quota Stop is armed for unattended turns." } else { "Consider enabling Quota Stop in Settings to avoid hitting 0%." };
+            push(&mut out, if left <= 10 { "bad" } else { "warn" },
+                format!("{win} quota low ({left}% left)"),
+                format!("Remaining allowance is {left}%{reset}. Lower effort or use Normal speed to stretch it. {stop_hint}"));
+        }
+    }
+    // 3. High reasoning effort warning
+    let turns = part(x.tv, 0);
+    let (tok, cost_nano) = totals(x.tv);
+    if matches!(x.effort, "xhigh" | "max") && (turns >= 3 || x.quota_left.is_some_and(|l| l <= 50)) {
+        push(&mut out, "warn", format!("High reasoning effort ({})", x.effort),
+            "Switch to medium or low effort for routine edits and checks to reduce token burn.".into());
+    }
+    // 4. Large context re-send drag
+    let (used, window) = (part(x.usage, 0), part(x.usage, 1));
+    if window > 0 && used > 0 {
+        let pc = used * 100 / window;
+        if pc >= 60 {
+            push(&mut out, if pc >= 85 { "bad" } else { "warn" },
+                format!("Large context ({pc}% full)"),
+                format!("Each turn re-sends {} of history. Run /compact or start a fresh thread to cut token burn.", human(used)));
+        }
+    }
+    // 5. Low prompt-cache reuse
+    let ins = part(x.tv, 1) + part(x.tv, 2) + part(x.tv, 3);
+    if turns >= 5 && ins >= 20_000 {
+        let cache_pct = part(x.tv, 2) * 100 / ins;
+        if cache_pct < 40 {
+            push(&mut out, "warn", format!("Low cache reuse ({cache_pct}%)"),
+                "Most input tokens are billed uncached. Avoid switching models mid-thread or resetting context frequently.".into());
+        }
+    }
+    // 6. Delegated tasks dominating spend
+    let task_tok = if x.tasks.1 > 0 { totals(&x.tasks.0).0 } else { 0 };
+    if task_tok >= 50_000 && tok + task_tok > 0 {
+        let share = task_tok * 100 / (tok + task_tok);
+        if share >= 40 {
+            push(&mut out, "info", format!("Delegated tasks used {share}% of tokens"),
+                format!("{} across {} subtask{}. Assign low/medium effort and read-only mode on routine subtasks.", human(task_tok), x.tasks.1, if x.tasks.1 == 1 { "" } else { "s" }));
+        }
+    }
+    // 7. Heavy average burn per turn
+    if turns >= 3 {
+        let avg_tok = tok / turns;
+        let avg_cost = if part(x.tv, 7) > 0 { cost_nano / part(x.tv, 7) } else { 0 };
+        if avg_tok >= 120_000 || avg_cost >= 250_000_000 {
+            let cost_s = if avg_cost > 0 { format!(" ({}/turn)", money(avg_cost)) } else { String::new() };
+            push(&mut out, "info", format!("Heavy turns ({}/turn)", human(avg_tok)),
+                format!("Averaging {} tokens{cost_s} over {} turns.", human(avg_tok), num(turns)));
+        }
+    }
+    out
 }
 
 #[cfg(test)] mod tests { use super::*;
     #[test] fn the_token_button_says_tokens_cost_and_context_once_known() {
-        assert_eq!(chip("45000/200000", "2/2000/14000/1000/1000/10/12300000/2/2", ""), "18k tok · $0.0123 · ctx 22%");
-        assert_eq!(chip("", "", ""), ""); assert_eq!(chip("1200/0", "", ""), "1.2k ctx"); assert_eq!(chip("", "1/10/0/0/5/0/0/0/1", ""), "15 tok", "no cost told: none shown");
+        assert_eq!(chip("45000/200000", "2/2000/14000/1000/1000/10/12300000/2/2", "", ""), "18k tok · $0.0123 · ctx 22%");
+        assert_eq!(chip("", "", "", ""), ""); assert_eq!(chip("1200/0", "", "", ""), "1.2k ctx"); assert_eq!(chip("", "1/10/0/0/5/0/0/0/1", "", ""), "15 tok", "no cost told: none shown");
     }
     #[test] fn a_running_turn_counts_in_at_once_its_cost_estimated_or_marked_open() {
         let tv = "2/2000/14000/1000/1000/10/12300000/2/2";
-        assert_eq!(chip("45000/200000", tv, "10/20000/3000/2000/2700000"), "43k tok · ~$0.0150 · ctx 22%");
-        assert_eq!(chip("45000/200000", tv, "10/20000/3000/2000/"), "43k tok · $0.0123+ · ctx 22%", "no rate for the model yet: the counted cost and more to come");
-        assert_eq!(chip("", "", "10/0/0/5/"), "15 tok", "a first turn shows its tokens before its result");
+        assert_eq!(chip("45000/200000", tv, "10/20000/3000/2000/2700000", ""), "43k tok · ~$0.0150 · ctx 22%");
+        assert_eq!(chip("45000/200000", tv, "10/20000/3000/2000/", ""), "43k tok · $0.0123+ · ctx 22%", "no rate for the model yet: the counted cost and more to come");
+        assert_eq!(chip("", "", "10/0/0/5/", ""), "15 tok", "a first turn shows its tokens before its result");
     }
-    #[test] fn the_chip_and_the_panel_say_a_cost_alike() { assert_eq!(chip("", "1/10/0/0/5/0/880600000/1/1", ""), "15 tok · $0.88"); assert_eq!((money(96_600_000), money(1_555_000_000)), ("$0.0966".to_string(), "$1.56".to_string())); }
+    #[test] fn the_chip_and_the_panel_say_a_cost_alike() { assert_eq!(chip("", "1/10/0/0/5/0/880600000/1/1", "", ""), "15 tok · $0.88"); assert_eq!((money(96_600_000), money(1_555_000_000)), ("$0.0966".to_string(), "$1.56".to_string())); }
     #[test] fn formats() {
         assert_eq!((num(7), num(1234), num(1234567), usd(421_000_000), usd(1_200_000_000)), ("7".into(), "1,234".into(), "1,234,567".into(), "$0.4210".into(), "$1.20".into()));
     }
@@ -285,6 +434,25 @@ pub fn usage(x: &In) -> Value {
         let v = usage(&thread("930000/1000000", "1/1/870000 1/1/900000 1/1/930000")); assert_eq!((v["ctx"]["tone"].as_str(), v["ctx"]["hint"].as_str()), (Some("bad"), Some("about 2 more turns at this rate")));
         let v = usage(&thread("620000/1000000", "")); assert_eq!(v["ctx"]["tone"], "warn"); assert_eq!(v["ctx"]["hint"], "", "no growth known: no guess");
         let v = usage(&In { provider: "codex", ..Default::default() }); assert!(v["ctx"].is_null()); assert_eq!(v["ctxNote"], "codex does not report its context."); assert!(v["turns"].as_array().unwrap().is_empty());
+    }
+    // a thread run by Claude (its own cost), Antigravity on a model in the price table (an estimate) and Codex on one that is not (no cost)
+    #[test] fn a_thread_of_priced_and_unpriced_models_says_what_its_cost_leaves_out() {
+        let mix = "claude|claude-opus-5-5\t1/100/0/0/10/0/1000000000/1/1/0/0\nantigravity|gemini-4-neon\t1/200/100/0/20/5/200000000/1/1/1/0\ncodex|gpt-5.6-codex\t1/50/0/0/5/0/0/0/1/0/55";
+        let tv = "3/350/100/0/35/5/1200000000/2/3";
+        let x = In { provider: "codex", model: "gpt-5.6-codex", tv, mix, last: "50/0/0/5/0/0/1793900000/irwo/codex|gpt-5.6-codex", now: 1_793_900_100, ..Default::default() };
+        let v = usage(&x);
+        assert_eq!((v["totals"][0]["tokens"].as_str(), v["totals"][0]["cost"].as_str()), (Some("485"), Some("~$1.20 + unpriced")), "every agent's tokens; the priced cost, with what it leaves out");
+        assert_eq!(v["unpriced"], json!(["No cost data for gpt-5.6-codex"]));
+        let a: Vec<String> = v["agents"].as_array().unwrap().iter().map(|a| format!("{}={}/{}", a["name"].as_str().unwrap(), a["tokens"].as_str().unwrap(), a["cost"].as_str().unwrap())).collect();
+        assert_eq!(a, ["Claude=110/$1.00", "Antigravity=320/~$0.20", "Codex=55/"], "one line an agent, in the order it ran");
+        assert_eq!(v["turns"][0]["cost"], "", "the unpriced last turn shows no cost");
+        assert_eq!(chip("", tv, "", mix), "485 tok · ~$1.20+", "the chip: an estimate in it, and more left out");
+        // one agent, every turn priced: no breakdown, no note
+        let one = In { tv: "1/100/0/0/10/0/1000000000/1/1", mix: "claude|claude-opus-5-5\t1/100/0/0/10/0/1000000000/1/1/0/0", ..Default::default() };
+        let v = usage(&one); assert!(v["agents"].as_array().unwrap().is_empty() && v["unpriced"].as_array().unwrap().is_empty()); assert_eq!(v["totals"][0]["cost"], "$1.00");
+        // an Antigravity turn priced from the table says it is an estimate
+        let est = In { last: "200/100/0/20/5/2000000/1793900000/irwotce/antigravity|gemini-4-neon", now: 1_793_900_100, ..Default::default() };
+        let t = &usage(&est)["turns"][0]; assert_eq!(t["cost"], "~$0.0020"); assert!(t["costTip"].as_str().unwrap().contains("an estimate"));
     }
     #[test] fn a_running_turn_is_an_estimate() {
         let mut x = thread("100157/1000000", ""); x.running = true; x.live = "10/20000/3000/2000/2700000";
@@ -322,13 +490,13 @@ pub fn usage(x: &In) -> Value {
         assert!(short(u64::MAX).ends_with('T'));
         assert!(money(u64::MAX).starts_with('$'));
         assert_eq!(
-            chip("65200/1000000", "5071/1000000/4634100000/0/0/0/1957120000000/5071/5071", ""),
+            chip("65200/1000000", "5071/1000000/4634100000/0/0/0/1957120000000/5071/5071", "", ""),
             "4.6B tok · $1,957.12 · ctx 6%"
         );
 
         let mut x = thread("65200/1000000", "10/1/50000 20/1/60000 30/1/65200");
         x.tv = "5071/1000000/4633100000/0/0/0/1957120000000/5071/5071";
-        x.tasks = ("12/100000/109000/0/0/0/480000000/12/12".into(), 1);
+        x.tasks = ("12/100000/109000/0/0/0/480000000/12/12".into(), 1, String::new());
         x.today = "2026-11-05|6/100000/17600000/0/0/0/760000000/6/6|";
         x.bot = Some(Bot {
             name: "Bub".into(),
@@ -344,5 +512,35 @@ pub fn usage(x: &In) -> Value {
         assert_eq!((tots[2]["title"].as_str(), tots[2]["tokens"].as_str(), tots[2]["cost"].as_str()), (Some("Today"), Some("19.1M"), Some("$0.78")));
         assert_eq!(tots[2]["sub"], "1,206 turns · chat and lanes");
         assert_eq!(v["lanes"][0]["sub"], "1,200 turns");
+    }
+    #[test] fn spend_insights_flag_quota_speed_effort_cache_and_tasks_and_stay_quiet_when_healthy() {
+        // Healthy small thread: zero insights, clean efficiency summary
+        let clean = In { provider: "claude", model: "sonnet", usage: "15000/200000", tv: "2/5000/15000/1000/1000/0/40000000/2/2", effort: "medium", quota_left: Some(80), quota_window: "5-hour", ..Default::default() };
+        let cv = usage(&clean);
+        assert!(cv["insights"].as_array().unwrap().is_empty(), "healthy thread should not nag: {:?}", cv["insights"]);
+        assert_eq!(cv["efficiency"]["avgTokens"], "11k");
+        assert_eq!(cv["efficiency"]["cacheHitPct"], 71);
+        assert!(cv["efficiency"]["line"].as_str().unwrap().contains("11k/turn"), "{}", cv["efficiency"]);
+
+        // Heavy smaller-plan drain: Fast speed + 8% quota left + xhigh effort + 88% context -> capped at top 4 prioritized warnings
+        let hot = In { provider: "codex", model: "gpt-6.1-sol", usage: "176000/200000", tv: "10/500000/100000/100000/50000/0/3500000000/10/10",
+            tier: "ultrafast", effort: "xhigh", quota_left: Some(8), quota_window: "5-hour", quota_reset: "17:30", quota_stop_on: false, ..Default::default() };
+        let hv = usage(&hot);
+        let ins = hv["insights"].as_array().unwrap();
+        assert_eq!(ins.len(), 4, "capped at top 4 insights: {ins:?}");
+        assert_eq!(ins[0]["tone"], "warn"); assert!(ins[0]["title"].as_str().unwrap().contains("UltraFast"));
+        assert_eq!(ins[1]["tone"], "bad"); assert!(ins[1]["title"].as_str().unwrap().contains("5-hour quota low (8% left)"));
+        assert!(ins[1]["detail"].as_str().unwrap().contains("Quota Stop"));
+        assert!(ins[2]["title"].as_str().unwrap().contains("High reasoning effort (xhigh)"));
+        assert_eq!(ins[3]["tone"], "bad"); assert!(ins[3]["title"].as_str().unwrap().contains("Large context (88% full)"));
+
+        // Low cache reuse + delegated tasks dominating spend
+        let mut sub = In { provider: "claude", model: "opus", usage: "40000/200000", tv: "6/80000/10000/10000/5000/0/400000000/6/6", ..Default::default() };
+        sub.tasks = ("4/100000/100000/0/5000/0/600000000/4/4".into(), 2, String::new());
+        let sv = usage(&sub);
+        let sins = sv["insights"].as_array().unwrap();
+        assert!(sins.iter().any(|i| i["title"].as_str().unwrap().contains("Low cache reuse (10%)")), "{sins:?}");
+        assert!(sins.iter().any(|i| i["title"].as_str().unwrap().contains("Delegated tasks used 66%")), "{sins:?}");
+        assert_eq!(sv["efficiency"]["taskSharePct"], 66);
     }
 }

@@ -59,6 +59,7 @@ fn plain_signal(st: &State, id: &str) -> Option<u8> {
     if t.deleted { return None }
     let linked = t.pending > 0 || st.queue.get(id).map_or(false, |q| !q.is_empty())
         || ["bg", "watch", "auth.wait", "order.wait", "launch"].iter().any(|k| st.settings.get(&format!("{k}.{id}")).map_or(false, |v| !v.is_empty()))
+        || crate::state::visible::secret_asks(st, id)
         || st.asks.values().any(|(th, _)| th == id) || st.tasks.values().any(|(p, c, _, _)| p == id || c == id);
     if linked { return signal::index(st).get(id).copied() }
     let blocked = t.turn == Turn::Failed;
@@ -85,7 +86,8 @@ pub fn permissions(rt: &str) -> Value {
 }
 
 fn effort_label(e: &str) -> String { if e.is_empty() { "auto".into() } else { e.to_string() } }
-fn levels(provider: &str) -> &'static [&'static str] {
+/// The effort levels Backplane passes to each provider's CLI.
+pub fn levels(provider: &str) -> &'static [&'static str] {
     match provider { "claude" => &["low", "medium", "high", "xhigh", "max"], "codex" => &["low", "medium", "high", "xhigh"], "grok" => &["low", "medium", "high"],
         "muse" => &["minimal", "low", "medium", "high", "xhigh", "max"], "pi" => &["off", "minimal", "low", "medium", "high", "xhigh", "max"],
         "omp" => &["off", "auto", "minimal", "low", "medium", "high", "xhigh", "max"],
@@ -201,7 +203,12 @@ pub fn combo(snapshot: &Value, provider: &str, model: &str, effort: &str, speed:
             "seven_day" | "shared" => "Weekly".into(),
             "seven_day_opus" | "opus" => "Opus weekly".into(),
             "seven_day_sonnet" | "sonnet" => "Sonnet weekly".into(),
-            o => w["name"].as_str().unwrap_or(o).to_string(),
+            o => match mins {
+                Some(300) => "5-hour".into(),
+                Some(10080) => "Weekly".into(),
+                Some(1440) => "Daily".into(),
+                _ => w["name"].as_str().unwrap_or(o).to_string(),
+            },
         });
         let applies = match binds(w, &ml) { Some(b) => b, None => !matches!(scope, "opus" | "seven_day_opus") || ml.contains("opus") } && (!matches!(scope, "sonnet" | "seven_day_sonnet") || ml.contains("sonnet"));
         let reset = w["resets_at"].as_f64().map(|r| r as u64).filter(|r| *r > now_s);
@@ -310,11 +317,13 @@ pub fn account_sections(st: &State, id: &str, now_s: u64) -> Vec<Value> {
     let bound = serde_json::from_str::<Value>(get(&format!("account.thread.{id}.{provider}"))).ok().and_then(|b| b["id"].as_str().map(str::to_string)).unwrap_or_default();
     let left = |a: &Value| allowance_text(a, provider, &t.model, now_s).split('%').next().and_then(|x| x.parse::<u64>().ok()).map(|l| format!(" · {l}% left")).unwrap_or_default();
     let dflt: Value = serde_json::from_str(get(&format!("allowance.{provider}"))).unwrap_or(Value::Null);
-    let mut choices = vec![json!({"label":format!("Default (CLI login){}", if provider == "claude" { left(&dflt) } else { String::new() }),"value":"","on":bound.is_empty(),"ok":true,"why":""})];
+    let mut choices = vec![json!({"label":format!("Default (CLI login){}", left(&dflt)),"value":"","on":bound.is_empty(),"ok":true,"why":""})];
     for p in serde_json::from_str::<Value>(get("accounts.inventory")).ok().and_then(|v| v["profiles"].as_array().cloned()).unwrap_or_default().into_iter().filter(|p| p["provider"] == provider) {
         let ok = p["state"] == "connected";
         let why = match p["state"].as_str().unwrap_or("") { "connected" => "", "expired" => "Sign-in expired. Sign in again in Settings, Accounts.", "unchecked" => "Not checked yet.", "connecting" => "Signing in.", _ => "Not signed in." };
-        choices.push(json!({"label":format!("{}{}", p["label"].as_str().unwrap_or(""), left(&profile_allowance(&p, provider))),"value":format!("{}\u{1f}{}", p["id"].as_str().unwrap_or(""), p["epoch"].as_u64().unwrap_or(0)),
+        // a gateway account says so (it has no allowance to show)
+        let what = if p["kind"] == "gateway" { " \u{b7} gateway".to_string() } else { left(&profile_allowance(&p, provider)) };
+        choices.push(json!({"label":format!("{}{}", p["label"].as_str().unwrap_or(""), what),"value":format!("{}\u{1f}{}", p["id"].as_str().unwrap_or(""), p["epoch"].as_u64().unwrap_or(0)),
             "on":p["id"].as_str() == Some(bound.as_str()),"ok":ok,"why":why}));
     }
     let mut out = vec![json!({"title":"Account","action":"account","choices":choices})];
@@ -485,10 +494,21 @@ pub fn usage(st: &State, id: &str, now: u64) -> Value {
         ts::Bot { name: st.bots_nav.get(&b).map(|n| n.name.clone()).unwrap_or_default(), uber, routines_filed: uber || get("mail.on".into()) == "on", mems, waiting, lanes }
     });
     let lv = live(st, id); let sess = st.ext.sess.get(id).cloned().unwrap_or_default();
+    let combo = combo_of(st, id, now);
+    let binding_win = combo["windows"].as_array().into_iter().flatten()
+        .filter(|w| w["applies"] != false && w["left"].as_u64().is_some())
+        .min_by_key(|w| w["left"].as_u64().unwrap_or(100));
+    let quota_left = binding_win.and_then(|w| w["left"].as_u64()).or_else(|| combo["left"].as_u64());
+    let quota_window = binding_win.and_then(|w| w["label"].as_str()).unwrap_or("");
+    let quota_reset = binding_win.and_then(|w| w["resets"].as_str()).unwrap_or("");
+    let quota_stop_on = crate::agents::quota::parse_pct(get(crate::agents::quota::FIVE_HOUR_KEY.into())).ok().flatten().is_some()
+        || crate::agents::quota::parse_pct(get(crate::agents::quota::WEEKLY_KEY.into())).ok().flatten().is_some();
     let x = ts::In { provider: &t.provider, model: &t.model, usage: get(format!("usage.{id}")), last: get(format!("turn.last.{id}")), tv: get(format!("{tok}t.{id}")), speed: get(format!("turn.speed.{id}")), tier: get(format!("turn.tier.{id}")),
         models: get(format!("turn.models.{id}")), live: &lv, ring: get(format!("{tok}tr.{id}")), today: get(format!("{tok}td.{id}")), day: &crate::state::fam::day_of(now),
         began: sess.began, handed: (sess.handed, &sess.why), now, running: t.turn == crate::state::Turn::Running, bot,
-        tasks: { let kids = task_tree(st, id); let tvs: Vec<&str> = kids.iter().map(|k| get(format!("{tok}t.{k}"))).collect(); (ts::tv_sum(&tvs), kids.len()) } };
+        tasks: { let kids = task_tree(st, id); let tvs: Vec<&str> = kids.iter().map(|k| get(format!("{tok}t.{k}"))).collect();
+            (ts::tv_sum(&tvs), kids.len(), kids.iter().map(|k| get(format!("{tok}tm.{k}"))).filter(|m| !m.is_empty()).collect::<Vec<_>>().join("\n")) },
+        mix: get(format!("{tok}tm.{id}")), effort: get(format!("effort.{id}")), quota_left, quota_window, quota_reset, quota_stop_on };
     let mut out = ts::usage(&x);
     let spent_nano = ts::totals(get(format!("{tok}t.{id}"))).1;
     let b = crate::agents::budget::usage_summary(
@@ -523,7 +543,8 @@ pub fn tok_chip(st: &State, id: &str) -> String {
     // its delegated tasks counted in (each its own thread): the chip says what the thread's work cost, subagents' threads included
     let kids = task_tree(st, id);
     let mut tvs: Vec<&str> = vec![get(format!("{tok}t.{id}"))]; tvs.extend(kids.iter().map(|k| get(format!("{tok}t.{k}"))));
-    super::tokstats::chip(get(format!("usage.{id}")), &super::tokstats::tv_sum(&tvs), &live(st, id))
+    let mix = std::iter::once(id).chain(kids.iter().map(String::as_str)).map(|k| get(format!("{tok}tm.{k}"))).filter(|m| !m.is_empty()).collect::<Vec<_>>().join("\n");
+    super::tokstats::chip(get(format!("usage.{id}")), &super::tokstats::tv_sum(&tvs), &live(st, id), &mix)
 }
 /// The threads a thread delegated tasks to, and the ones those delegated to, every one once (at most 500).
 pub fn task_tree(st: &State, id: &str) -> Vec<String> {
@@ -940,5 +961,37 @@ mod tests {
         for id in ["t1", "t2"] {
             assert_eq!(cache.combo_for(&st, id), combo_of(&st, id, 1_700_000_000), "mismatch for {id}");
         }
+    }
+    #[test] fn a_gateway_accounts_picker_lists_its_models_and_the_claude_ai_list_stays_as_it_is() {
+        let mut m = info();
+        let before = picker_with("claude", "opus", "", "", Some(&m))["models"].clone();
+        // the hub's gateway models are accepted (settings/models.rs `accepts`), and listed only for a thread on that account
+        m["accepts"] = json!({"claude": ["openai/gpt-6", "z-ai/glm-5"]});
+        assert_eq!(picker_with("claude", "opus", "", "", Some(&m))["models"], before, "a thread on claude.ai sees what it saw");
+        let cat = vec![json!({"id":"openai/gpt-6","label":"OpenAI: GPT-6 \u{b7} openai/gpt-6","efforts":["low","high"]}), json!({"id":"z-ai/glm-5","label":"Z.ai: GLM 5 \u{b7} z-ai/glm-5","efforts":[]})];
+        let g = with_catalog(&m, "claude", &cat);
+        let p = picker_with("claude", "z-ai/glm-5", "", "", Some(&g));
+        assert_eq!(p["models"].as_array().unwrap().iter().map(|c| (c["value"].as_str().unwrap(), c["note"].as_str().unwrap(), c["on"].as_bool().unwrap())).collect::<Vec<_>>(),
+            [("", "Claude Code's own default", false), ("openai/gpt-6", "OpenAI: GPT-6 \u{b7} openai/gpt-6", false), ("z-ai/glm-5", "Z.ai: GLM 5 \u{b7} z-ai/glm-5", true)]);
+        assert!(p["chip"].as_str().unwrap().starts_with("claude / z-ai/glm-5"), "the model is kept, not sanitized away");
+        assert_eq!(model_efforts(Some(&g), "claude", "openai/gpt-6"), ["", "low", "high"]); assert!(model_efforts(Some(&g), "claude", "z-ai/glm-5").is_empty(), "no effort chips for a model the CLI gave none");
+        assert_eq!(crate::settings::models::sanitize_model("claude", "z-ai/glm-5", Some(&m)), "z-ai/glm-5", "kept at launch, where the hub's own list is read");
+    }
+    #[test] fn usage_wires_live_quota_effort_and_speed_into_spend_insights() {
+        let mut st = State::new();
+        for l in [
+            r#"{"$":"ProjectCreated","id":"p1","title":"P","folder":"/p","at":1}"#,
+            r#"{"$":"ThreadCreated","id":"t1","project":"p1","title":"DDR3","provider":"claude","model":"claude-opus-5-5","at":1}"#,
+            r#"{"$":"SettingSet","key":"effort.t1","value":"xhigh","at":2}"#,
+            r#"{"$":"SettingSet","key":"turn.tier.t1","value":"fast","at":2}"#,
+            r#"{"$":"SettingSet","key":"tok.t.t1","value":"4/40000/120000/0/10000/0/1200000000/4/4","at":2}"#,
+            r#"{"$":"SettingSet","key":"allowance.claude","value":"{\"provider\":\"claude\",\"windows\":[{\"scope\":\"five_hour\",\"used_percent\":88.0,\"resets_at\":1700003600}]}","at":2}"#,
+        ] { st.apply_line(l); }
+        let u = usage(&st, "t1", 1_700_000_000);
+        let ins = u["insights"].as_array().unwrap();
+        assert!(ins.iter().any(|i| i["title"].as_str().unwrap().contains("Fast speed")), "{ins:?}");
+        assert!(ins.iter().any(|i| i["title"].as_str().unwrap().contains("5-hour quota low (12% left)")), "{ins:?}");
+        assert!(ins.iter().any(|i| i["title"].as_str().unwrap().contains("High reasoning effort (xhigh)")), "{ins:?}");
+        assert!(u["efficiency"]["line"].as_str().unwrap().contains("/turn"), "{}", u["efficiency"]);
     }
 }

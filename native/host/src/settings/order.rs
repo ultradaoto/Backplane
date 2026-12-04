@@ -126,7 +126,7 @@ pub fn fingerprint(root: &Path) -> String {
             let mut p = rel.to_vec(); p.push(b'/'); p.extend_from_slice(n);
             if [&b"./mfg"[..], b"./extra", b"./.git", b"./.backplane"].contains(&p.as_slice()) || n == b"node_modules" || n.windows(6).any(|w| w == b"backup") { continue }
             let Ok(ft) = e.file_type() else { continue };
-            if ft.is_dir() { walk(&e.path(), &p, out) }
+            if ft.is_dir() { if !crate::plat::tcc_protected_dir(&e.path()) { walk(&e.path(), &p, out) } }
             else if ft.is_file() && !n.starts_with(b"_autosave-") && [&b".kicad_pcb"[..], b".kicad_sch", b".step", b".stp", b".dxf", b".fab.json"].iter().any(|s| n.ends_with(s)) { out.push(p) }
         }
     }
@@ -372,9 +372,11 @@ async fn card_set(ag: &Arc<Agents>, thread: &str, s: &str, id: &str, fresh: bool
 }
 /// Hub.order.note: an order's progress in its thread, with its note alert.
 async fn progress(ag: &Arc<Agents>, r: &Rec, st: &str, tracking: &str) {
-    let text = status_text(st, tracking); if text.is_empty() { return }
+    // the step the order is on, for the sidebar: a placed order is a wait on the fab nobody has to set (present/sections.rs `order_wait`)
+    let mark = json!({"$":"SettingSet","key":format!("order.state.{}", r.thread),"value":format!("{st}|{}", now_s()),"at":now_s()});
+    let text = status_text(st, tracking); if text.is_empty() { ag.commit_events(vec![mark]).await; return }
     let (now, key) = (now_s(), format!("o:{}:{st}", r.id)); let ping = status_note(st, tracking);
-    let mut ev = vec![json!({"$":"MessagePosted","thread":r.thread,"msg":key,"role":"assistant","text":text,"at":now})];
+    let mut ev = vec![mark, json!({"$":"MessagePosted","thread":r.thread,"msg":key,"role":"assistant","text":text,"at":now})];
     if !ping.is_empty() { let (n, prev) = (ag.hub.setting("notify.settled").await.unwrap_or_default(), ag.hub.setting(&format!("alert.{}", r.thread)).await.unwrap_or_default());
         ev.extend(crate::state::fam::turnend::order_note(&n, &prev, ag.seq_n(), now, &r.thread, &key, &ping)); }
     ag.commit_events(ev).await;
