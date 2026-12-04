@@ -1420,6 +1420,21 @@ const TESTCLI: &str = "#!/bin/sh\nread hello\necho '{\"q\":1}'\nread ans\necho \
     assert!(!ag.tool_task_status("someone-else", &json!({"taskId":task})).await.0, "another thread's task is not its business");
     ag.shutdown();
 }
+#[tokio::test(flavor = "multi_thread")] async fn a_delegated_or_launched_child_gets_the_effort_asked_for_and_a_bad_one_is_refused() {
+    // the names a loose model resolves to are settings/model_find.rs's tests; here the effort reaches the child (`effort.<child>`, which its turns read)
+    let (hub, ag, _sd) = codex_start("dge").await; let from = len(&hub).await;
+    let (ok, r) = ag.tool_delegate(T1, &json!({"prompt":"child work","provider":"codex","model":"gpt-6.2-sol","effort":"Medium"})).await; assert!(ok, "{r}");
+    assert_eq!((r["model"].as_str(), r["effort"].as_str()), (Some("gpt-6.2-sol"), Some("medium")), "{r}");
+    let child = r["childThreadId"].as_str().unwrap().to_string();
+    let (ok, l) = ag.tool_launch(T1, &json!({"prompt":"more work","provider":"codex","effort":"high"})).await; assert!(ok, "{l}");
+    let th = l["threadId"].as_str().unwrap().to_string();
+    let ev = log_from(&hub, from).await;
+    for (t, e) in [(&child, "medium"), (&th, "high")] { assert!(ev.iter().any(|x| is(x, "SettingSet") && x["key"] == format!("effort.{t}") && x["value"] == e), "effort.{t} = {e}") }
+    let (ok, r) = ag.tool_delegate(T1, &json!({"prompt":"child work","provider":"codex","effort":"ultra"})).await;
+    assert!(!ok && r["error"].as_str().unwrap().contains("takes the efforts low, medium, high, xhigh"), "{r}");
+    let n = log_from(&hub, from).await.iter().filter(|e| is(e, "ThreadCreated")).count(); assert_eq!(n, 2, "a refused spawn makes no thread");
+    ag.shutdown();
+}
 #[tokio::test(flavor = "multi_thread")] async fn delegation_depth_is_limited_and_a_running_task_can_be_cancelled() {
     let (hub, ag, _sd) = codex_start("dg2").await;
     let (ok, r) = ag.tool_delegate(T1, &json!({"prompt":"hang for a long time"})).await; assert!(ok); let (task, child) = (r["taskId"].as_str().unwrap().to_string(), r["childThreadId"].as_str().unwrap().to_string());
@@ -1844,6 +1859,47 @@ async fn lock_now(ag: &Arc<Agents>, name: &str) -> Value { ag.tool_lock_list().a
     assert!(!ok, "{r}"); assert!(lock_now(&ag, &sch_lock).await["holder"].is_null(), "{}", lock_now(&ag, &sch_lock).await);
     ag.shutdown();
 }
+/// kicad_edit's `create` (kicad/knew.rs): the first file of a new project and its project file, never over a file that is there.
+#[tokio::test(flavor = "multi_thread")] async fn kicad_edit_creates_a_new_projects_files_and_never_overwrites_one() {
+    let (_hub, ag, _h, w) = locks_up("kcreate", |_| String::new()).await;
+    let dir = format!("{}/boards/demo", w.display()); let (sch, pro, pcb) = (format!("{dir}/demo.kicad_sch"), format!("{dir}/demo.kicad_pro"), format!("{dir}/demo.kicad_pcb"));
+    // a path that is not there, without create: nothing is made, and the way to make it is said
+    let (ok, r) = ag.tool_kicad_edit(T1, &json!({"path": sch, "ops": [{"find": {"kind": "symbol"}}]})).await;
+    assert!(!ok && r["error"].as_str().unwrap().contains("does not exist") && r["error"].as_str().unwrap().contains("create: true") && !Path::new(&dir).exists(), "{r}");
+    // a setting KiCad has no value for: refused before a folder or a file is made, or a lock taken
+    let (ok, r) = ag.tool_kicad_edit(T1, &json!({"path": sch, "create": {"paper": "A9"}})).await;
+    assert!(!ok && r["error"].as_str().unwrap().contains("no paper") && !Path::new(&dir).exists(), "{r}");
+    assert!(lock_now(&ag, &crate::files::kicad::canonical::doc_lock(&sch)).await.is_null());
+    // the new schematic and its project file, the document's lock taken for the writer as any write takes it
+    let (ok, r) = ag.tool_kicad_edit(T1, &json!({"path": sch, "create": {"paper": "A3", "title": "Demo"}, "show": false})).await;
+    assert!(ok, "{r}"); assert_eq!(r["created"], json!([pro, sch]), "{r}"); assert_eq!(r["results"], json!([]));
+    let text = std::fs::read_to_string(&sch).unwrap(); assert!(text.starts_with("(kicad_sch\n\t(version 20260306)") && text.contains("(paper \"A3\")") && text.contains("(title \"Demo\")"), "{text}");
+    let p: Value = serde_json::from_str(&std::fs::read_to_string(&pro).unwrap()).unwrap(); assert_eq!(p["meta"]["filename"], "demo.kicad_pro");
+    assert_eq!(lock_now(&ag, &crate::files::kicad::canonical::doc_lock(&sch)).await["holder"]["id"], T1);
+    // create again, with ops or without, by its writer or another thread: refused, and the file is byte for byte the person's
+    std::fs::write(&sch, "the person's schematic").unwrap();
+    for (th, a) in [(T1, json!({"path": sch, "create": true})), (T1, json!({"path": sch, "create": {"paper": "A4"}, "ops": [{"add": [{"label": {"text": "X", "at": [1, 2]}}]}]})), (T2, json!({"path": sch, "create": true}))] {
+        let (ok, r) = ag.tool_kicad_edit(th, &a).await; let e = r["error"].as_str().unwrap_or("");
+        assert!(!ok && e.contains("already exists") && e.contains("never overwrites") && e.contains("without create"), "{r}");
+        assert_eq!(std::fs::read_to_string(&sch).unwrap(), "the person's schematic");
+    }
+    // a second schematic in the project's folder is a sheet of it; a board of another name is not this project's
+    let (ok, r) = ag.tool_kicad_edit(T1, &json!({"path": format!("{dir}/power.kicad_sch"), "create": true})).await;
+    assert!(!ok && r["error"].as_str().unwrap().contains("sheet symbol") && !Path::new(&format!("{dir}/power.kicad_sch")).exists(), "{r}");
+    let (ok, r) = ag.tool_kicad_edit(T1, &json!({"path": format!("{dir}/other.kicad_pcb"), "create": true})).await;
+    assert!(!ok && r["error"].as_str().unwrap().contains("demo.kicad_pcb") && !Path::new(&format!("{dir}/other.kicad_pcb")).exists(), "{r}");
+    // the project's board: its own file alone, the project file as it was
+    let before = std::fs::read(&pro).unwrap();
+    let (ok, r) = ag.tool_kicad_edit(T1, &json!({"path": pcb, "create": {"layers": 4, "size": [50, 40]}, "show": false})).await;
+    assert!(ok, "{r}"); assert_eq!(r["created"], json!([pcb]));
+    let text = std::fs::read_to_string(&pcb).unwrap(); assert!(text.contains("\"In2.Cu\"") && text.contains("(gr_rect") && std::fs::read(&pro).unwrap() == before, "{text}");
+    // a document another thread holds is not created under it: the lock's refusal, and no file
+    let other = format!("{}/boards/two/two.kicad_sch", w.display());
+    let (ok, _) = ag.tool_lock_acquire(T2, &json!({"name": crate::files::kicad::canonical::doc_lock(&other), "note": "mine"})).await; assert!(ok);
+    let (ok, r) = ag.tool_kicad_edit(T1, &json!({"path": other, "create": true})).await;
+    assert!(!ok && r["error"].as_str().unwrap().contains(T2) && !Path::new(&other).exists(), "{r}");
+    ag.shutdown();
+}
 #[tokio::test(flavor = "multi_thread")] async fn a_document_lock_held_by_a_crashed_or_idle_thread_is_cleared() {
     let seed = |w: &Path| { let p = w.join("b.kicad_pcb"); std::fs::write(p, "x").unwrap(); String::new() };
     let (hub, ag, _h, w) = locks_up("lkd", seed).await;
@@ -1860,6 +1916,19 @@ async fn lock_now(ag: &Arc<Agents>, name: &str) -> Value { ag.tool_lock_list().a
     ag.locks_tick().await;
     let l = lock_now(&ag, &name).await; assert_eq!(l["holder"]["id"], T2, "{l}");
     until(&hub, from, 20, |ev| said(ev, T1, "was released") && said(ev, T2, "is yours")).await;
+    ag.shutdown();
+}
+#[tokio::test(flavor = "multi_thread")] async fn kicad_gate_take_times_out_when_work_lock_is_stalled() {
+    let seed = |w: &Path| { let p = w.join("b.kicad_pcb"); std::fs::write(p, "x").unwrap(); String::new() };
+    let (_hub, ag, _h, w) = locks_up("lkt", seed).await;
+    let board = format!("{}/b.kicad_pcb", w.display());
+    // Hold work_lock to simulate a stalled lock acquisition during kicad_edit.
+    let _held = ag.work_lock.lock().await;
+    let t0 = std::time::Instant::now();
+    let err = ag.kicad_gate_take_within(T1, &board, "kiapi.common.commands.UpdateItems", Duration::from_millis(60)).await.unwrap_err();
+    assert!(t0.elapsed() < Duration::from_millis(500), "lock wait should time out promptly, took {:?}", t0.elapsed());
+    assert!(err.contains("document lock wait timed out") && err.contains("b.kicad_pcb"), "{err}");
+    drop(_held);
     ag.shutdown();
 }
 #[tokio::test(flavor = "multi_thread")] async fn jobs_on_one_lock_never_overlap_and_run_first_come_first_served() {
@@ -2145,8 +2214,8 @@ fn watch_log(work: &Path, rows: &[String], extra: &str) -> String { base_log(wor
 }
 #[test] fn kind_person_turn_is_named_only_where_the_person_spawn_lives() {
     fn walk(root: &Path, d: &Path, hits: &mut Vec<String>) { for e in std::fs::read_dir(d).unwrap().flatten() { let p = e.path(); if p.is_dir() { walk(root, &p, hits) } else if p.extension().map_or(false, |x| x == "rs") && !p.ends_with("tests.rs") { if std::fs::read_to_string(&p).unwrap().lines().any(|l| !l.trim_start().starts_with("//") && l.contains("Kind::PersonTurn")) { hits.push(p.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/")) } } } }
-    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src"); let mut hits = vec![]; walk(&src, &src, &mut hits); hits.sort();
-    assert_eq!(hits, ["agents/proc.rs", "proc.rs"], "only the two proc.rs files (core and agents) name Kind::PersonTurn: {hits:?}");
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")); let mut hits = vec![]; walk(root, &root.join("src"), &mut hits); walk(root, &root.join("crates"), &mut hits); hits.sort();
+    assert_eq!(hits, ["crates/bp-plat/src/proc.rs", "src/agents/proc.rs"], "only the two proc.rs files (core and agents) name Kind::PersonTurn: {hits:?}");
 }
 #[tokio::test(flavor = "multi_thread")] async fn a_thread_made_for_a_worktree_never_starts_in_the_project_folder() {
     let sd = dir("wtw-bin"); perf_standin(&sd, 1);
@@ -2554,107 +2623,21 @@ async fn lines_at_least(sd: &Path, n: usize) -> Vec<Value> { for _ in 0..100 { l
     assert!(!ev.iter().any(|e| e["text"].as_str().map_or(false, |t| t.contains(unanswered::NOTE))), "the note is never in the log");
     ag.shutdown();
 }
-/// A stand-in `claude` that records what it is sent and answers a line that says "answer-me" with an assistant message; the turn stays running.
-const ANSWERS: &str = "#!/bin/sh\nD=$(dirname \"$0\")\necho '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"ans-1\"}'\nwhile read l; do echo \"$l\" >> \"$D/in.log\"; case \"$l\" in *answer-me*) echo '{\"type\":\"assistant\",\"message\":{\"id\":\"msg_ans\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Here is where it stands.\"}]},\"session_id\":\"ans-1\"}';; esac; done\n";
-/// #1304: the person's mid-turn message with no assistant message after it: the thread says so (`unanswered.<thread>`, the picture's notice) once the wait is
-/// over, not before; an assistant message takes it away; a bot's message never starts the wait. The stand-in starts no tools: the quiet wait,
-/// `unanswered::quiet_ms` (5 s here, 300 s in use).
-#[tokio::test(flavor = "multi_thread")] async fn the_thread_says_when_the_persons_mid_turn_message_has_no_answer_and_an_answer_clears_it() {
-    unanswered::set_after_ms(1500);
-    let sd = dir("una-bin"); script(&sd, "claude", ANSWERS);
-    let (hub, ag, _h, _w) = start("una", |w| base_log(w, 2, ""), |_| Cli::standin(&sd)).await;
-    let k = unanswered::key(T1); let shown = |ag: Arc<Agents>| { let k = k.clone(); async move { ag.world().await.setting(&k).to_string() } };
-    rpc(&hub, "turn.start", json!({"thread":T1,"text":"zq start the long work"})).await; lines_at_least(&sd, 1).await;
-    ag.deliver_as("user", T1, "m-bot-u", "zq a bot asks", Some(("bot:b1".into(), "bot".into(), String::new())), vec![]).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(2500)).await;
-    assert_eq!(shown(ag.clone()).await, "", "a bot's message starts no wait");
-    let t0 = Instant::now();
-    rpc(&hub, "turn.start", json!({"thread":T1,"text":"zq Status?","msg":"m-status"})).await;
-    tokio::time::sleep(Duration::from_millis(700)).await;
-    assert_eq!(shown(ag.clone()).await, "", "not before the wait is over");
-    tokio::time::sleep(Duration::from_millis(1500)).await;
-    assert_eq!(shown(ag.clone()).await, "", "a quiet agent (a long think, a tool still running) is not taken for one that went past it");
-    let mut v = String::new(); for _ in 0..120 { v = shown(ag.clone()).await; if !v.is_empty() { break } tokio::time::sleep(Duration::from_millis(100)).await }
-    let took = t0.elapsed();
-    assert!(!v.is_empty(), "the thread says so after the wait"); assert!(took >= Duration::from_millis(4900), "{took:?}");
-    let j: Value = serde_json::from_str(&v).unwrap(); assert_eq!(j["msgs"], json!(["m-status"])); assert_eq!(j["text"], "zq Status?");
-    let p = unanswered::picture(&v, ag.world().await.running(T1)); assert_eq!(p["head"], unanswered::HEAD); assert_eq!(p["text"], "zq Status?");
-    // a second message while it shows joins it; the agent's answer takes it away
-    rpc(&hub, "turn.start", json!({"thread":T1,"text":"zq and answer-me","msg":"m-more"})).await;
-    let mut gone = false; for _ in 0..50 { if shown(ag.clone()).await.is_empty() { gone = true; break } tokio::time::sleep(Duration::from_millis(100)).await }
-    assert!(gone, "an assistant message answers: {}", shown(ag.clone()).await);
-    let ev = log_from(&hub, 0).await; assert!(ev.iter().any(|e| is(e, "MessagePosted") && e["role"] == "assistant" && e["text"] == "Here is where it stands."), "the stand-in answered");
-    // answered before the wait is over: nothing is said at all
-    let from = len(&hub).await;
-    rpc(&hub, "turn.start", json!({"thread":T1,"text":"zq answer-me quickly","msg":"m-quick"})).await;
-    tokio::time::sleep(Duration::from_millis(2500)).await;
-    assert!(!log_from(&hub, from).await.iter().any(|e| is(e, "SettingSet") && e["key"] == k.as_str() && !e["value"].as_str().unwrap_or("").is_empty()), "an answer in time: no notice");
-    ag.shutdown();
-}
-/// A stand-in `claude` that starts two tool calls for a line that says "go-on", and says nothing; the turn stays running.
-const GOES_ON: &str = "#!/bin/sh\necho '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"go-1\"}'\nwhile read l; do case \"$l\" in *go-on*) for i in 1 2; do echo '{\"type\":\"assistant\",\"message\":{\"id\":\"msg_go'$i'\",\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"tu_go'$i'\",\"name\":\"Bash\",\"input\":{\"command\":\"make\"}}]},\"session_id\":\"go-1\"}'; done;; esac; done\n";
-/// #1304: an agent that goes on with its tools past the person's mid-turn message: the thread says so once `after_ms` is over (1.5 s here),
-/// well before the quiet wait.
-#[tokio::test(flavor = "multi_thread")] async fn an_agent_that_goes_on_with_its_tools_past_the_message_is_said_so_at_after_ms() {
-    unanswered::set_after_ms(1500);
-    let sd = dir("goon-bin"); script(&sd, "claude", GOES_ON);
-    let (hub, ag, _h, _w) = start("goon", |w| base_log(w, 2, ""), |_| Cli::standin(&sd)).await;
-    let k = unanswered::key(T1);
-    rpc(&hub, "turn.start", json!({"thread":T1,"text":"zq long work"})).await;
-    let t0 = Instant::now();
-    rpc(&hub, "turn.start", json!({"thread":T1,"text":"zq Status? go-on","msg":"m-go"})).await;
-    let mut ok = false; for _ in 0..40 { if !ag.world().await.setting(&k).is_empty() { ok = true; break } tokio::time::sleep(Duration::from_millis(100)).await }
-    let took = t0.elapsed();
-    assert!(ok, "the notice shows: {:?}", log_from(&hub, 0).await.iter().filter(|e| is(e, "ActivityLogged")).collect::<Vec<_>>());
-    assert!(took >= Duration::from_millis(1400) && took < Duration::from_millis(4500), "at after_ms, not the quiet wait: {took:?}");
-    ag.shutdown();
-}
-/// #1304: a Codex-shaped turn starts again with the person's mid-turn message as its prompt: the note goes with it, the notice never shows.
-#[tokio::test(flavor = "multi_thread")] async fn a_mid_turn_message_to_codex_never_shows_the_notice() {
-    unanswered::set_after_ms(1500);
-    let (hub, ag, _sd) = codex_start("cxuna").await;
-    rpc(&hub, "turn.start", json!({"thread":T1,"text":"hang first"})).await;
-    let end = Instant::now() + Duration::from_secs(20); while !ag.world().await.running(T1) && Instant::now() < end { tokio::time::sleep(Duration::from_millis(25)).await }
-    rpc(&hub, "turn.start", json!({"thread":T1,"text":"hang Status?","msg":"m-cx"})).await;
-    tokio::time::sleep(Duration::from_millis(5600)).await;
-    assert!(ag.world().await.running(T1), "the restarted turn still runs");
-    assert_eq!(ag.world().await.setting(&unanswered::key(T1)), "", "no notice for a turn that started with the message");
-    ag.shutdown();
-}
-/// #1304: `thread_reply` posts the agent's words in its own thread at once, while the turn goes on, and that answers the person: the notice goes.
-#[tokio::test(flavor = "multi_thread")] async fn thread_reply_posts_in_the_thread_now_and_takes_the_notice_away() {
-    unanswered::set_after_ms(1500);
+/// #1304: `thread_reply` posts the agent's words in its own thread at once, while the turn goes on.
+#[tokio::test(flavor = "multi_thread")] async fn thread_reply_posts_in_the_thread_now_while_the_turn_goes_on() {
     let sd = dir("reply-bin"); script(&sd, "claude", RECORDS);
     let (hub, ag, _h, _w) = start("reply", |w| base_log(w, 2, ""), |_| Cli::standin(&sd)).await;
     rpc(&hub, "turn.start", json!({"thread":T1,"text":"zq long work"})).await; lines_at_least(&sd, 1).await;
     rpc(&hub, "turn.start", json!({"thread":T1,"text":"zq Status?","msg":"m-st3"})).await;
-    let k = unanswered::key(T1); let mut ok = false; for _ in 0..120 { if !ag.world().await.setting(&k).is_empty() { ok = true; break } tokio::time::sleep(Duration::from_millis(100)).await } assert!(ok, "the notice shows");
     let (_, r) = rpc_mcp(&ag, T1, "", "tools/call", json!({"name":"thread_reply","arguments":{"text":"Step 3 of 25; the rest in about a minute."}})).await;
     assert_eq!(r["result"]["isError"], false, "{r}");
     let ev = log_from(&hub, 0).await;
     assert!(ev.iter().any(|e| is(e, "MessagePosted") && e["thread"] == T1 && e["role"] == "assistant" && e["text"] == "Step 3 of 25; the rest in about a minute."), "posted in the thread");
-    assert!(ag.world().await.running(T1), "the turn goes on"); assert_eq!(ag.world().await.setting(&k), "", "the notice went");
+    assert!(ag.world().await.running(T1), "the turn goes on");
+    assert!(!ev.iter().any(|e| is(e, "SettingSet") && e["key"].as_str().map_or(false, |k| k.starts_with("unanswered."))), "no \"hasn't answered\" notice is kept any more");
     let (_, r) = rpc_mcp(&ag, T1, "", "tools/call", json!({"name":"thread_reply","arguments":{"message":"Codex says message"}})).await; assert_eq!(r["result"]["isError"], false, "Codex's `message` is taken: {r}");
     assert!(log_from(&hub, 0).await.iter().any(|e| is(e, "MessagePosted") && e["text"] == "Codex says message"));
     let (_, r) = rpc_mcp(&ag, T1, "", "tools/call", json!({"name":"thread_reply","arguments":{"text":"  "}})).await; assert_eq!(r["result"]["isError"], true, "nothing to say: refused");
-    ag.shutdown();
-}
-/// #1304: the notice's Send again: the running turn stops and the person's unanswered words start a new turn (once, as a new message).
-#[tokio::test(flavor = "multi_thread")] async fn send_again_stops_the_turn_and_sends_the_unanswered_words_as_a_new_turn() {
-    unanswered::set_after_ms(1500);
-    let sd = dir("again-bin"); script(&sd, "claude", RECORDS);
-    let (hub, ag, _h, _w) = start("again", |w| base_log(w, 2, ""), |_| Cli::standin(&sd)).await;
-    assert_eq!(rpc(&hub, "thread.again", json!({"thread":T1})).await["ok"], false, "nothing waits: refused");
-    rpc(&hub, "turn.start", json!({"thread":T1,"text":"zq long work"})).await; lines_at_least(&sd, 1).await;
-    rpc(&hub, "turn.start", json!({"thread":T1,"text":"zq Status?","msg":"m-st2"})).await;
-    let k = unanswered::key(T1); let mut ok = false; for _ in 0..120 { if !ag.world().await.setting(&k).is_empty() { ok = true; break } tokio::time::sleep(Duration::from_millis(100)).await } assert!(ok, "the notice shows");
-    let from = len(&hub).await;
-    assert_eq!(rpc(&hub, "thread.again", json!({"thread":T1})).await["ok"], true);
-    let ev = until(&hub, from, 10, |ev| ev.iter().any(|e| is(e, "MessagePosted") && e["role"] == "user" && e["text"] == "zq Status?")).await;
-    let i_stop = ev.iter().position(|e| turn_is(e, "interrupted")).expect("the turn stopped");
-    let i_new = ev.iter().position(|e| is(e, "MessagePosted") && e["role"] == "user" && e["text"] == "zq Status?").expect("sent again");
-    assert!(i_stop < i_new, "stopped first, then the new turn"); assert!(ev[i_new..].iter().any(|e| turn_is(e, "running")), "a new turn runs");
-    assert_eq!(ag.world().await.setting(&k), "", "the notice went with the stopped turn");
     ag.shutdown();
 }
 #[tokio::test(flavor = "multi_thread")] async fn a_bots_message_and_a_report_restart_a_running_codex_turn_at_once() {
@@ -3285,5 +3268,42 @@ async fn tool_read_respects_max_bytes_and_keeps_newest_entries() {
     // 5. Stop action stops running turn and clears pause state.
     assert_eq!(rpc(&hub, "thread.quota", json!({"thread":T1,"action":"stop"})).await["ok"], true);
     assert_eq!(ag.world().await.setting(&quota::paused_key(T1)), "");
+    ag.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread")] async fn stop_escalates_and_kills_wedged_claude_process_tree() {
+    let sd = dir("wedged-stop-bin"); script(&sd, "claude", DEAF);
+    let (hub, ag, _h, _w) = start("wedged-stop", |w| base_log(w, 1, ""), |_| Cli::standin(&sd)).await;
+    let from = len(&hub).await;
+    rpc(&hub, "turn.start", json!({"thread":T1,"text":"run a hung foreground command"})).await;
+    let end = Instant::now() + Duration::from_secs(15);
+    while ag.stats.procs_spawned.load(Relaxed) == 0 && Instant::now() < end { tokio::time::sleep(Duration::from_millis(20)).await }
+    assert_eq!(ag.stats.procs_spawned.load(Relaxed), 1, "DEAF claude spawned");
+
+    // First Stop sends soft interrupt; DEAF ignores it, so within ~5s escalation terminates the process tree.
+    assert_eq!(rpc(&hub, "turn.interrupt", json!({"thread":T1})).await["ok"], true);
+    let ev = until(&hub, from, 20, |ev| ev.iter().any(|e| is(e, "ActivityLogged") && e["kind"] == "stop" && e["summary"].as_str().unwrap_or("").contains("terminated its process tree"))).await;
+    assert!(ev.iter().any(|e| turn_is(e, "interrupted")), "turn marked interrupted");
+    assert!(ev.iter().any(|e| is(e, "ActivityLogged") && e["kind"] == "stop" && e["summary"].as_str().unwrap_or("").contains("terminated its process tree")), "escalation logged");
+    assert_eq!(ag.stats.procs_exited.load(Relaxed), 1, "wedged process was killed");
+    ag.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread")] async fn second_stop_immediately_terminates_wedged_claude_process() {
+    let sd = dir("wedged-stop2-bin"); script(&sd, "claude", DEAF);
+    let (hub, ag, _h, _w) = start("wedged-stop2", |w| base_log(w, 1, ""), |_| Cli::standin(&sd)).await;
+    let from = len(&hub).await;
+    rpc(&hub, "turn.start", json!({"thread":T1,"text":"run another hung command"})).await;
+    let end = Instant::now() + Duration::from_secs(15);
+    while ag.stats.procs_spawned.load(Relaxed) == 0 && Instant::now() < end { tokio::time::sleep(Duration::from_millis(20)).await }
+
+    // First Stop + immediate second Stop escalates immediately without waiting out the 5s grace.
+    assert_eq!(rpc(&hub, "turn.interrupt", json!({"thread":T1})).await["ok"], true);
+    let t0 = Instant::now();
+    assert_eq!(rpc(&hub, "turn.interrupt", json!({"thread":T1})).await["ok"], true);
+    let ev = until(&hub, from, 10, |ev| ev.iter().any(|e| is(e, "ActivityLogged") && e["kind"] == "stop" && e["summary"].as_str().unwrap_or("").contains("Stopped the agent process tree"))).await;
+    assert!(t0.elapsed() < Duration::from_secs(3), "second Stop escalated immediately, took {:?}", t0.elapsed());
+    assert!(ev.iter().any(|e| is(e, "ActivityLogged") && e["kind"] == "stop"));
+    assert_eq!(ag.stats.procs_exited.load(Relaxed), 1);
     ag.shutdown();
 }

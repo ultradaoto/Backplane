@@ -7,7 +7,7 @@
 //! Out for Claude: images/`$skill` input, the Backplane MCP server and runtime prompt in the agent's arguments,
 //! subagents and background tasks, todo tools, the allowance stream, the legacy queue, mail provenance beyond carry,
 //! and the hub's time-driven policies (liveness, autosettle, alert/told/summary, star nudge), which belong to M4.
-pub mod account_tools; pub mod budget; pub mod quota; pub mod halt; pub mod halt_view; pub mod review_mode; pub mod kicadsel; pub mod mcp_stdio; pub mod bundled; pub mod kistack; pub mod speed; pub mod mailroom; pub mod recall; pub mod devturns; pub mod bg; pub mod lockrec; pub mod locks; pub mod refs; pub mod person; pub mod work; pub mod textgen; pub mod iconpick; pub mod groupname; pub mod launch; pub mod far; pub mod review; pub mod tasks; pub mod codex; pub mod providers; pub mod cmds; pub mod design; pub mod snapguard; pub mod hist; pub mod host; pub mod inputs; pub mod skills; pub mod lines; pub mod mcp; pub mod proc; pub mod prompt; pub mod prompt_text; pub mod rules; pub mod settle; pub mod tools; pub mod unanswered; pub mod wake; pub mod world;
+pub mod account_tools; pub mod budget; pub mod quota; pub mod halt; pub mod halt_view; pub mod review_mode; pub mod kicadsel; pub mod mcp_stdio; pub mod bundled; pub mod kistack; pub mod speed; pub mod mailroom; pub mod recall; pub mod devturns; pub mod bg; pub mod lockrec; pub mod locks; pub mod refs; pub mod person; pub mod work; pub mod textgen; pub mod iconpick; pub mod groupname; pub mod launch; pub mod far; pub mod review; pub mod tasks; pub mod codex; pub mod prices; pub mod providers; pub mod cmds; pub mod design; pub mod snapguard; pub mod hist; pub mod host; pub mod inputs; pub mod skills; pub mod lines; pub mod mcp; pub mod proc; pub mod prompt; pub mod prompt_text; pub mod rules; pub mod settle; pub mod tools; pub mod unanswered; pub mod wake; pub mod world;
 pub mod ask; pub mod context; pub mod solidcad;
 #[cfg(test)] mod tests;
 #[cfg(test)] mod laws;
@@ -71,8 +71,6 @@ pub enum Cmd {
     Steer { text: String, reply: oneshot::Sender<Result<(), String>> },
     /// A Claude start that could not get an account goes again (`Actor::account_retry`): the message that started the turn (msg, text, what the agent gets).
     Retry { msg: String, text: String, agent_text: String },
-    /// #1304: the wait for an answer to the person's mid-turn message `msg` is over (`unanswered::after_ms`): the thread says so if it is still unanswered.
-    Unanswered { msg: String },
     /// #1304 `thread_reply`: the agent says something to the person now (an answer to their mid-turn message, a status), posted as its message while the turn goes on.
     Say { text: String, reply: oneshot::Sender<Result<String, String>> },
 }
@@ -360,13 +358,6 @@ impl Agents {
         if tx.try_send(Cmd::Say { text, reply }).is_err() { return (false, json!({"error": "the thread is busy; try again"})) }
         match rx.await { Ok(Ok(msg)) => (true, json!({"posted": msg, "note": "The person sees it now. Carry on with the work."})), Ok(Err(e)) => (false, json!({"error": e})), Err(_) => (false, json!({"error": "the thread's agent stopped"})) }
     }
-    /// #1304 `thread.again`: the person's mid-turn words the agent has not answered (`unanswered.<thread>`) go again as a new turn, the running one stopped first.
-    pub async fn again(self: &Arc<Self>, thread: &str) -> Result<(), String> {
-        let v: Value = serde_json::from_str(&self.world().await.setting(&unanswered::key(thread)).to_string()).unwrap_or(Value::Null);
-        let text = v["text"].as_str().unwrap_or("").to_string(); if text.trim().is_empty() { return Err("no message of yours is waiting for an answer".into()) }
-        self.interrupt(thread).await?; if let Some(m) = self.mailroom() { m.stopping(thread).await }
-        self.deliver_person(thread, &hub_id("m", now_s(), self.seq()), &text, vec![]).await
-    }
     /// Optional per-task budget actions (`thread.budget`): raise, set, unlimited, default, or stop.
     pub async fn budget_act(self: &Arc<Self>, thread: &str, action: &str, value: &str) -> Result<(), String> {
         let now = now_s();
@@ -567,7 +558,7 @@ impl Agents {
 
 struct Rpc(Arc<Agents>);
 impl RpcHandler for Rpc {
-    fn methods(&self) -> &'static [&'static str] { &["turn.start", "turn.interrupt", "ask.answer", "thread.retitle", "thread.btw", "thread.halt", "thread.again", "thread.budget", "thread.quota", "thread.restore", "thread.review", "lock.release", "lock.cancel", "work.cancel", "task.stop", "text.write", "thread.hand", "thread.deliver", "thread.context", "thread.context.mcp"] }
+    fn methods(&self) -> &'static [&'static str] { &["turn.start", "turn.interrupt", "ask.answer", "thread.retitle", "thread.btw", "thread.halt", "thread.budget", "thread.quota", "thread.restore", "thread.review", "lock.release", "lock.cancel", "work.cancel", "task.stop", "text.write", "thread.hand", "thread.deliver", "thread.context", "thread.context.mcp"] }
     fn call<'a>(&'a self, hub: &'a Arc<Hub>, who: &'a Caller, id: &'a Value, method: &'a str, p: &'a Value) -> Fut<'a, Vec<Value>> {
         Box::pin(async move {
             // the hub's own requests (`/give`, from commands/give.rs): a connection (client 1 and up) could say anything there, so it is never heard
@@ -650,9 +641,6 @@ impl RpcHandler for Rpc {
             if method == "thread.retitle" { // the thread menu's Regenerate title: the person asked, so it replaces even a title they typed
                 let ag = self.0.clone(); let th = th.to_string(); let r = ag.retitle(&th, None, true).await;
                 return vec![match r { Ok(t) => json!({"t":"reply","id":id,"ok":true,"result":{"title":t}}), Err(e) => err(id, &e) }]
-            }
-            if method == "thread.again" { // #1304: the notice's Send again: the running turn stops and the person's unanswered words start a new one
-                return vec![match self.0.again(th).await { Ok(()) => ok(id), Err(e) => err(id, &e) }]
             }
             if method == "thread.budget" { // optional per-task budget actions (agents/budget.rs): raise, set, unlimited, default, stop
                 let g = |k: &str| p.get(k).and_then(Value::as_str).unwrap_or("").to_string();
@@ -760,8 +748,40 @@ pub(crate) fn folder_gone(cwd: &str, root: &str) -> Option<String> {
 fn start_failed(cli: &str, e: &str) -> (String, &'static str) { if e.starts_with(FOLDER_GONE) { (e.to_string(), "git") } else { (format!("could not start {cli}: {e}"), "spawn") } }
 /// A thread that waits for its worktree before it starts: made with a branch, or an improvement thread. One whose job found no repository (`skipped`) runs in the project folder.
 fn wants_worktree(id: &str, branch: &str, env: &str, skipped: bool) -> bool { !skipped && (id.starts_with("improvement-") || (!branch.is_empty() && env != "local")) }
-/// What the Claude CLI says when `--resume` names a session it does not have.
-const SESSION_GONE: &str = "No conversation found with session ID";
+/// Whether a provider's error says the session/conversation it was asked to resume no longer exists.
+pub(crate) fn session_gone(err: &str) -> bool {
+    let l = err.to_ascii_lowercase();
+    if l.contains("no conversation found with session id")
+        || l.contains("no recorded session found")
+        || l.contains("session not found")
+        || l.contains("conversation not found")
+    {
+        return true;
+    }
+    // e.g. Antigravity (`agy`): `conversation "1dc9129b-3d61-464e-9673-8010422a9e76" not found`
+    for prefix in ["conversation \"", "conversation '", "session \"", "session '"] {
+        let quote = prefix.as_bytes()[prefix.len() - 1] as char;
+        let mut rest = l.as_str();
+        while let Some(i) = rest.find(prefix) {
+            let after = &rest[i + prefix.len()..];
+            if let Some(end) = after.find(quote) {
+                let id = &after[..end];
+                let tail = &after[end + 1..];
+                if !id.is_empty() && !id.chars().any(char::is_whitespace) && tail.trim_start().starts_with("not found") {
+                    return true;
+                }
+            }
+            rest = after;
+        }
+    }
+    false
+}
+/// The error message from a Codex-shaped `turn.failed` event (`error.message` or `message`).
+fn codex_fail_msg(v: &Value) -> &str {
+    v.get("error").and_then(|e| e.get("message")).and_then(Value::as_str)
+        .or_else(|| v.get("message").and_then(Value::as_str))
+        .unwrap_or("")
+}
 struct Live { input: mpsc::Sender<String>, pid: u32, key: String, person: bool, _busy: Option<crate::settings::accounts_hub::Busy> }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -825,10 +845,21 @@ struct Actor {
     /// Infinite context (agents/recall.rs): the process being started is a new turn's, in a fresh session that gets the view; `steering`: the Codex-shaped run being
     /// started is a steer of the running turn, which keeps its session
     recall_fresh: bool, steering: bool,
-    /// #1304: the person's messages into the running turn the agent has not answered yet (msg, text, at), oldest first, and whether the thread says so (`unanswered.<thread>`)
-    unanswered: Vec<(String, String, u64)>, unanswered_shown: bool,
-    /// #1304 `unanswered::due`: when the oldest of them was sent, and the tool calls the agent started since
-    unanswered_since: Option<Instant>, unanswered_tools: u32,
+    /// When Stop sent a soft `control_request: interrupt` to a Claude process, escalate to a full process-tree kill
+    /// (`proc::terminate` -> Job Object / process group) if Claude does not acknowledge within `INTERRUPT_GRACE_MS`
+    /// (for example while blocked inside a long foreground Bash/tool call).
+    interrupt_deadline: Option<(u32, Instant)>,
+}
+
+/// Default grace period after a soft Claude `interrupt` before escalating to a full process-tree kill.
+pub(crate) const INTERRUPT_GRACE_MS: u64 = 5_000;
+fn interrupt_grace() -> Duration {
+    let ms = std::env::var("BACKPLANE_INTERRUPT_MS").ok().and_then(|s| s.parse().ok()).unwrap_or(INTERRUPT_GRACE_MS);
+    Duration::from_millis(ms.max(50))
+}
+/// Whether a Claude stream-json line confirms the CLI acknowledged Stop (so the warm process can be kept).
+pub(crate) fn interrupt_acked(v: &Value) -> bool {
+    matches!(v["type"].as_str(), Some("control_response" | "result"))
 }
 
 /// The state a line's events end the turn in.
@@ -847,12 +878,13 @@ async fn recv_opt(r: &mut Option<mpsc::Receiver<String>>) -> Option<Vec<String>>
 async fn exit_opt(r: &mut Option<oneshot::Receiver<Exit>>) -> Result<Exit, oneshot::error::RecvError> { match r { Some(rx) => rx.await, None => std::future::pending().await } }
 
 impl Actor {
-    fn new(ag: Arc<Agents>, th: String) -> Actor { Actor { early: None, hist_ends: ag.ends_of(&th), hist_tx: None, person: false, pressed: false, cx: Cx::new(&th), ag, th, live_proc: None, lines: None, exit: None, live: String::new(), live_gen: 0, ahead: String::new(), last_user: String::new(), recent: VecDeque::new(), pacing: None, rid: 0, cwd: String::new(), cmds: cmds::Cmds::new(), sent: VecDeque::new(), wait: String::new(), prog: bg::Prog::default(), heard: Instant::now(), codex: false, prov: String::new(), model: String::new(), next_ride: false, driver: None, asked: HashMap::new(), steer_now: false, resumed: String::new(), spawn_in: None, spawn_n: 0, acct_tries: 0, handover: false, limit_seen: None, recall_fresh: false, steering: false, unanswered: vec![], unanswered_shown: false, unanswered_since: None, unanswered_tools: 0 } }
+    fn new(ag: Arc<Agents>, th: String) -> Actor { Actor { early: None, hist_ends: ag.ends_of(&th), hist_tx: None, person: false, pressed: false, cx: Cx::new(&th), ag, th, live_proc: None, lines: None, exit: None, live: String::new(), live_gen: 0, ahead: String::new(), last_user: String::new(), recent: VecDeque::new(), pacing: None, rid: 0, cwd: String::new(), cmds: cmds::Cmds::new(), sent: VecDeque::new(), wait: String::new(), prog: bg::Prog::default(), heard: Instant::now(), codex: false, prov: String::new(), model: String::new(), next_ride: false, driver: None, asked: HashMap::new(), steer_now: false, resumed: String::new(), spawn_in: None, spawn_n: 0, acct_tries: 0, handover: false, limit_seen: None, recall_fresh: false, steering: false, interrupt_deadline: None } }
 
     async fn run(mut self, mut rx: mpsc::Receiver<Cmd>) {
         let mut tick = tokio::time::interval(Duration::from_secs(1)); tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             let pace = self.pacing;
+            let esc = self.interrupt_deadline.map(|(_, t)| t);
             tokio::select! {
                 c = rx.recv() => match c { None => break, Some(c) => self.cmd(c).await },
                 b = recv_opt(&mut self.lines), if self.lines.is_some() && pace.map_or(true, |t| Instant::now() >= t) => match b {
@@ -861,13 +893,14 @@ impl Actor {
                 },
                 e = exit_opt(&mut self.exit), if self.exit.is_some() => { self.exit = None; let e = e.unwrap_or(Exit { code: None, signal: None, stderr: String::new() }); self.gone(e).await }
                 _ = tokio::time::sleep_until(pace.unwrap_or_else(Instant::now).into()), if pace.is_some() => { self.pacing = None }
+                _ = tokio::time::sleep_until(esc.unwrap_or_else(Instant::now).into()), if esc.is_some() => { self.interrupt_escalate(false).await }
                 _ = tick.tick(), if self.cx.running || !self.prog.pend.is_empty() => { self.beat().await }
             }
         }
         self.stop().await;
     }
 
-    async fn stop(&mut self) { if let Some(p) = self.live_proc.take() { proc::terminate(p.pid, Duration::from_secs(2)) } }
+    async fn stop(&mut self) { self.interrupt_deadline = None; if let Some(p) = self.live_proc.take() { proc::terminate(p.pid, Duration::from_secs(2)) } }
 
     /// The speed a turn was started at (`turn.tier.<thread>`: "" Normal, "fast", "ultrafast"), for the thread's usage; Claude's result then says what it ran at (lines.rs).
     async fn tier_set(&mut self, th: &str, mode: &str, now: u64) {
@@ -883,14 +916,6 @@ impl Actor {
                 let u = w.setting(&format!("usage.{}", self.th)).to_string(); let mut it = u.split('/').map(|x| x.parse::<u64>().unwrap_or(0)); (p, (it.next().unwrap_or(0), it.next().unwrap_or(0))) };
             halt::enrich(&mut ev, if prov.is_empty() { "claude" } else { &prov }, usage, now_s());
         }
-        // #1304: an assistant message or the turn's end answers the person's mid-turn messages: the thread's notice goes with it
-        // a tool call started past them counts toward the notice (unanswered::due): reaching TOOLS looks again now, or once after_ms is over
-        if !self.unanswered.is_empty() && !self.unanswered_shown && !unanswered::answers(&ev) {
-            let n = ev.iter().filter(|e| unanswered::is_tool(e)).count() as u32;
-            if n > 0 { let was = self.unanswered_tools; self.unanswered_tools += n;
-                if was < unanswered::TOOLS && self.unanswered_tools >= unanswered::TOOLS { let m = self.unanswered[0].0.clone(); self.unanswered_check(m, 0) } }
-        }
-        if !self.unanswered.is_empty() && unanswered::answers(&ev) { self.unanswered.clear(); self.unanswered_since = None; self.unanswered_tools = 0; if std::mem::take(&mut self.unanswered_shown) { ev.push(set(unanswered::key(&self.th), String::new(), now_s())) } }
         // Optional per-task budget (agents/budget.rs; off by default): if TurnUsage pushes spend to/past the cap, record pause state now.
         let batch_cost: u64 = ev.iter().filter(|e| e["$"] == "TurnUsage" && e["thread"].as_str() == Some(self.th.as_str())).filter_map(|e| e["cost"].as_u64()).sum();
         if batch_cost > 0 {
@@ -968,14 +993,6 @@ impl Actor {
                 let (t, cwd) = { let w = self.ag.world().await; (w.threads.get(&self.th).cloned(), w.cwd(&self.th)) };
                 match t { Some(t) if t.turn == "running" && self.live_proc.is_none() && self.last_user == msg && !t.archived && !t.deleted => self.claude_send(&t, &cwd, &msg, &text, &agent_text, now_s()).await, _ => self.acct_tries = 0 }
             }
-            Cmd::Unanswered { msg } => {
-                if self.unanswered.iter().any(|u| u.0 == msg) && !self.unanswered_shown && (self.cx.running || self.ag.world().await.running(&self.th)) {
-                    let waited = self.unanswered_since.map_or(u64::MAX, |t| t.elapsed().as_millis() as u64);
-                    match unanswered::due(waited, self.unanswered_tools, unanswered::after_ms(), unanswered::quiet_ms()) {
-                        None => { self.unanswered_shown = true; let v = unanswered::value(&self.unanswered); self.commit(vec![set(unanswered::key(&self.th), v, now_s())]).await }
-                        Some(ms) => self.unanswered_check(msg, ms),
-                    } }
-            }
             Cmd::Say { text, reply } => {
                 let (now, th) = (now_s(), self.th.clone()); let msg = hub_id("say", now, self.ag.seq());
                 self.commit(vec![json!({"$":"MessagePosted","thread":th,"msg":msg,"role":"assistant","text":text,"at":now})]).await; let _ = reply.send(Ok(msg));
@@ -1030,7 +1047,7 @@ impl Actor {
             if let Some((from, kind, r)) = &origin { ev.push(json!({"$":"MessageFrom","thread":self.th,"msg":msg,"from":from,"kind":kind,"ref":r,"at":now})) }
             ev.extend(extra);
             self.commit(ev).await; self.recent.push_back(msg.clone()); if self.recent.len() > RECENT { self.recent.pop_front(); }
-            if midturn { let agent = unanswered::wrap(&text); return self.steer_as(text, agent).await } // the note, but no notice: the turn starts again with the message (unanswered.rs)
+            if midturn { let agent = unanswered::wrap(&text); return self.steer_as(text, agent).await } // the note asking for a thread_reply (unanswered.rs)
             return self.steer(text).await }
         self.codex = codex; self.prov = t.provider.clone(); self.model = crate::settings::models::sanitize_model_now(&t.provider, &t.model);
         let was_running = self.cx.running || t.turn == "running"; // Ride.post: a turn that starts on an idle thread takes the mail waiting for it
@@ -1080,7 +1097,6 @@ impl Actor {
         let agent_text = if handed.is_empty() { agent_text } else { format!("{handed}\n\n{agent_text}") };
         let agent_text = { let w = self.ag.world().await; rules::rules_agent(&rules::rules_block(&w.st, w.bot(&th), &t.project), &agent_text) }; // Rules.agent: the standing rules come first
         if codex { let run = if ride.is_empty() { agent_text.clone() } else { format!("{}\n\n{}", codex::ride_input(&ride), agent_text) }; self.codex_run(&t, &cwd, &run).await; return Ok(()) }
-        if midturn { self.unanswered_arm(&msg, &text, now) }
         self.claude_send(&t, &cwd, &msg, &text, &agent_text, now).await;
         Ok(())
     }
@@ -1134,18 +1150,6 @@ impl Actor {
         vec![json!({"$":"MessagePosted","thread":self.th,"msg":format!("{msg}:before"),"role":"assistant","text":kept,"at":now})]
     }
     async fn steer(&mut self, text: String) -> Result<(), String> { let agent = text.clone(); self.steer_as(text, agent).await }
-    /// #1304: the person's mid-turn message (to Claude) is waiting for an answer: once `unanswered::due` says so, the thread says so (Cmd::Unanswered).
-    fn unanswered_arm(&mut self, msg: &str, text: &str, at: u64) {
-        if self.unanswered.is_empty() { self.unanswered_since = Some(Instant::now()); self.unanswered_tools = 0 }
-        self.unanswered.push((msg.to_string(), text.to_string(), at));
-        if self.unanswered_shown { let (ag, th, v) = (self.ag.clone(), self.th.clone(), unanswered::value(&self.unanswered)); tokio::spawn(async move { let _ = ag.hub.commit_many(&[set(unanswered::key(&th), v, now_s())]).await; }); return } // already said: the newer words join it
-        self.unanswered_check(msg.to_string(), unanswered::quiet_ms().min(unanswered::after_ms())); // the first look; due says when the next one is
-    }
-    /// Cmd::Unanswered for `msg` after `ms`.
-    fn unanswered_check(&self, msg: String, ms: u64) {
-        let (tx, cmd) = (self.ag.actor(&self.th), Cmd::Unanswered { msg });
-        tokio::spawn(async move { tokio::time::sleep(Duration::from_millis(ms)).await; let _ = tx.send(cmd).await; });
-    }
     /// `text` is what the timeline's steer row names; `agent` what the agent gets (the person's mid-turn words with the note ahead of them).
     async fn steer_as(&mut self, text: String, agent: String) -> Result<(), String> {
         if crate::copy::turn_gated(false) { return Err(crate::copy::TURN_LINE.into()) } // Copy.turns: nobody pressed this start
@@ -1183,7 +1187,7 @@ impl Actor {
         if let Err(e) = remake_folder(cwd, &root).await { let (why, kind) = start_failed("codex", &e); self.ag.stats.spawn_failures.fetch_add(1, Relaxed); self.fail(why, kind, &format!("spawn-{now}")).await; return }
         let Some(made) = providers::driver(&t.provider) else { self.fail(format!("{} threads are not run by the Rust hub yet", t.provider), "spawn", &format!("spawn-{now}")).await; return };
         let mut prog = match (if self.person { self.person_prog(made.cli) } else { self.ag.cli.resolve(made.cli) }) { Ok(p) => p, Err(e) => { let hint = made.driver.install_hint().map(|h| format!(". {h}")).unwrap_or_default(); self.ag.stats.spawn_failures.fetch_add(1, Relaxed); self.fail(format!("could not start {}: {e}{hint}", made.cli), "spawn", &format!("spawn-{now}")).await; return } };
-        self.stop().await; self.lines = None; self.exit = None;
+        self.stop().await; self.lines = None; self.exit = None; self.resumed.clear(); self.spawn_in = None;
         // as for Claude (`spawn`): a thread bound to a named account runs under that profile's own home, after its identity is rechecked; one that cannot start goes on another login (`account_route`)
         let (mut acct_env, mut acct_args, mut busy, mut session_over) = (vec![], vec![], None, None::<String>);
         if !self.person && crate::settings::accounts::supported(&t.provider) {
@@ -1205,6 +1209,8 @@ impl Actor {
         // infinite context (agents/recall.rs): a new turn runs in a fresh session with the view ahead of its text; a steer keeps the running turn's session
         let fresh = !self.person && !self.steering && self.ag.recall_on(&th);
         let session = if fresh { String::new() } else { session };
+        let resumed_session = session.clone();
+        let orig_text = text.to_string();
         let text = if fresh { let v = self.ag.recall_view(&th).await; if v.is_empty() { text.to_string() } else { format!("{v}\n\n{text}") } } else { text.to_string() };
         let url = self.ag.mcp.get().map(|m| m.url(&th, &gen)).unwrap_or_default();
         let (host, cwd2, text2, prov2, model2) = (self.ag.host.clone(), cwd.to_string(), text.to_string(), t.provider.clone(), model.clone());
@@ -1234,7 +1240,7 @@ impl Actor {
         match spawned {
             Ok(mut p) => { self.ag.memory_watch(&th, p.pid); self.ag.stats.procs_spawned.fetch_add(1, Relaxed); self.heard = Instant::now();
                 // a fresh ledger, as a Claude spawn starts with: one a Claude process left (lifecycle mode) would let beat's Stuck end this provider's turns after 120 s of quiet thinking
-                self.cmds = cmds::Cmds::new(); self.wait.clear();
+                self.cmds = cmds::Cmds::new(); self.wait.clear(); self.resumed = resumed_session; self.spawn_in = Some((String::new(), orig_text.clone(), orig_text)); self.spawn_n += 1;
                 for l in start { let _ = p.input.try_send(l); }
                 if driver.closes_stdin() { p.input = mpsc::channel(1).0 } /* the writer ends once what was queued is written, and the process reads EOF */ self.driver = Some(driver); self.live_proc = Some(Live { input: p.input, pid: p.pid, key: String::new(), person: self.person, _busy: busy }); self.lines = Some(p.lines); self.exit = Some(p.exit) }
             Err(e) => { self.ag.stats.spawn_failures.fetch_add(1, Relaxed); self.fail(format!("could not start {}: {e}", made.cli), "spawn", &format!("spawn-{now}")).await; }
@@ -1307,7 +1313,7 @@ impl Actor {
     async fn codex_batch(&mut self, ls: Vec<String>) {
         let st = &self.ag.stats; st.lines.fetch_add(ls.len() as u64, Relaxed); st.max_batch_lines.fetch_max(ls.len() as u64, Relaxed);
         let at = now_s(); self.heard = Instant::now();
-        let mut events: Vec<Value> = vec![]; let mut clear = false; let mut ended = false; let mut act: Option<crate::settings::driver::Act> = None; let mut dropped = false;
+        let mut events: Vec<Value> = vec![]; let mut clear = false; let mut ended = false; let mut lost = false; let mut act: Option<crate::settings::driver::Act> = None; let mut dropped = false;
         for l in ls {
             if l.trim().is_empty() { continue }
             let raw = crate::store::clean(&l);
@@ -1318,6 +1324,8 @@ impl Actor {
             if !self.cx.running { continue } // stopped_turn_quiet: what a stopped turn's process still says is old news
             for v in re.shapes {
             if v["type"] == "bp.ask" { if let Some(e) = self.driver_ask(&v["request"], at).await { events.extend(e) } continue }
+            if v["type"] == "thread.started" || v["type"] == "item.delta" || v["type"] == "item.completed" { self.resumed.clear() }
+            if v["type"] == "turn.failed" && self.can_retry_lost() && session_gone(codex_fail_msg(&v)) { lost = true; continue } // the CLI never had the session: not a failed turn yet (session_lost)
             let fx = self.cx.codex_line(&v, &self.prov.clone(), &self.model.clone(), at);
             let end = turn_end(&fx.events);
             let verdict = crate::settings::driver::on_line(&self.ag.hub, self.ag.accounts.get(), &self.th, &v, end.as_deref(), &mut self.limit_seen).await;
@@ -1346,6 +1354,7 @@ impl Actor {
         if dropped { clear = true; self.cx.running = false; if let Some(e) = self.partial(at) { events.push(e) } } // the process may exit before the switch stops it: that is no failed turn
         if clear { self.live_close().await }
         self.commit(events).await;
+        if lost && self.session_lost().await { return }
         if let Some(a) = act { crate::settings::driver::spawn_act(self.ag.clone(), self.th.clone(), a) }
         if ended && self.driver.as_ref().map_or(false, |d| d.ends_on_turn_end()) { self.stop().await; self.lines = None; self.exit = None; self.asked.clear(); self.live_proc = None; self.ag.stats.procs_exited.fetch_add(1, Relaxed); } // Grok.stop: SIGTERM after the turn's events
         if ended { if self.live_proc.is_none() { self.codex_next().await } else { self.next_ride = true } }
@@ -1364,8 +1373,11 @@ impl Actor {
         self.tier_set(&th, tier, now).await; self.cx.tier_want = tier.to_string(); self.cx.tier = tier.to_string();
         // a live process with a command still open (a turn in flight) is never replaced for a changed model/mode key: the message goes on its input (the CLI queues it) and the new key applies from the next process
         // infinite context (agents/recall.rs): a new turn (no command open: a message into a running turn goes on its input) starts a fresh session with the view
+        // If an earlier Stop is still waiting on a wedged Claude process, kill that process tree immediately so the new message never queues into a blocked stdin.
+        let wedged = self.interrupt_deadline.take().is_some();
         let fresh = !self.person && !self.cmds.open("") && self.ag.recall_on(&th);
-        if fresh || self.live_proc.as_ref().map_or(true, |p| p.person != self.person || (p.key != key && !self.cmds.open(""))) {
+        if wedged || fresh || self.live_proc.as_ref().map_or(true, |p| p.person != self.person || (p.key != key && !self.cmds.open(""))) {
+            if wedged { self.cmds = cmds::Cmds::new(); self.wait.clear(); }
             self.stop().await; self.lines = None; self.exit = None;
             self.recall_fresh = fresh;
             if let Err(e) = self.spawn(t, &cwd, key).await {
@@ -1430,7 +1442,7 @@ impl Actor {
                     match j {
                         HistJob::Start(cwd, entry) => { hist::checkpoint0(hist::code_dir(&hub, &th, &cwd).await, th.clone()).await; hist::step(hub, th, cwd, entry, home, "start").await }
                         HistJob::Step(cwd, entry) => hist::step(hub, th, cwd, entry, home, "").await,
-                        HistJob::End(cwd) => { let _done = EndDone(ends); hist::step(hub.clone(), th.clone(), cwd.clone(), String::new(), home, "").await; let code = hist::code_dir(&hub, &th, &cwd).await; hist::checkpoint(code, th).await }
+                        HistJob::End(cwd) => { let _done = EndDone(ends); hist::step(hub.clone(), th.clone(), cwd.clone(), String::new(), home, "").await; let code = hist::code_dir(&hub, &th, &cwd).await; hist::checkpoint(code.clone(), th.clone()).await; crate::files::rail_diff_count(&hub, &th, &code).await /* the rail's Diff badge, from the checkpoint just made */ }
                     } } }));
             }
             let tx = self.hist_tx.as_ref().unwrap();
@@ -1497,6 +1509,8 @@ impl Actor {
             }
             Err(e) => e,
         };
+        // a thread on a gateway account runs the gateway's models, which no other login has: it waits for its own account (the retry says why), never moves
+        if mgr.kind_of(id).0 == crate::settings::accounts_io::GATEWAY { return Err(e) }
         let own_session = if on_fallback { rec["session"].as_str().unwrap_or("").to_string() } else { self.ag.world().await.threads.get(&self.th).map(|t| t.session.clone()).unwrap_or_default() };
         // the session to go on in: the one it already runs on the same fallback, else a new one
         let session_for = |target: &str| if on_fallback && current == target { None } else { Some(String::new()) };
@@ -1621,11 +1635,18 @@ impl Actor {
         self.live_close().await; self.commit(ev).await; self.cx.running = false; self.jobs_end();
     }
 
-    /// Hub.interrupt: only a running turn is stopped. What streamed so far is posted as the reply; Claude keeps its process.
+    /// Hub.interrupt: only a running turn is stopped (or a second Stop / Stop with hung background shells escalates immediately).
+    /// What streamed so far is posted as the reply; Claude keeps its process when it acknowledges Stop cleanly within `INTERRUPT_GRACE_MS`,
+    /// otherwise Backplane terminates the whole process tree (Job Object / process group) so blocked tool calls never hang or leak children.
     async fn interrupt(&mut self) {
         self.ag.stats.interrupts.fetch_add(1, Relaxed);
         let running = { let w = self.ag.world().await; w.running(&self.th) };
-        if !running { return }
+        if !running {
+            if self.interrupt_deadline.is_some() || (self.live_proc.is_some() && bg::running(&self.cx.bg) > 0) {
+                self.interrupt_escalate(true).await;
+            }
+            return
+        }
         let (now, th) = (now_s(), self.th.clone()); let mut ev = vec![];
         if !self.live.trim().is_empty() && self.live.len() < LIVE_CAP {
             ev.push(json!({"$":"MessagePosted","thread":th,"msg":format!("live:{th}:{}:stopped", self.live_gen),"role":"assistant","text":self.live,"at":now}));
@@ -1648,6 +1669,28 @@ impl Actor {
         self.live_close().await; self.commit(ev).await; self.cx.running = false; self.jobs_end();
         if let (Some(d), Some(p)) = (self.driver.as_mut(), self.live_proc.as_ref()) { for s in d.on_stop() { let _ = p.input.try_send(s); } }
         if self.codex { self.stop().await; self.lines = None; self.exit = None; self.next_ride = false; self.codex_next().await } // AgentStop ends the process; mail waiting starts the next turn (ride_interrupted_starts)
+        else if let Some(p) = &self.live_proc { self.interrupt_deadline = Some((p.pid, Instant::now() + interrupt_grace())); }
+    }
+
+    /// Escalate an unacknowledged Claude Stop (or a second Stop / Stop during hung background shells) to a full process-tree termination.
+    async fn interrupt_escalate(&mut self, forced: bool) {
+        let expected = self.interrupt_deadline.take().map(|(pid, _)| pid);
+        if self.cx.running { return }
+        let Some(cur_pid) = self.live_proc.as_ref().map(|p| p.pid) else { return };
+        if let Some(pid) = expected { if cur_pid != pid { return } }
+        self.ag.stats.procs_exited.fetch_add(1, Relaxed);
+        self.stop().await;
+        self.lines = None; self.exit = None; self.next_ride = false; self.asked.clear();
+        self.cmds = cmds::Cmds::new(); self.wait.clear();
+        let now = now_s();
+        let mut ev = self.cx.bg_clear(now);
+        let msg = if forced {
+            "Stopped the agent process tree and its background tasks. Send a message to resume the session."
+        } else {
+            "The agent did not respond to Stop (blocked in a tool call), so Backplane terminated its process tree. Send a message to resume the session."
+        };
+        ev.push(json!({"$":"ActivityLogged","thread":self.th,"act":hub_id("st", now, self.ag.seq()),"tone":"info","kind":"stop","summary":msg,"at":now}));
+        self.commit(ev).await;
     }
 
     /// One read's lines: deltas merged, each line judged by the command ledger and turned into events, the events committed together.
@@ -1659,8 +1702,9 @@ impl Actor {
         for l in ls {
             if l.trim().is_empty() { continue }
             let Ok(v) = serde_json::from_str::<Value>(&crate::store::clean(&l)) else { self.ag.stats.bad_lines.fetch_add(1, Relaxed); continue };
+            if self.interrupt_deadline.is_some() && interrupt_acked(&v) { self.interrupt_deadline = None }
             if v["type"] == "system" && v["subtype"] == "init" { self.resumed.clear() } // the session it resumed (or made) exists
-            if v["type"] == "result" && v["is_error"] == true && self.can_retry_lost() && lines::Cx::why_of(&v).contains(SESSION_GONE) { lost = true; continue } // the CLI never had the session: not a failed turn yet (session_lost)
+            if v["type"] == "result" && v["is_error"] == true && self.can_retry_lost() && session_gone(&lines::Cx::why_of(&v)) { lost = true; continue } // the CLI never had the session: not a failed turn yet (session_lost)
             if let Some(p) = crate::statehost::policies() { events.extend(p.line(&self.th, at, &v)) } // Watchdog.line: a long streamed turn is not silent to the liveness record
             // Prog: a main-agent task_progress line is written at most once every few seconds (the newest of each task always lands)
             if v["type"] == "system" && v["subtype"] == "task_progress" && v["parent_tool_use_id"].as_str().unwrap_or("").is_empty() {
@@ -1756,8 +1800,9 @@ impl Actor {
         if let Some(mut rx) = self.lines.take() { while let Ok(Some(b)) = tokio::time::timeout(Duration::from_millis(200), next_batch(&mut rx)).await { self.batch(b).await } }
         if self.spawn_n != n0 { return } // what it wrote was its lost session: another process runs the message now (session_lost)
         let gone_pid = self.live_proc.as_ref().map_or(0, |l| l.pid);
+        self.interrupt_deadline = None;
         self.live_proc = None; self.ag.stats.procs_exited.fetch_add(1, Relaxed);
-        if self.cx.running && e.stderr.contains(SESSION_GONE) && self.can_retry_lost() && self.session_lost().await { return } // it said so on stderr only
+        if self.cx.running && session_gone(&e.stderr) && self.can_retry_lost() && self.session_lost().await { return } // it said so on stderr only
         if self.cx.running { // it ended on a limit or a failed login: what the turn's end would have done
             let v = crate::settings::driver::on_exit(&self.ag.hub, self.ag.accounts.get(), &self.th, &e.stderr, &mut self.limit_seen).await;
             if v.drop_turn_end {
@@ -1790,11 +1835,10 @@ impl Actor {
         let cleared = self.cx.bg_clear(now_s()); self.commit(cleared).await; // lostwork_exit_clears: the process is gone, and with it every row it filed
     }
 
-    /// A Claude start that asked to resume a session may be refused because the CLI no longer has it; only then, and only for the message that started the process.
-    fn can_retry_lost(&self) -> bool { !self.codex && self.cx.running && !self.resumed.is_empty() && self.spawn_in.is_some() }
-    /// The CLI says "No conversation found with session ID": the thread's id is cleared and the same message runs in a fresh session with the recent conversation
+    /// A start that asked to resume a session may be refused because the CLI no longer has it; only then, and only for the message that started the process.
+    fn can_retry_lost(&self) -> bool { self.cx.running && !self.resumed.is_empty() && self.spawn_in.is_some() }
+    /// The CLI says the resumed session/conversation is gone: the thread's id is cleared and the same message runs in a fresh session with the recent conversation
     /// handed over, said once as an info row. One retry at most: the new process resumes nothing (`resumed` is empty), so a second refusal is an ordinary failed turn.
-    /// Every start of a Claude turn (a person's, a bot's, a queued message, a restart's carry-on, a ride) goes through `claude_send`, which remembers what started the process.
     async fn session_lost(&mut self) -> bool {
         let Some((msg, text, agent_text)) = self.spawn_in.clone() else { return false };
         if !self.can_retry_lost() { return false }
@@ -1802,14 +1846,14 @@ impl Actor {
         if t.archived || t.deleted { return false }
         let (now, th) = (now_s(), self.th.clone());
         if self.live_proc.is_some() { self.ag.stats.procs_exited.fetch_add(1, Relaxed); }
-        self.stop().await; self.lines = None; self.exit = None; self.cmds = cmds::Cmds::new(); self.wait.clear(); self.resumed.clear(); self.spawn_in = None; self.cx.session.clear();
+        self.stop().await; self.lines = None; self.exit = None; self.driver = None; self.asked.clear(); self.cmds = cmds::Cmds::new(); self.wait.clear(); self.resumed.clear(); self.spawn_in = None; self.cx.session.clear();
         self.live_close().await;
         let ctx = crate::commands::lost_session_context(&self.ag.hub, &th, &text).await;
         self.commit(vec![json!({"$":"SessionSet","id":th,"session":"","at":now}),
             json!({"$":"ActivityLogged","thread":th,"act":hub_id("ls", now, self.ag.seq()),"tone":"info","kind":"session","summary":"The agent's earlier session is gone, so this message runs in a new session with the recent conversation handed over.","at":now})]).await;
         let mut t = t; t.session.clear();
         let agent_text = if ctx.is_empty() { agent_text } else { format!("{ctx}\n\n{agent_text}") };
-        self.claude_send(&t, &cwd, &msg, &text, &agent_text, now).await;
+        if self.codex { self.codex_run(&t, &cwd, &agent_text).await } else { self.claude_send(&t, &cwd, &msg, &text, &agent_text, now).await }
         true
     }
 
@@ -1858,5 +1902,12 @@ mod remake_tests {
         assert!(super::remake_folder(r, r).await.is_err());
         std::fs::create_dir_all(&root).unwrap();
         super::remake_folder(r, r).await.unwrap();
+    }
+    #[test] fn interrupt_ack_recognizes_control_response_and_result_only() {
+        use serde_json::json;
+        assert!(super::interrupt_acked(&json!({"type": "control_response", "response": {"subtype": "success"}})));
+        assert!(super::interrupt_acked(&json!({"type": "result", "subtype": "error_during_execution"})));
+        assert!(!super::interrupt_acked(&json!({"type": "stream_event"})));
+        assert!(!super::interrupt_acked(&json!({"type": "system", "subtype": "task_progress"})));
     }
 }
