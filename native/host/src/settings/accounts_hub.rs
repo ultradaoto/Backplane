@@ -37,6 +37,12 @@ pub fn models_probe_needed(prev_inventory: &str, snapshot: &Value) -> bool {
     probe_fingerprint(&prev) != probe_fingerprint(snapshot)
 }
 
+/// The models of the gateway accounts in a snapshot (accounts_io.rs `GATEWAY`, their catalogs' ids), whatever their state: a thread on one keeps its model while
+/// its account is checked again.
+pub fn gateway_models(snapshot: &Value) -> Vec<String> {
+    snapshot["profiles"].as_array().into_iter().flatten().filter(|p| p["kind"] == super::accounts_io::GATEWAY)
+        .flat_map(|p| p["catalog"].as_array().cloned().unwrap_or_default()).filter_map(|c| c["id"].as_str().filter(|i| !i.is_empty()).map(str::to_string)).collect()
+}
 /// Accounts.changes: the inventory when it moved, and a default whose profile is gone (only from a snapshot without an error).
 pub fn changes(get: &dyn Fn(&str) -> String, snapshot: &Value, at: u64) -> Vec<Value> {
     let value = public(snapshot);
@@ -60,6 +66,16 @@ pub fn allowance(get: &dyn Fn(&str) -> String, snapshot: &Value, now: u64, at: u
     if o["provider"] == "claude" && matches!(o["source"].as_str(), Some("claude-cli-usage" | "claude-oauth-usage")) && o["attempted_at"].as_u64().unwrap_or(0) <= now && get("allowance.claude") != o.to_string() {
         Some(json!({"$":"SettingSet","key":"allowance.claude","value":o.to_string(),"at":at}))
     } else { None }
+}
+/// The default Claude and Codex logins' readings kept as `allowance.claude` / `allowance.codex`.
+pub fn allowances(get: &dyn Fn(&str) -> String, snapshot: &Value, now: u64, at: u64) -> Vec<Value> {
+    let mut out = vec![];
+    if let Some(e) = allowance(get, snapshot, now, at) { out.push(e) }
+    let c = &snapshot["default_allowance_codex"];
+    if c["provider"] == "codex" && c["source"].as_str() == Some("codex-app-server") && c["attempted_at"].as_u64().unwrap_or(0) <= now && get("allowance.codex") != c.to_string() {
+        out.push(json!({"$":"SettingSet","key":"allowance.codex","value":c.to_string(),"at":at}));
+    }
+    out
 }
 /// AccountsRpc.retired: a thread bound to a named account whose profile is gone, disconnected, or at another epoch.
 pub fn retired(binding_raw: &str, inventory: &str) -> bool {
@@ -136,7 +152,8 @@ pub async fn others(hub: &Arc<Hub>, mgr: &Accounts, provider: &str, except: &str
     let mut held = std::collections::HashMap::new();
     for k in keys { if let Some(v) = hub.setting(&k).await { held.insert(k, v); } }
     let get = |k: &str| held.get(k).cloned().unwrap_or_default();
-    snap["profiles"].as_array().into_iter().flatten().filter(|p| p["provider"] == provider && p["id"] != except && matches!(p["state"].as_str(), Some("connected" | "unchecked")))
+    // a gateway account is never another account's stand-in (fallback.rs `eligible`)
+    snap["profiles"].as_array().into_iter().flatten().filter(|p| p["provider"] == provider && p["id"] != except && p["kind"] != super::accounts_io::GATEWAY && matches!(p["state"].as_str(), Some("connected" | "unchecked")))
         .filter(|p| !fb::hold_current(&get, provider, p["id"].as_str().unwrap_or(""), p["epoch"].as_u64().unwrap_or(0), "", now))
         .map(|p| (p["id"].as_str().unwrap_or("").to_string(), p["epoch"].as_u64().unwrap_or(0), p["label"].as_str().unwrap_or("").to_string())).collect()
 }
@@ -172,10 +189,10 @@ pub async fn found(hub: &Arc<Hub>, agents: &Option<Arc<Agents>>, snapshot: &Valu
 pub async fn found_seen(hub: &Arc<Hub>, agents: &Option<Arc<Agents>>, snapshot: &Value, seen: &mut Seen) {
     let at = now_ms() / 1000;
     let mut settings = std::collections::HashMap::new();
-    for k in ["accounts.inventory", "account.default.claude", "account.default.codex", "allowance.claude"] { settings.insert(k.to_string(), hub.setting(k).await.unwrap_or_default()); }
+    for k in ["accounts.inventory", "account.default.claude", "account.default.codex", "allowance.claude", "allowance.codex"] { settings.insert(k.to_string(), hub.setting(k).await.unwrap_or_default()); }
     let get = |k: &str| settings.get(k).cloned().unwrap_or_default();
     let mut evs = changes(&get, snapshot, at);
-    if let Some(e) = allowance(&get, snapshot, at, at) { evs.push(e) }
+    evs.extend(allowances(&get, snapshot, at, at));
     if !evs.is_empty() { let _ = hub.commit_many(&evs).await; }
     // a sign-in or sign-out: the CLI that did it is found again at once (one installed by hand since the last detection shows in the picker now)
     if evs.iter().any(|e| e["key"] == "accounts.inventory") && models_probe_needed(&get("accounts.inventory"), snapshot) { super::models_probe::refresh_soon(hub); }
@@ -274,6 +291,9 @@ impl RpcHandler for AccountsRpc {
                 return vec![json!({"t":"reply","id":id,"ok":false,"error":"Stop this account's active turns before changing its login."})]
             }
             let (kind, origin) = self.mgr.kind_of(pid);
+            // a sign-in that sends the browser back to a localhost port of this machine is only for a window on this machine with a screen (signin_remote.rs)
+            let turned = super::signin_remote::turned(p, super::signin_remote::is_local(who.client), super::signin_remote::headless());
+            let p = turned.as_ref().unwrap_or(p);
             let mut snap = self.mgr.request(p).await;
             // a sync account another machine made, removed here: that machine is asked to remove it too, so it leaves every machine
             if op == "remove" && kind == super::accounts_io::SYNC && !origin.is_empty() && snap["error"].as_str().unwrap_or("").is_empty() { super::accounts_sync::dropped(hub, &origin, pid).await; }
@@ -340,7 +360,19 @@ pub fn start_cli(hub: &Arc<Hub>, agents: Option<Arc<Agents>>, cli: crate::agents
             // the background recheck of connected accounts: never on a copy of a log, never on a test hub (stand-in agents) unless its rig asks (BACKPLANE_USAGE_READ)
             if !crate::copy::on() && (std::env::var_os("BACKPLANE_AGENTS").is_none() || std::env::var("BACKPLANE_USAGE_READ").map_or(false, |v| v == "1")) { let m2 = m.clone(); tokio::spawn(async move { m2.refresh().await }); }
             let snap = m.snapshot(); let text = snap.to_string();
-            if text != last { last = text; found_seen(&h, &agents, &snap, &mut seen).await; h.set_info("accounts.live", &live_info(&snap)).await; }
+            if text != last {
+                last = text; found_seen(&h, &agents, &snap, &mut seen).await; h.set_info("accounts.live", &live_info(&snap)).await;
+                // gateway and OpenAI-compatible accounts' models are accepted on their respective providers (settings/models.rs `accepts`)
+                let changed_claude = super::models::set_accepts(gateway_models(&snap));
+                let changed_codex = super::models::set_codex_accepts(
+                    snap["profiles"].as_array().into_iter().flatten()
+                        .filter(|p| p["kind"] == super::accounts_io::OPENAI_COMPAT)
+                        .flat_map(|p| p["catalog"].as_array().into_iter().flatten())
+                        .filter_map(|m| m["id"].as_str().filter(|id| !id.is_empty()).map(str::to_string))
+                        .collect()
+                );
+                if changed_claude || changed_codex { h.push_all(&json!({"t":"info","info":{"models":super::models::info(),"models.all":super::models::all()}})); h.bump_views(); }
+            }
             tokio::time::sleep(std::time::Duration::from_secs(1)).await;
         }
     });
@@ -430,9 +462,14 @@ mod tests {
         assert!(signin_alert(&dead, &|k: &str| if k == alert_key("claude") { r.to_string() } else { String::new() }, now, "w").is_some(), "a dead sign-in takes the alert over a reminder");
     }
     #[test] fn the_default_claude_allowance_is_kept_as_a_setting_once() {
-        let s = json!({"default_allowance":{"provider":"claude","source":"claude-cli-usage","attempted_at":5,"windows":[]}});
+        let s = json!({"default_allowance":{"provider":"claude","source":"claude-cli-usage","attempted_at":5,"windows":[]},
+            "default_allowance_codex":{"provider":"codex","source":"codex-app-server","attempted_at":5,"windows":[{"name":"codex/primary","scope":"codex","used_percent":12.0,"window_minutes":10080.0,"resets_at":900}]}});
         let e = allowance(&|_| String::new(), &s, 10, 10).unwrap(); assert_eq!(e["key"], "allowance.claude");
         assert!(allowance(&|_| s["default_allowance"].to_string(), &s, 10, 10).is_none()); assert!(allowance(&|_| String::new(), &s, 4, 4).is_none(), "an attempt from the future is not kept"); assert!(allowance(&|_| String::new(), &json!({}), 10, 10).is_none());
+        let evs = allowances(&|_| String::new(), &s, 10, 10);
+        assert_eq!(evs.iter().map(|e| e["key"].as_str().unwrap()).collect::<Vec<_>>(), ["allowance.claude", "allowance.codex"]);
+        assert!(allowances(&|k| if k == "allowance.claude" { s["default_allowance"].to_string() } else { s["default_allowance_codex"].to_string() }, &s, 10, 10).is_empty());
+        assert!(allowances(&|_| String::new(), &s, 4, 4).is_empty(), "future attempts are not kept");
     }
     #[test] fn models_probe_runs_on_login_or_profile_changes_not_on_allowance_polls() {
         let mk_snap = |rev: u64, dflt: Value, profiles: Value, error: &str| json!({
@@ -479,5 +516,10 @@ mod tests {
         assert!(models_probe_needed(&prev, &mk_snap(19, d_known.clone(), json!([p_work("expired", 2, "a@example.com", 15.0, 100, "Work")]), "")), "profile state changed");
         assert!(models_probe_needed(&prev, &mk_snap(20, d_known.clone(), json!([p_work("connected", 3, "a@example.com", 15.0, 100, "Work")]), "")), "profile epoch changed");
         assert!(models_probe_needed(&prev, &mk_snap(21, d_known.clone(), json!([p_work("connected", 2, "other@example.com", 15.0, 100, "Work")]), "")), "profile identity changed");
+    }
+    #[test] fn the_gateway_accounts_models_are_the_ones_claude_threads_may_also_run() {
+        let s = json!({"profiles":[{"id":"w","kind":"","catalog":[{"id":"opus"}]},{"id":"g","kind":"gateway","catalog":[{"id":"openai/gpt-6"},{"id":""},{"id":"z-ai/glm-5"}]}]});
+        assert_eq!(gateway_models(&s), ["openai/gpt-6", "z-ai/glm-5"]);
+        assert!(gateway_models(&json!({"profiles":[{"id":"w","catalog":[{"id":"opus"}]}]})).is_empty(), "no gateway: nothing beyond the detected list");
     }
 }
