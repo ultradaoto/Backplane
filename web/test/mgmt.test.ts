@@ -41,6 +41,10 @@ import {
   planPlaceCorridorPills,
   planPourLabelPoint,
   planAllCanvasLayers,
+  planFormatNetName,
+  planPartsInBounds,
+  planResizeBounds,
+  planShowPlacementTag,
   unwrapPlanGetPanel,
   isPlanHydrationCurrent,
 } from "../src/mgmt-model";
@@ -349,5 +353,31 @@ describe("Management strip pure model", () => {
     expect(filterBomAlts(alts, "yageo").map((a) => a.model)).toEqual(["RC0603FR-0710KL"]);
     expect(filterBomAlts(alts, "uni 1002").map((a) => a.model)).toEqual(["0603WAF1002T5E"]);
     expect(filterBomAlts(alts, "murata")).toEqual([]);
+  });
+
+  test("placement group hit-testing, corner resize, and enclosed part collection", () => {
+    const cam = planFitCamera([0, 0, 100, 100], 200, 200, 0);
+    const placements = [
+      { id: "pl1", name: "MCU", color: "#38bdf8", parts: ["U1"], bounds: [10, 10, 40, 40] as [number, number, number, number], locked: false },
+    ];
+    expect(planHitTest([], [], "F.Cu", "", cam, 200, 200, 50, 50, placements)).toEqual({ kind: "placement", id: "pl1" });
+    expect(planHitTest([], [], "F.Cu", "pl1", cam, 200, 200, 21, 19, placements)).toEqual({ kind: "placement_handle", id: "pl1", corner: 0 });
+    expect(planResizeBounds([10, 10, 40, 40], 2, 55, 60)).toEqual([10, 10, 55, 60]);
+    const minRes = planResizeBounds([10, 10, 40, 40], 2, 10.5, 10.5);
+    expect(minRes[2] - minRes[0]).toBeGreaterThanOrEqual(2);
+    expect(minRes[3] - minRes[1]).toBeGreaterThanOrEqual(2);
+    const board = { bbox: [0, 0, 100, 100] as [number, number, number, number], outline: [], parts: [
+      { r: "U1", s: "F", b: [15, 15, 25, 25] as [number, number, number, number], o: false },
+      { r: "U9", s: "F", b: [70, 70, 80, 80] as [number, number, number, number], o: false },
+    ] };
+    expect(planPartsInBounds(board, [10, 10, 40, 40])).toEqual(["U1"]);
+
+    expect(planFormatNetName("/USB_Output1/PORT_VBUS")).toEqual({ name: "PORT_VBUS", sheet: "USB_Output1" });
+    expect(planFormatNetName("+3V3_{ISO}")).toEqual({ name: "+3V3_ISO", sheet: "" });
+    expect(planFormatNetName("/VBAT")).toEqual({ name: "VBAT", sheet: "" });
+    expect(planShowPlacementTag({ id: "g1", name: "U4", parts: ["U4", "R1"] }, false, false)).toBe(false);
+    expect(planShowPlacementTag({ id: "g1", name: "U4", parts: ["U4", "R1"] }, true, false)).toBe(true);
+    expect(planShowPlacementTag({ id: "g2", name: "SoC Core", parts: ["U1", "U2"] }, false, false)).toBe(true);
+    expect(planShowPlacementTag({ id: "g3", name: "Power", parts: ["U9"] }, false, false)).toBe(false);
   });
 });

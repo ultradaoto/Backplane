@@ -131,6 +131,10 @@ pub enum Press {
     FocusProbe,
     ClearProbe,
     SolidCraftFull,
+    /// A view the rail offers from this page's header (the hub's `under` rows: Gerbers on the Board page), as its rail press would open it
+    Rail(&'static str),
+    /// KiCad's simulator on the schematic on show (the rail's Simulation, offered from the Schematic page's header)
+    Simulate,
     /// Mech: Backplane's own viewer (true) or SolidCraft (false) from now on in this window (viewer::set_mech_native)
     MechView(bool),
 }
@@ -197,6 +201,8 @@ impl Press {
                 super::plotview::report_state(this);
                 cx.notify();
             }
+            Self::Rail(kind) => this.rail_press("view-kind", kind, cx),
+            Self::Simulate => this.open_simulation(cx),
             Self::SolidCraftFull => this.solidcraft_toggle_full(cx),
             // back to SolidCraft: its pane is made now, not on the hub's next change (which may never come: the hub's state did not change)
             Self::MechView(native) => { super::viewer::set_mech_native(this, *native); if !*native { this.solidcraft_sync(cx); } cx.notify(); }
@@ -266,6 +272,25 @@ fn listener_key(entity: WeakEntity<Backplane>, press: Press) -> impl Fn(&KeyDown
 
 fn face(light: bool, tool: &Tool, entity: &WeakEntity<Backplane>, press: &Press, menu: bool) -> AnyElement {
     let c = |name| theme::color(light, name);
+    if matches!(press, Press::Edit) && !menu {
+        let pending = tool.label == trs("Opening…");
+        let (v_lbl, k_lbl, _) = viewer::kicad_mode_labels(false, pending);
+        let view_seg = with_rect(div().id("kicad-mode-view"), || "ui:View".into());
+        let edit_seg = with_rect(div().id(SharedString::from(tool.id.clone())), || "ui:Edit".into());
+        let view_el = viewer::tall(view_seg.px_2().text_size(crate::scale::tpx(12.))
+            .bg(c("panel")).text_color(c("text"))
+            .tooltip(crate::keys::tip(&trs("Back to Backplane's viewer (KiCad stays open)"), "", light))
+            .child(trs(v_lbl)));
+        let kicad_el = viewer::tall(edit_seg.px_2().border_l_1().border_color(c("line")).text_size(crate::scale::tpx(12.))
+            .bg(c("raise")).text_color(c("dim"))
+            .when_some(tool.action.tip.as_ref(), |d, (text, key)| d.tooltip(crate::keys::tip(text, key, light)))
+            .child(trs(k_lbl))
+            .when(tool.enabled, |d| d.cursor_pointer().hover(|s| s.bg(c("panel")).text_color(c("text"))).on_click(listener(entity, press))));
+        return div().id("kicad-mode-switch").flex().flex_shrink_0().items_center().border_1().border_color(c("line")).bg(c("raise"))
+            .child(view_el)
+            .child(kicad_el)
+            .into_any_element();
+    }
     let d = viewer::tall(div().id(SharedString::from(tool.id.clone())))
         .px_2().gap_1().text_size(crate::scale::tpx(12.))
         .when(!menu, |d| d.border_1().border_color(c(if tool.active { "accent" } else { "line" })).bg(c("raise")))
@@ -375,8 +400,9 @@ fn priority(id: &str, pane_action: bool) -> u8 {
 fn shorten(identity: &Identity, basename: &str, room: f32, measure: impl Fn(&str) -> f32) -> String {
     let chars: Vec<_> = basename.chars().collect();
     let candidate = |keep: usize| {
-        let left: String = chars[..keep / 2].iter().collect();
-        let right: String = chars[chars.len() - keep.div_ceil(2)..].iter().collect();
+        // a third at the start, the rest at the end: a file's name ends in what tells it from its neighbours (`…jig.kicad_pcb`, not `…cad_pcb`)
+        let left: String = chars[..keep / 3].iter().collect();
+        let right: String = chars[chars.len() - (keep - keep / 3)..].iter().collect();
         identity.text(&format!("{left}…{right}"))
     };
     let mut lo = 0;
@@ -719,7 +745,7 @@ mod tests {
         let width = |s: &str| s.chars().count() as f32;
         assert_eq!(tile_title(&id, "longboard.kicad_pcb", width("Board · …"), width), "Board");
         assert_eq!(tile_title(&id, "longboard.kicad_pcb", width("Board · …b"), width), "Board");
-        assert_eq!(tile_title(&id, "longboard.kicad_pcb", width("Board · longbo…ad_pcb"), width), "Board · longbo…ad_pcb");
+        assert_eq!(tile_title(&id, "longboard.kicad_pcb", width("Board · longbo…ad_pcb"), width), "Board · long…icad_pcb");
         assert_eq!(tile_title(&id, "a.sch", width("Board · a.sch"), width), "Board · a.sch");
         assert_eq!(tile_title(&id, "a.sch", width("Board · a.sc"), width), "Board");
         assert_eq!(tile_title(&id, "", 15., width), "Board");
