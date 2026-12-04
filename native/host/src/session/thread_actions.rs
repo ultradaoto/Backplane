@@ -104,8 +104,6 @@ pub fn act<F: Facts>(f: &F, hub: &str, session: &Value, sel: &str, action: &str,
             b.rpc("setting.set", json!({"key": format!("thread.tree.{id}"), "value": open}));
         }
         "interrupt" => { if sel.is_empty() { return None } b.rpc("turn.interrupt", json!({"thread": sel})) }
-        // #1304: the "hasn't answered" notice's Send again: the turn stops and the person's unanswered words start a new one (agents `thread.again`)
-        "again" => { if sel.is_empty() { return None } b.rpc("thread.again", json!({"thread": sel})) }
         // Optional per-task budget prompt / usage popover actions (agents `thread.budget`)
         "budget-raise" => { if sel.is_empty() { return None } b.rpc("thread.budget", json!({"thread": sel, "action": "raise", "value": value})) }
         "budget-unlimited" => { if sel.is_empty() { return None } b.rpc("thread.budget", json!({"thread": sel, "action": "unlimited", "value": ""})) }
@@ -210,6 +208,10 @@ pub fn act<F: Facts>(f: &F, hub: &str, session: &Value, sel: &str, action: &str,
                 b.drafts.insert("@want.new.at".into(), json!(format!("{}|{}", info(session, "local.machine"), info(session, "local.generation"))));
                 b.rpc("order.buy", json!({"thread": sel}));
             }
+        }
+        "order-cancel" => {
+            if sel.is_empty() || sel.contains('~') || !crate::session::select::Facts::thread_exists(f, sel) { return None }
+            b.rpc("order.cancel", json!({"thread": sel}));
         }
         // the phones' thread search / file picker: the palette opens (files also asks for the thread's files, through the table)
         "find-open" => {

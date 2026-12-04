@@ -84,7 +84,7 @@ impl Commands {
         let Some(have) = models::installed(&info) else { return json!({"t":"reply","id":id,"ok":true,"result":{"moved":0}}) };
         let (moves, to): (Vec<String>, String) = { let mut f = self.fold.lock().await; let _ = f.sync(&hub.store);
             let to = models::default_agent(f.setting("agent.provider"), &info, &models::connected(f.setting("accounts.inventory")));
-            (f.threads.iter().filter(|(k, t)| !t.archived && !t.deleted && t.session.is_empty() && t.turn != "running" && !have.contains(&t.provider.as_str()) && t.provider != to).map(|(k, _)| k.clone()).collect(), to) };
+            (fresh_moves(&f, &have, &to), to) };
         if !have.contains(&to.as_str()) { return json!({"t":"reply","id":id,"ok":true,"result":{"moved":0}}) }
         let mut moved = 0;
         for th in moves { if self.call(hub, who, id, "thread.provider", &json!({"thread": th, "provider": to})).await.into_iter().any(|r| r["ok"] == true) { moved += 1 } }
@@ -93,10 +93,17 @@ impl Commands {
     }
 }
 
+/// agents.fresh's threads: those on an agent not installed here that no turn has ever run on, not running, and not on `to` already.
+/// Not "no session": a session is cleared by an account switch, a lost session or a fresh start, and a finished thread with none must keep
+/// its agent (a detection that missed Claude once moved such threads to Codex, and going back sent the whole conversation as a handoff).
+pub(crate) fn fresh_moves(f: &fold::Fold, have: &[&str], to: &str) -> Vec<String> {
+    f.threads.iter().filter(|(_, t)| !t.archived && !t.deleted && !t.ran && t.session.is_empty() && t.turn != "running" && !have.contains(&t.provider.as_str()) && t.provider != to).map(|(k, _)| k.clone()).collect()
+}
+
 impl RpcHandler for Commands {
     fn methods(&self) -> &'static [&'static str] { &["bots.give", "thread.pin", "thread.unpin", "thread.settle", "thread.unsettle", "thread.archive", "thread.unarchive", "thread.rename", "thread.delete", "thread.snooze",
         "thread.reorder", "thread.detach", "thread.reparent", "thread.create", "thread.move_project", "thread.modes", "thread.planonce", "thread.effort", "thread.speed", "thread.provider", "accounts.select", "accounts.move_all", "accounts.choose", "fallback.switch", "thread.fork", "thread.back", "project.remove", "project.rename",
-        "project.reorder", "project.move", "project.add", "project.new", "project.create", "project.start", "project.home", "todos.edit", "queue.edit", "queue.remove", "queue.move", "queue.steer", "queue.resume", "order.buy", "fs.list", "fs.mkdir", "fs.find", "agents.fresh"] }
+        "project.reorder", "project.move", "project.add", "project.new", "project.create", "project.start", "project.home", "todos.edit", "queue.edit", "queue.remove", "queue.move", "queue.steer", "queue.resume", "order.buy", "order.cancel", "fs.list", "fs.mkdir", "fs.find", "agents.fresh"] }
     fn call<'a>(&'a self, hub: &'a Arc<Hub>, who: &'a Caller, id: &'a Value, method: &'a str, p: &'a Value) -> Fut<'a, Vec<Value>> {
         Box::pin(async move {
             if method == "agents.fresh" { if who.client != 0 { return vec![json!({"t":"reply","id":id,"ok":false,"error":"unknown method"})] } return vec![self.fresh(hub, who, id).await] }
@@ -154,6 +161,11 @@ impl RpcHandler for Commands {
             let cx = if plan::needs_entries(method) { entries_of(hub, &p["thread"].as_str().unwrap_or("").to_string()).await }
                 else if method == "order.buy" { let th = p["thread"].as_str().unwrap_or(""); let get = |k: String| async move { hub.setting(&k).await.unwrap_or_default() };
                     Ctx { buy: plan::Buy { on: get("order.enabled".into()).await != "off", buying: !get(format!("buy.{th}")).await.is_empty(), last: get(format!("buy.last.{th}")).await }, ..Default::default() } }
+                else if method == "order.cancel" { let th = p["thread"].as_str().unwrap_or(""); let get = |k: String| async move { hub.setting(&k).await.unwrap_or_default() };
+                    let src = get(format!("buy.{th}")).await;
+                    let last = if src.is_empty() { String::new() } else { get(format!("buy.last.{src}")).await };
+                    let quote = get(format!("order.quote.{th}")).await;
+                    Ctx { cancel_buy: plan::CancelBuy { src, last, quote }, ..Default::default() } }
                 else { Ctx::default() };
             let mut f = self.fold.lock().await;
             // thread.create with a creation key and a base (an Improvements send): the base must be a local branch of the project's repository, else the request is refused and no thread is made
