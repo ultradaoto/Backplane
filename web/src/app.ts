@@ -6,7 +6,11 @@
 import { AddProjectDialog } from "./addproject";
 import { ChatView, type EntryItem, type ReviewBar, type UnansweredNotice } from "./chat";
 import { ComposerView, type MentionItem, type SlashCommand } from "./composer";
-import { onLocaleChange, setLocale, t } from "./i18n";
+import { onLocaleChange, setLocale, t, trs } from "./i18n";
+import { deleteError, deleteParams, postDeleteParams } from "./message-delete";
+import { parseWork, WorkStrip, type Work } from "./work-strip";
+import { SubViewPane } from "./sub-view";
+import { draftWithEdit, parseQueue, queueActParams, queueEditText, QueueStrip } from "./queue-strip";
 import { signOut } from "./logout";
 import { RUN_IN_TERMINAL_EVENT, parseShareRoute } from "./md";
 import { MgmtStrip } from "./mgmt";
@@ -16,7 +20,15 @@ import { parseProjectHome, rawProjectId } from "./project-home-model";
 import { parseSwarmBoard, SwarmView } from "./swarm";
 import { isLocalNoProviderError, parseNoProvider, type NoProviderNotice } from "./provider-notice";
 import { parseRingList } from "./ring-model";
-import { RailView, type RailEntry } from "./rail";
+import {
+  buildProjectRailParams,
+  frameAffectsRail,
+  projectRailNeedsEnsure,
+  RailView,
+  railLayoutEntry,
+  resolveRailTarget,
+  type RailEntry,
+} from "./rail";
 import { needAfter, needPress } from "./swarm-need";
 import { SettingsModal, type SettingsRow } from "./settings";
 import {
@@ -43,6 +55,7 @@ import {
   type SectionProjectRow,
   type SectionThreadRow,
   type SidebarSection,
+  type SideTab,
   type ThreadItem,
 } from "./sidebar";
 import { VoiceController } from "./voice";
@@ -66,6 +79,10 @@ export interface ViewerHostApi {
   openLink?: (href: string, project?: string) => void;
   setViewerFullscreen?: (on: boolean) => void;
   isViewerFullscreen?: () => boolean;
+  getSplitEntry?: () => RailEntry | undefined;
+  toggleSplit?: () => void;
+  getHostThread?: () => { id: string; title: string } | null;
+  onOpenThread?: (threadId: string) => void;
 }
 
 type ViewerMountFn = (el: HTMLElement, api: ViewerHostApi) => {
@@ -120,6 +137,7 @@ function hasForKind(has: RailHas | undefined, kind: string): boolean {
   if (!has) return true;
   if (kind === "board" || kind === "3d") return has.board !== false;
   if (kind === "schematic") return has.schematic !== false;
+  if (kind === "split") return has.board !== false && has.schematic !== false;
   if (kind === "mech") return has.mech !== false;
   if (kind === "gerbers") return has.gerbers !== false;
   return true;
@@ -253,7 +271,7 @@ function mountApp(): void {
 
   topActs.append(pinBtn, settleBtn, menuWrap);
 
-  // Right controls: Improvements, command box, search icon, settings gear
+  // Right controls: Improvements, command box, settings gear
   const topRight = document.createElement("div");
   topRight.className = "bp-top-right";
 
@@ -270,13 +288,6 @@ function mountApp(): void {
   cmdBox.className = "bp-cmd-box bp-hide-tablet";
   cmdBox.textContent = "> Jump or run a command";
 
-  const searchBtn = document.createElement("button");
-  searchBtn.type = "button";
-  searchBtn.className = "icon bp-top-icon";
-  searchBtn.title = "Search";
-  searchBtn.setAttribute("aria-label", "Search");
-  searchBtn.appendChild(makeMiniIcon(["M11 19a8 8 0 1 0 0-16 8 8 0 0 0 0 16z", "M21 21l-4.3-4.3"]));
-
   const settingsBtn = document.createElement("button");
   settingsBtn.type = "button";
   settingsBtn.className = "icon bp-top-icon";
@@ -288,7 +299,9 @@ function mountApp(): void {
     "M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z",
   ]));
 
-  topRight.append(impBtn, cmdBox, searchBtn, settingsBtn);
+  // the crew: Bub and the switcher (SidebarView draws it), first in the group so the command box gives up room before it does
+  const crewHost = document.createElement("div");
+  topRight.append(crewHost, impBtn, cmdBox, settingsBtn);
   topbar.append(sideToggle, brand, stateBox, topActs, topRight);
 
   const body = document.createElement("div");
@@ -316,7 +329,17 @@ function mountApp(): void {
   viewerEl.className = "bp-viewer-pane bp-hidden";
   viewerEl.setAttribute("data-testid", "viewer-pane");
 
-  rightTopEl.appendChild(viewerEl);
+  const splitDividerEl = document.createElement("div");
+  splitDividerEl.className = "bp-split-divider bp-hidden";
+  splitDividerEl.setAttribute("role", "separator");
+  splitDividerEl.setAttribute("aria-orientation", "vertical");
+  splitDividerEl.setAttribute("data-testid", "viewer-split-divider");
+
+  const secondaryViewerEl = document.createElement("section");
+  secondaryViewerEl.className = "bp-viewer-pane bp-viewer-secondary bp-hidden";
+  secondaryViewerEl.setAttribute("data-testid", "viewer-pane-secondary");
+
+  rightTopEl.append(viewerEl, splitDividerEl, secondaryViewerEl);
   rightAreaEl.append(resizeHandleEl, rightTopEl);
 
   const railEl = document.createElement("nav");
@@ -346,9 +369,14 @@ function mountApp(): void {
   let threadSubId: SubId | null = null;
   let olderCursor: string | null = null;
   let activeRailKind = "";
+  let secondaryRailKind = "";
+  let lastDesignKind = "board";
   let viewerFullscreen = false;
   let viewerWidthPx: number | null = null;
   let viewerController: ReturnType<ViewerMountFn> | null = null;
+  let secondaryViewerController: ReturnType<ViewerMountFn> | null = null;
+  const projectHostThread = new Map<string, string>();
+  const hostPaneState = new Map<string, { primary: string; secondary: string }>();
   const THREAD_CACHE_MAX = 20;
   let shellHashes: Record<string, string> = {};
   const threadCache = new Map<string, {
@@ -359,6 +387,7 @@ function mountApp(): void {
     unanswered: UnansweredNotice | null;
     rail: RailEntry[];
     hashes: Record<string, string>;
+    work?: Work | null;
   }>();
   function putThreadCache(
     id: string,
@@ -370,6 +399,7 @@ function mountApp(): void {
       unanswered: UnansweredNotice | null;
       rail: RailEntry[];
       hashes: Record<string, string>;
+      work?: Work | null;
     },
   ): void {
     threadCache.delete(id);
@@ -387,11 +417,7 @@ function mountApp(): void {
   const projectHome = new ProjectHomeView(centerEl, {
     onNewThread: (projectId) => { void createThread(projectId); },
     onOpenThread: (id) => { void openThread(id); },
-    onOpenViewer: (threadId, kind) => {
-      void openThread(threadId).then(() => {
-        if (selectedThreadId === threadId) openViewer(kind);
-      });
-    },
+    onOpenViewer: (kind) => { void openRailAction(kind, false); },
     onRetry: (projectId) => { void openProjectHome(projectId); },
   });
 
@@ -440,6 +466,11 @@ function mountApp(): void {
     onPost: async (room, text) => {
       await hub.rpc("swarm.post", { room, text });
     },
+    canDeletePosts: () => hub.hasFeature("delete"),
+    onDeletePost: async (room, id) => {
+      try { await hub.rpc("room.post.delete", postDeleteParams(room, id)); }
+      catch (e) { composer.showError(trs(deleteError(e, "That post is not in this room (it may already be deleted)."))); throw e; }
+    },
     onAct: async (room, action, thread) => {
       await hub.rpc("swarm.act", thread ? { room, action, thread } : { room, action });
       void refreshSections();
@@ -463,12 +494,14 @@ function mountApp(): void {
     centerEl.classList.remove("bp-swarm-open");
     swarmView.hide();
     updateHeader();
+    if (selectedThreadId) void refreshRail(selectedThreadId, threadGen);
   }
 
   function openSwarm(roomId: string): void {
     const id = rawThreadId(roomId);
     if (!id) return;
     closeProjectHome();
+    closeViewer(true);
     voice.cancel();
     composer.closeModelPicker();
     selectedSwarmId = id;
@@ -477,6 +510,51 @@ function mountApp(): void {
     sidebar.setSelected(`@room:${id}`);
     swarmView.open(id);
     updateHeader();
+    void refreshRail(`@room:${id}`, threadGen);
+  }
+
+  function activeViewerThread(): string {
+    if (homeProjectId) {
+      return projectHostThread.get(homeProjectId) || `project-home-${homeProjectId}`;
+    }
+    return selectedThreadId;
+  }
+
+  function activeHostThreadInfo(): { id: string; title: string } | null {
+    if (!homeProjectId) return null;
+    const hostId = projectHostThread.get(homeProjectId) || "";
+    if (!hostId || hostId.startsWith("project-home-")) return null;
+    const th = threads.find((x) => x.id === hostId);
+    const title = th?.title?.trim() || "";
+    if (!title) return null;
+    return { id: hostId, title };
+  }
+
+  function saveHostPaneState(hostId?: string): void {
+    const key = hostId || activeViewerThread();
+    if (!key) return;
+    if (!activeRailKind && !secondaryRailKind) {
+      hostPaneState.delete(key);
+    } else {
+      hostPaneState.set(key, { primary: activeRailKind, secondary: secondaryRailKind });
+    }
+  }
+
+  function restoreHostPaneState(hostId: string): void {
+    const saved = hostId ? hostPaneState.get(hostId) : undefined;
+    if (!saved || !saved.primary) {
+      if (activeRailKind || secondaryRailKind) {
+        closeSecondaryViewer(false);
+        closeViewer(false, false);
+      }
+      return;
+    }
+    openViewer(saved.primary, hostId, undefined, false);
+    if (saved.secondary && saved.secondary !== saved.primary) {
+      openSecondaryViewer(saved.secondary, hostId, false);
+    } else if (secondaryRailKind) {
+      closeSecondaryViewer(false);
+    }
   }
 
   function openProjectHome(projectId: string): boolean {
@@ -492,6 +570,9 @@ function mountApp(): void {
     projectHome.show({ id: projectId, title: proj?.title ?? projectId });
     sidebar.setSelectedProject(projectId);
     updateHeader();
+    const knownHost = projectHostThread.get(projectId) || "";
+    restoreHostPaneState(knownHost);
+    void refreshRail(`@project:${projectId}`, threadGen);
     void loadHomeThreads(projectId, gen);
     void hub.rpc("project.home", { project: projectId })
       .then((res) => {
@@ -517,6 +598,33 @@ function mountApp(): void {
     onOpenProject: (projectId) => openProjectHome(rawProjectId(projectId)),
     canOpenProject: () => hub.hasFeature("projecthome"),
     onSelectBot: (bot) => { void openThread(bot.thread); },
+    onDeleteBot: async (bot) => {
+      await hub.rpc("bot.delete", { bot: bot.id });
+      const res = await hub.rpc<{ bots?: BotItem[]; rooms?: RoomItem[] }>("bots.list", {}).catch(() => null);
+      if (res) {
+        bots = res.bots ?? [];
+        rooms = res.rooms ?? [];
+      } else {
+        bots = bots.filter((b) => b.id !== bot.id);
+      }
+      if (selectedThreadId === bot.thread) {
+        selectedThreadId = "";
+        chat.setThread(null, [], false, null, null);
+        updateHeader();
+      }
+      sidebar.setData(projects, threads, bots, rooms);
+    },
+    onDeleteRoom: async (room) => {
+      await hub.rpc("room.delete", { room: room.id });
+      const res = await hub.rpc<{ bots?: BotItem[]; rooms?: RoomItem[] }>("bots.list", {}).catch(() => null);
+      if (res) {
+        bots = res.bots ?? [];
+        rooms = res.rooms ?? [];
+      } else {
+        rooms = rooms.filter((r) => r.id !== room.id);
+      }
+      sidebar.setData(projects, threads, bots, rooms);
+    },
     onQuickOpenViewer: (projectId, kind) => {
       const existing = threads.find((th) => th.project === projectId && !th.archived && !th.swarm);
       const go = async (): Promise<void> => {
@@ -546,9 +654,23 @@ function mountApp(): void {
         .then(() => refreshSections())
         .catch(() => {});
     },
+    onFolderAct: (action, value) => {
+      void hub.rpc("sidebar.act", { action, value })
+        .then(() => refreshSections())
+        .catch(() => {});
+    },
+    onSidebarAct: (action, value) => {
+      void hub.rpc("sidebar.act", { action, value })
+        .then(() => refreshSections())
+        .catch(() => {});
+    },
     onCollapseSidebar: () => {
       sidebarEl.classList.remove("bp-sidebar-open");
       sidebarEl.classList.add("bp-sidebar-collapsed");
+    },
+    onShowSidebar: () => {
+      sidebarEl.classList.remove("bp-sidebar-collapsed");
+      if (window.matchMedia("(max-width: 960px)").matches) sidebarEl.classList.add("bp-sidebar-open");
     },
     onNeedAct: async (a) => {
       const go = needPress(a, true);
@@ -581,7 +703,7 @@ function mountApp(): void {
         })
         .catch(() => {});
     },
-  });
+  }, crewHost);
 
   const chat = new ChatView(centerEl, {
     onLoadOlder: () => { void loadOlderEntries(); },
@@ -608,6 +730,15 @@ function mountApp(): void {
       } else {
         void hub.rpc("thread.act", { thread: selectedThreadId, action, value }).catch(() => {});
       }
+    },
+    // feature `delete`: the hub deletes and pushes `entry.removed` (the row goes then); a refusal is its sentence
+    canDeleteEntries: () => hub.hasFeature("delete"),
+    onDeleteEntry: (entry) => {
+      const thread = selectedThreadId;
+      if (!thread) return;
+      hub.rpc("message.delete", deleteParams(thread, entry.id))
+        .then(() => { if (selectedThreadId === thread) chat.removeEntry(entry.id); })
+        .catch((e) => composer.showError(trs(deleteError(e, "That message is not in this thread (it may already be deleted)."))));
     },
     onReplyEntry: (entry) => {
       // feature `reply`: the hub keeps the desktop's <in_reply_to> block (docs/PHONE-DATA.md); an older hub: the first line quoted in the draft
@@ -661,6 +792,33 @@ function mountApp(): void {
         }
       });
   }
+
+  // the thread's Background work, over the composer (work-strip.ts)
+  const workStrip = new WorkStrip(centerEl,
+    (a) => hub.rpc("work.act", a).then(() => undefined),
+    (thread) => { void openThread(thread); },
+    (thread, key) => { if (hub.hasFeature("subview")) subView.show(thread, key); });
+  // one subagent's own view, over the thread (sub-view.ts)
+  const subView = new SubViewPane(centerEl,
+    (thread, key) => hub.rpc("thread.sub", { thread, key }),
+    (a) => hub.rpc("work.act", a).then(() => undefined));
+
+  // what waits for the agent, over the composer (queue-strip.ts): read again whenever it may have moved
+  async function refreshQueue(thread: string): Promise<void> {
+    if (!thread || !hub.hasFeature("queue")) return;
+    try {
+      const q = parseQueue(await hub.rpc("thread.queue", { thread }));
+      if (thread === selectedThreadId) queueStrip.set(thread, q);
+    } catch { /* the strip keeps what it shows */ }
+  }
+  const queueStrip = new QueueStrip(centerEl, async (thread, b) => {
+    try {
+      const text = queueEditText(b, await hub.rpc("queue.act", queueActParams(thread, b)));
+      if (text && thread === selectedThreadId) composer.setDraft(draftWithEdit(composer.getDraft(), text));
+    } finally {
+      await refreshQueue(thread);
+    }
+  });
 
   let voice: VoiceController;
   const composer = new ComposerView(centerEl, {
@@ -828,15 +986,20 @@ function mountApp(): void {
 
   function syncRightArea(): void {
     const viewerOpen = activeRailKind !== "";
+    const splitOpen = viewerOpen && secondaryRailKind !== "";
     const panelOpen = mgmt.isOpen();
     if (!viewerOpen || activeRailKind !== "mech") {
       viewerFullscreen = false;
     }
     rightAreaEl.classList.toggle("bp-hidden", !viewerOpen && !panelOpen);
     rightAreaEl.classList.toggle("bp-has-viewer", viewerOpen);
+    rightAreaEl.classList.toggle("bp-has-split", splitOpen);
     rightAreaEl.classList.toggle("bp-has-mgmt", panelOpen);
-    rightAreaEl.classList.toggle("bp-viewer-wide", viewerOpen && activeRailKind === "mech");
+    rightAreaEl.classList.toggle("bp-viewer-wide", viewerOpen && (activeRailKind === "mech" || splitOpen));
+    body.classList.toggle("bp-has-viewer", viewerOpen);
     body.classList.toggle("bp-viewer-fullscreen", viewerFullscreen);
+    splitDividerEl.classList.toggle("bp-hidden", !splitOpen);
+    secondaryViewerEl.classList.toggle("bp-hidden", !splitOpen);
     applyViewerWidth();
   }
 
@@ -954,6 +1117,11 @@ function mountApp(): void {
       case "improvements":
         void openImprovementsModal();
         break;
+      case "sidebar-act":
+        void hub.rpc("sidebar.act", { action: act.action, value: act.value })
+          .then(() => refreshSections())
+          .catch(() => {});
+        break;
       case "settings":
         void settings.open();
         break;
@@ -976,6 +1144,7 @@ function mountApp(): void {
       railItems,
       commands: helloCommands,
       streamerOn: isStreamerOn(),
+      sections: sections ?? undefined,
     }),
     onSearch: async (q) => {
       if (!hub.hasFeature("search")) return { threads: [], projects: [], messages: [] };
@@ -997,15 +1166,60 @@ function mountApp(): void {
     },
   });
 
-  const rail = new RailView(railEl, (id) => {
+  async function openRailAction(id: string, asSplit: boolean): Promise<void> {
     if (id === "commands") {
       palette.open();
       return;
     }
+    if (homeProjectId) {
+      const pid = homeProjectId;
+      let hostId = projectHostThread.get(pid) || `project-home-${pid}`;
+      if (hostId.startsWith("project-home-") && projectRailNeedsEnsure(id) && hub.hasFeature("rail.project")) {
+        try {
+          const res = await hub.rpc<{ rail?: RailEntry[]; has?: RailHas; host?: string }>("viewer.rail", {
+            project: pid,
+            page: id,
+            ensure: true,
+          });
+          if (homeProjectId !== pid) return;
+          if (typeof res.host === "string" && res.host) {
+            hostId = res.host;
+            projectHostThread.set(pid, hostId);
+          }
+          if (Array.isArray(res.rail)) {
+            railItems = res.rail;
+            rail.setItems(res.rail);
+          }
+          void refreshSections();
+          void loadHomeThreads(pid, homeGen);
+        } catch {
+          return;
+        }
+      }
+      if (asSplit && activeRailKind) {
+        if (secondaryRailKind === id) closeSecondaryViewer(true);
+        else if (activeRailKind !== id) openSecondaryViewer(id, hostId, true);
+        return;
+      }
+      if (activeRailKind === id) closeViewer(true, true);
+      else openViewer(id, hostId, undefined, true);
+      return;
+    }
     if (!selectedThreadId) return;
-    if (activeRailKind === id) closeViewer();
-    else openViewer(id);
-  });
+    if (asSplit && activeRailKind) {
+      if (secondaryRailKind === id) closeSecondaryViewer(true);
+      else if (activeRailKind !== id) openSecondaryViewer(id, selectedThreadId, true);
+      return;
+    }
+    if (activeRailKind === id) closeViewer(true, true);
+    else openViewer(id, selectedThreadId, undefined, true);
+  }
+
+  const rail = new RailView(
+    railEl,
+    (id) => { void openRailAction(id, false); },
+    (id) => { void openRailAction(id, true); }
+  );
 
   let homeInfo: HomeInfo | null = null;
   let noProvider: NoProviderNotice | null = null;
@@ -1018,6 +1232,7 @@ function mountApp(): void {
       await hub.rpc("devices.page.act", { action, value });
     },
     onGetHome: () => homeInfo,
+    onGetHubName: () => hostDisplayName,
     onMoveHomeHere: async () => {
       await hub.rpc("home.move", { to: "back" });
     },
@@ -1048,6 +1263,12 @@ function mountApp(): void {
     onSkillsPage: async (ui, fields) => hub.rpc("skill.page", { ui, fields }),
     onSkillsAct: async (action, value, ui, fields) => hub.rpc("skill.page.act", { action, value, ui, fields }),
     onLoadLimits: async () => hub.rpc("limits.get", {}),
+    onLoadEnterprise: async () => hub.rpc("enterprise", { op: "status" }),
+    onAccountsPage: async () => hub.rpc("accounts.page", {}),
+    onAccountView: async (profile) => hub.rpc("account.view", { profile }),
+    onAccountAct: async (params) => hub.rpc("account.act", params),
+    onSyncEnterprise: async () => hub.rpc("enterprise", { op: "sync_now" }),
+    onEnterpriseLink: async (link) => hub.rpc("enterprise", { op: link ? "autolink_reconnect" : "autolink_unlink" }),
     onSetLimit: async (key, value) => {
       await hub.rpc("limits.set", { key, value });
     },
@@ -1160,7 +1381,7 @@ function mountApp(): void {
     modal.append(head, bodyEl);
     backdrop.appendChild(modal);
     backdrop.addEventListener("click", (e) => { if (e.target === backdrop) backdrop.remove(); });
-    root.appendChild(backdrop);
+    root?.appendChild(backdrop);
 
     try {
       const res = await hub.rpc<{ project?: string; projects?: Array<{ id: string; title?: string; name?: string }> }>("improvements.projects", {});
@@ -1250,12 +1471,11 @@ function mountApp(): void {
     modal.append(head, bodyEl);
     backdrop.appendChild(modal);
     backdrop.addEventListener("click", (e) => { if (e.target === backdrop) backdrop.remove(); });
-    root.appendChild(backdrop);
+    root?.appendChild(backdrop);
   }
 
   impBtn.addEventListener("click", () => { void openImprovementsModal(); });
   cmdBox.addEventListener("click", () => palette.open());
-  searchBtn.addEventListener("click", () => palette.open());
   settingsBtn.addEventListener("click", () => { void settings.open(); });
   sideToggle.addEventListener("click", () => {
     sidebarEl.classList.toggle("bp-sidebar-open");
@@ -1306,7 +1526,8 @@ function mountApp(): void {
     topActs.classList.toggle("bp-hidden", !th);
     if (th) {
       stateDot.className = `bp-dot ${stateDotClass(th)}`;
-      stateWord.textContent = th.status || th.state || "idle";
+      const rawState = th.status || th.state || "idle";
+      stateWord.textContent = rawState === "active" ? "working" : rawState;
       pinLbl.textContent = th.pinned ? t("menu.unpin", "Unpin") : t("menu.pin", "Pin");
       settleLbl.textContent = th.settled ? t("phone.unsettle", "Unsettle") : t("menu.settle", "Settle");
       const extra = th as ThreadItem & { ctxPct?: number; contextPct?: number };
@@ -1318,16 +1539,38 @@ function mountApp(): void {
     }
   }
 
-  function closeViewer(notifyHub = true): void {
+  function closeSecondaryViewer(persist = true): void {
+    if (!secondaryRailKind) return;
+    secondaryRailKind = "";
+    secondaryViewerEl.classList.add("bp-hidden");
+    splitDividerEl.classList.add("bp-hidden");
+    secondaryViewerController?.close();
+    rail.setActive(activeRailKind, "");
+    syncRightArea();
+    if (persist) saveHostPaneState();
+  }
+
+  function closeViewer(notifyHub = true, persist = true): void {
     railGen++;
+    if (secondaryRailKind) {
+      const promoted = secondaryRailKind;
+      const hostId = activeViewerThread();
+      closeSecondaryViewer(false);
+      if (hostId) {
+        openViewer(promoted, hostId, undefined, persist);
+        return;
+      }
+    }
     activeRailKind = "";
     viewerFullscreen = false;
-    rail.setActive("");
+    rail.setActive("", "");
     viewerEl.classList.add("bp-hidden");
     viewerController?.close();
     syncRightArea();
-    if (notifyHub && selectedThreadId && hub.getState() === "connected") {
-      void hub.rpc("viewer.watch", { thread: selectedThreadId, kind: "" }).catch(() => {});
+    if (persist) saveHostPaneState();
+    const targetThread = activeViewerThread();
+    if (notifyHub && targetThread && hub.getState() === "connected") {
+      void hub.rpc("viewer.watch", { thread: targetThread, kind: "" }).catch(() => {});
     }
   }
 
@@ -1415,30 +1658,49 @@ function mountApp(): void {
   function openViewer(
     kind: string,
     overrideThreadId?: string,
-    target?: { path?: string; line?: number }
+    target?: { path?: string; line?: number },
+    persist = true
   ): void {
-    const targetThread = overrideThreadId || selectedThreadId;
+    const targetThread = overrideThreadId || activeViewerThread();
+    if (!targetThread) return;
     railGen++;
+    if (kind === "board" || kind === "schematic" || kind === "3d") {
+      lastDesignKind = kind;
+    }
+    if (secondaryRailKind === kind) {
+      closeSecondaryViewer(false);
+    }
     activeRailKind = kind;
-    rail.setActive(kind);
+    rail.setActive(kind, secondaryRailKind);
     viewerEl.classList.remove("bp-hidden");
     syncRightArea();
+    if (persist) saveHostPaneState(targetThread);
     if (!viewerController && typeof mountViewerPane === "function") {
       viewerController = (mountViewerPane as ViewerMountFn)(viewerEl, {
         hub,
-        getThreadId: () => selectedThreadId,
-        closeViewer: () => closeViewer(true),
+        getThreadId: () => activeViewerThread(),
+        closeViewer: () => closeViewer(true, true),
         openLink: (href, project) => { void handleMessageLink(href, project); },
         setViewerFullscreen: (on) => {
           viewerFullscreen = resolveWebViewerFullscreen(viewerFullscreen, on, activeRailKind);
           syncRightArea();
         },
         isViewerFullscreen: () => viewerFullscreen,
+        getSplitEntry: () => railLayoutEntry(railItems),
+        toggleSplit: () => {
+          if (!activeViewerThread()) return;
+          if (activeRailKind === "split") openViewer(lastDesignKind);
+          else openViewer("split");
+        },
+        getHostThread: () => activeHostThreadInfo(),
+        onOpenThread: (id) => { void openThread(id); },
       });
     }
     if (viewerController) {
       // PR #1367 rule (3): direct destination open replaces active watch without a separate stop first.
       viewerController.open(kind, targetThread, target);
+      viewerController.refreshHeader?.();
+      scheduleRailRefresh();
     } else {
       const box = document.createElement("div");
       box.className = "bp-viewer-placeholder";
@@ -1450,7 +1712,7 @@ function mountApp(): void {
       closeBtn.type = "button";
       closeBtn.className = "icon";
       closeBtn.textContent = "×";
-      closeBtn.addEventListener("click", () => closeViewer(true));
+      closeBtn.addEventListener("click", () => closeViewer(true, true));
       head.append(lbl, closeBtn);
       const bodyMsg = document.createElement("div");
       bodyMsg.className = "bp-dim bp-viewer-msg";
@@ -1458,6 +1720,54 @@ function mountApp(): void {
       box.append(head, bodyMsg);
       viewerEl.replaceChildren(box);
     }
+  }
+
+  function openSecondaryViewer(kind: string, overrideThreadId?: string, persist = true): void {
+    const targetThread = overrideThreadId || activeViewerThread();
+    if (!targetThread || !activeRailKind || kind === activeRailKind) return;
+    secondaryRailKind = kind;
+    rail.setActive(activeRailKind, secondaryRailKind);
+    secondaryViewerEl.classList.remove("bp-hidden");
+    splitDividerEl.classList.remove("bp-hidden");
+    syncRightArea();
+    if (persist) saveHostPaneState(targetThread);
+    if (!secondaryViewerController && typeof mountViewerPane === "function") {
+      secondaryViewerController = (mountViewerPane as ViewerMountFn)(secondaryViewerEl, {
+        hub,
+        getThreadId: () => activeViewerThread(),
+        closeViewer: () => closeSecondaryViewer(true),
+        openLink: (href, project) => { void handleMessageLink(href, project); },
+        getHostThread: () => activeHostThreadInfo(),
+        onOpenThread: (id) => { void openThread(id); },
+      });
+    }
+    if (secondaryViewerController) {
+      secondaryViewerController.open(kind, targetThread);
+      secondaryViewerController.refreshHeader?.();
+    }
+  }
+
+  let railRefreshTimer = 0;
+  function currentRailTarget(): string {
+    const resolved = resolveRailTarget({ homeProjectId, selectedSwarmId, selectedThreadId });
+    if (!resolved) return "";
+    if (resolved.kind === "project") return `@project:${resolved.id}`;
+    if (resolved.kind === "room") return `@room:${resolved.id}`;
+    return resolved.id;
+  }
+
+  function scheduleRailRefresh(): void {
+    const target = currentRailTarget();
+    if (!target || !hub.hasFeature("rail")) return;
+    if (railRefreshTimer) window.clearTimeout(railRefreshTimer);
+    const gen = threadGen;
+    railRefreshTimer = window.setTimeout(() => {
+      railRefreshTimer = 0;
+      const cur = currentRailTarget();
+      if (cur === target && gen === threadGen) {
+        void refreshRail(target, gen);
+      }
+    }, 80);
   }
 
   async function refreshRail(threadId: string, gen: number): Promise<void> {
@@ -1469,21 +1779,58 @@ function mountApp(): void {
       return;
     }
     const rGen = ++railGen;
+    const isProject = threadId.startsWith("@project:");
+    const projectId = isProject ? threadId.slice(9) : "";
     try {
-      const res = await hub.rpc<{ rail?: RailEntry[]; items?: RailEntry[]; has?: RailHas }>("viewer.rail", {
-        thread: threadId,
-        page: activeRailKind,
-      });
+      const prefer = isProject ? projectHostThread.get(projectId) || "" : "";
+      const hasProjectRail = isProject && hub.hasFeature("rail.project");
+      const params = isProject
+        ? buildProjectRailParams(projectId, activeRailKind, prefer, hasProjectRail)
+        : threadId.startsWith("@room:")
+          ? { room: threadId.slice(6), page: activeRailKind }
+          : { thread: threadId, page: activeRailKind };
+      let res: {
+        rail?: RailEntry[] | null;
+        items?: RailEntry[];
+        has?: RailHas;
+        mode?: string;
+        host?: string;
+      };
+      try {
+        res = await hub.rpc("viewer.rail", params);
+      } catch (err) {
+        if (isProject && hasProjectRail) {
+          res = await hub.rpc("viewer.rail", { thread: `project-home-${projectId}`, page: activeRailKind });
+        } else {
+          throw err;
+        }
+      }
       // PR #1367 rule (2): drop replies older than a newer thread or local rail selection.
       if (gen !== threadGen || rGen !== railGen) return;
+      if (isProject && homeProjectId !== projectId) return;
+      // Swarm rooms share the active thread's rail rather than collapsing to tools-only.
+      if (res.mode === "swarm" && !Array.isArray(res.rail)) return;
+      if (isProject && typeof res.host === "string" && res.host) {
+        const prevHost = projectHostThread.get(projectId) || "";
+        projectHostThread.set(projectId, res.host);
+        if (!prevHost && !activeRailKind) {
+          restoreHostPaneState(res.host);
+        }
+      }
       const items = Array.isArray(res.rail) ? res.rail : Array.isArray(res.items) ? res.items : [];
       railItems = items;
       rail.setItems(items);
+      viewerController?.refreshHeader?.();
+      secondaryViewerController?.refreshHeader?.();
       // PR #1367 rule (1): reconcile open page against `has`, never against entry state.
       if (res.has) {
         viewerController?.reconcileHas?.(res.has);
+        secondaryViewerController?.reconcileHas?.(res.has);
+        if (secondaryRailKind && !hasForKind(res.has, secondaryRailKind)) {
+          closeSecondaryViewer(true);
+        }
         if (activeRailKind && !hasForKind(res.has, activeRailKind)) {
-          closeViewer(true);
+          closeViewer(true, true);
         }
       }
     } catch {
@@ -1542,8 +1889,9 @@ function mountApp(): void {
   function syncProjectsFromSections(list: SidebarSection[]): void {
     const out: ProjectItem[] = [];
     for (const sec of list) {
-      if (sec.kind !== "projects") continue;
+      if (sec.kind !== "projects" && sec.kind !== "waiting") continue;
       for (const p of sec.rows as SectionProjectRow[]) {
+        if (sec.kind === "waiting" && p.kind !== "project" && !p.key) continue;
         out.push({ id: p.id, title: p.title, css: p.css, color: p.color });
       }
     }
@@ -1554,15 +1902,16 @@ function mountApp(): void {
     if (!hub.hasFeature("sections")) return false;
     const gen = ++sectionsGen;
     try {
-      const res = await hub.rpc<{ sections?: SidebarSection[] }>("sidebar.sections", {
+      const res = await hub.rpc<{ sections?: SidebarSection[]; tabs?: SideTab[] }>("sidebar.sections", {
         open: Array.from(openSectionFolds),
       });
       if (gen !== sectionsGen) return true;
       const list = Array.isArray(res.sections) ? res.sections : [];
+      const tabs = Array.isArray(res.tabs) ? res.tabs : null;
       sections = list;
       syncProjectsFromSections(list);
       sidebar.setData(projects, threads, bots, rooms);
-      sidebar.setSections(list, bots, rooms);
+      sidebar.setSections(list, bots, rooms, tabs);
       persistSidebarCache();
       updateHeader();
       if (homeProjectId) void loadHomeThreads(homeProjectId, homeGen);
@@ -1600,7 +1949,8 @@ function mountApp(): void {
         hub.rpc<{
           projects?: ProjectItem[];
           threads?: ThreadItem[];
-          sections?: SidebarSection[] | { sections?: SidebarSection[] };
+          sections?: SidebarSection[] | { sections?: SidebarSection[]; tabs?: SideTab[] };
+          tabs?: SideTab[];
           removed?: string[];
           h?: Record<string, string>;
           sub?: SubId;
@@ -1626,12 +1976,16 @@ function mountApp(): void {
         for (const t of sRes.threads) byId.set(t.id, t);
         threads = Array.from(byId.values());
       }
+      let tabs: SideTab[] | null | undefined = Array.isArray(sRes.tabs) ? sRes.tabs : undefined;
       if (sRes.sections !== undefined) {
         const list = Array.isArray(sRes.sections)
           ? sRes.sections
           : Array.isArray(sRes.sections?.sections)
             ? sRes.sections.sections
             : null;
+        if (!Array.isArray(sRes.sections) && Array.isArray(sRes.sections?.tabs)) {
+          tabs = sRes.sections.tabs;
+        }
         if (list) {
           sections = list;
           syncProjectsFromSections(list);
@@ -1639,12 +1993,12 @@ function mountApp(): void {
       }
       if (sRes.h) shellHashes = sRes.h;
       sidebar.setData(projects, threads, bots, rooms);
-      sidebar.setSections(sections, bots, rooms);
+      sidebar.setSections(sections, bots, rooms, tabs);
       persistSidebarCache();
     } else if (hub.hasFeature("sections")) {
       const [bRes, secRes, tRes] = await Promise.all([
         botsPromise,
-        hub.rpc<{ sections?: SidebarSection[] }>("sidebar.sections", {
+        hub.rpc<{ sections?: SidebarSection[]; tabs?: SideTab[] }>("sidebar.sections", {
           open: Array.from(openSectionFolds),
         }).catch(() => null),
         hub.rpc<{ threads?: ThreadItem[] }>("threads.list", { limit: 200, archived: false }).catch(() => ({ threads: [] })),
@@ -1656,6 +2010,7 @@ function mountApp(): void {
       threads = tRes.threads ?? [];
       if (secRes && Array.isArray(secRes.sections)) {
         let list = secRes.sections;
+        let tabs: SideTab[] | null = Array.isArray(secRes.tabs) ? secRes.tabs : null;
         // If all open project sections are empty but a folded section (e.g. Quiet) has projects,
         // expand it once so the user isn't left with a blank sidebar.
         const hasVisibleProj = list.some((s) => s.kind === "projects" && s.rows.length > 0);
@@ -1663,16 +2018,19 @@ function mountApp(): void {
           const folded = list.find((s) => s.kind === "projects" && s.fold && s.toggle && (s.count ?? 0) > 0);
           if (folded?.toggle && !openSectionFolds.has(folded.toggle)) {
             openSectionFolds.add(folded.toggle);
-            const reopened = await hub.rpc<{ sections?: SidebarSection[] }>("sidebar.sections", {
+            const reopened = await hub.rpc<{ sections?: SidebarSection[]; tabs?: SideTab[] }>("sidebar.sections", {
               open: Array.from(openSectionFolds),
             }).catch(() => null);
-            if (reopened && Array.isArray(reopened.sections)) list = reopened.sections;
+            if (reopened && Array.isArray(reopened.sections)) {
+              list = reopened.sections;
+              if (Array.isArray(reopened.tabs)) tabs = reopened.tabs;
+            }
           }
         }
         sections = list;
         syncProjectsFromSections(list);
         sidebar.setData(projects, threads, bots, rooms);
-        sidebar.setSections(list, bots, rooms);
+        sidebar.setSections(list, bots, rooms, tabs);
       } else {
         sections = null;
         const pRes = await hub.rpc<{ projects?: ProjectItem[] }>("projects.list", { limit: 100 });
@@ -1723,6 +2081,9 @@ function mountApp(): void {
       await openThread(targetId, homeProjectId !== "");
     } else {
       selectedThreadId = "";
+      workStrip.set("", null);
+      subView.moved("");
+      queueStrip.set("", null);
       railItems = [];
       rail.setItems([]);
       composer.setState(false, false);
@@ -1749,6 +2110,7 @@ function mountApp(): void {
           unanswered: prev?.unanswered ?? null,
           rail: prev?.rail ?? railItems,
           hashes: prev?.hashes ?? {},
+          work: prev?.work ?? null,
         });
       }
     }
@@ -1772,6 +2134,16 @@ function mountApp(): void {
     updateHeader();
 
     let th = threads.find((x) => x.id === threadId) ?? null;
+    if (!keepHome && th?.project) {
+      projectHostThread.set(rawProjectId(th.project), threadId);
+    }
+    if (!keepHome) {
+      restoreHostPaneState(threadId);
+    }
+    workStrip.set(threadId, cached?.work ?? null);
+    subView.moved(threadId);
+    queueStrip.set(threadId, null);
+    void refreshQueue(threadId);
     if (cached) {
       chat.setThread(th, cached.entries, Boolean(cached.olderCursor), cached.review, cached.unanswered);
       railItems = cached.rail;
@@ -1799,6 +2171,7 @@ function mountApp(): void {
         next?: string | null;
         unanswered?: UnansweredNotice | null;
         rail?: { rail?: RailEntry[]; items?: RailEntry[]; has?: RailHas } | RailEntry[];
+        work?: unknown;
         h?: Record<string, string>;
       };
       try {
@@ -1855,23 +2228,31 @@ function mountApp(): void {
       }
       railItems = nextRail;
       rail.setItems(nextRail);
+      viewerController?.refreshHeader?.();
 
-      let review: ReviewBar | null = cached?.review ?? null;
-      if (hub.hasFeature("reviewmode")) {
-        try {
-          const r = await hub.rpc<{ review?: ReviewBar | null }>("thread.review", { thread: threadId });
-          if (gen !== threadGen) return;
-          review = r.review ?? null;
-        } catch { /* ignore */ }
-      }
-      if (gen !== threadGen) return;
-
+      const review: ReviewBar | null = cached?.review ?? null;
       const unanswered = "unanswered" in res ? (res.unanswered ?? null) : (cached?.unanswered ?? null);
       const hashes = res.h ?? cached?.hashes ?? {};
-      putThreadCache(threadId, { entries, ids, olderCursor, review, unanswered, rail: nextRail, hashes });
+      // sent only when it differs from what this tab holds (its hash is among `hashes`)
+      const work = "work" in res ? parseWork(res.work) : (cached?.work ?? null);
+      putThreadCache(threadId, { entries, ids, olderCursor, review, unanswered, rail: nextRail, hashes, work });
       chat.setThread(th, entries, Boolean(olderCursor), review, unanswered);
+      workStrip.set(threadId, work);
+
+      if (hub.hasFeature("reviewmode")) {
+        void hub.rpc<{ review?: ReviewBar | null }>("thread.review", { thread: threadId }).then((r) => {
+          if (gen !== threadGen) return;
+          const nextReview = r.review ?? null;
+          const cur = threadCache.get(threadId);
+          if (cur) cur.review = nextReview;
+          chat.setReview(nextReview);
+        }).catch(() => {});
+      }
       void watchMgmtForThread(threadId, gen);
-      if (activeRailKind) openViewer(activeRailKind);
+      if (!keepHome) {
+        viewerController?.refreshHeader?.();
+        secondaryViewerController?.refreshHeader?.();
+      }
       return;
     }
 
@@ -1907,16 +2288,7 @@ function mountApp(): void {
     composer.setPauseNotices(res.budget ?? null, res.quota ?? null);
     olderCursor = res.next ?? null;
 
-    let review: ReviewBar | null = null;
-    if (hub.hasFeature("reviewmode")) {
-      try {
-        const r = await hub.rpc<{ review?: ReviewBar | null }>("thread.review", { thread: threadId });
-        if (gen !== threadGen) return;
-        review = r.review ?? null;
-      } catch { /* ignore */ }
-    }
-    if (gen !== threadGen) return;
-
+    const review: ReviewBar | null = cached?.review ?? null;
     const entries = res.entries ?? [];
     const unanswered = res.unanswered ?? null;
     putThreadCache(threadId, {
@@ -1929,6 +2301,16 @@ function mountApp(): void {
       hashes: cached?.hashes ?? {},
     });
     chat.setThread(th, entries, Boolean(olderCursor), review, unanswered);
+
+    if (hub.hasFeature("reviewmode")) {
+      void hub.rpc<{ review?: ReviewBar | null }>("thread.review", { thread: threadId }).then((r) => {
+        if (gen !== threadGen) return;
+        const nextReview = r.review ?? null;
+        const cur = threadCache.get(threadId);
+        if (cur) cur.review = nextReview;
+        chat.setReview(nextReview);
+      }).catch(() => {});
+    }
 
     try {
       const sub = await hub.rpc<{ sub?: SubId }>("subscribe", { topic: "thread", thread: threadId });
@@ -1943,9 +2325,12 @@ function mountApp(): void {
     } catch { /* ignore */ }
     if (gen !== threadGen) return;
 
-    void refreshRail(threadId, gen);
+    if (!keepHome) void refreshRail(threadId, gen);
     void watchMgmtForThread(threadId, gen);
-    if (activeRailKind) openViewer(activeRailKind);
+    if (!keepHome) {
+      viewerController?.refreshHeader?.();
+      secondaryViewerController?.refreshHeader?.();
+    }
   }
 
   async function watchMgmtForThread(threadId: string, gen: number): Promise<void> {
@@ -2063,6 +2448,7 @@ function mountApp(): void {
       if (attachments.length > 0) params.attachments = attachments;
       if (reply) params.replyTo = { id: reply.id, text: reply.text };
       const res = await hub.rpc<{ entry?: EntryItem }>("message.send", params);
+      void refreshQueue(threadId);
       if (gen !== threadGen || selectedThreadId !== threadId) return;
       if (res.entry) chat.upsertEntry(res.entry);
     } catch (e) {
@@ -2213,7 +2599,13 @@ function mountApp(): void {
         applyNoProvider(parseNoProvider(info["provider.notice"]));
       }
       mgmt.handleInfo(info);
+      if ((homeProjectId || selectedThreadId || selectedSwarmId) && frameAffectsRail(frame as Record<string, unknown>)) {
+        scheduleRailRefresh();
+      }
       return;
+    }
+    if ((homeProjectId || selectedThreadId || selectedSwarmId) && frameAffectsRail(frame as Record<string, unknown>)) {
+      scheduleRailRefresh();
     }
     if (frame.t !== "d") return;
     const p = frame as DataPush;
@@ -2258,7 +2650,31 @@ function mountApp(): void {
       case "entry": {
         if (p.thread === selectedThreadId && p.entry) {
           chat.upsertEntry(p.entry as EntryItem);
+          // a message of the person's (from here or another client) joins or leaves the queue
+          if ((p.entry as EntryItem).kind === "user") void refreshQueue(selectedThreadId);
         }
+        break;
+      }
+      case "queue": {
+        if (typeof p.thread === "string" && p.thread === selectedThreadId) void refreshQueue(p.thread);
+        break;
+      }
+      case "work": {
+        // the thread's background work as it is now (null: none left)
+        if (typeof p.thread === "string") {
+          const work = parseWork(p.subs);
+          const held = threadCache.get(p.thread);
+          if (held) { held.work = work; delete held.hashes["@work"]; }
+          if (p.thread === selectedThreadId) { workStrip.set(p.thread, work); subView.moved(p.thread); }
+        }
+        break;
+      }
+      case "entry.removed": {
+        if (p.thread === selectedThreadId && typeof p.id === "string") chat.removeEntry(p.id);
+        break;
+      }
+      case "room.post.removed": {
+        if (typeof p.room === "string" && typeof p.id === "string") swarmView.removePost(p.room, p.id);
         break;
       }
       case "text": {
@@ -2272,6 +2688,7 @@ function mountApp(): void {
           const st = String(p.state ?? "idle");
           composer.setState(true, st === "working");
           void refreshRail(selectedThreadId, threadGen);
+          void refreshQueue(selectedThreadId);
         }
         scheduleSectionsRefresh();
         break;
