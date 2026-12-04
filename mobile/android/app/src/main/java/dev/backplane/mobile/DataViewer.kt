@@ -13,6 +13,8 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
@@ -73,6 +75,7 @@ fun ViewerScreen(thread: DThread, file: String = "", line: Int = 0, back: () -> 
     // a linked file opens where it belongs: a board or schematic in its tab, a model in Mech, anything else previewed in Files
     val fx = ext(file)
     var tab by remember { mutableStateOf(when { file.isEmpty() -> "Files"; fx == "kicad_pcb" || fx == "pcbdoc" -> "Board"; fx == "kicad_sch" || fx == "schdoc" -> "Schematic"; fx in cadExt -> "Mech"; else -> "Files" }) }
+    var lastDesignTab by remember(thread.id) { mutableStateOf(if (ViewerRail.isSplitDesignTab(tab)) tab else "Board") }
     var target by remember { mutableStateOf<Target?>(when { fx == "kicad_pcb" || fx == "pcbdoc" -> Target("Board", file); fx == "kicad_sch" || fx == "schdoc" -> Target("Schematic", file); fx in cadExt -> Target("Mech", file); else -> null }) }
     var files by remember(thread.id) { mutableStateOf<DataClient.ProjectFiles?>(null) }
     var railState by remember(thread.id) { mutableStateOf(ViewerRailState(threadId = thread.id)) }
@@ -80,9 +83,19 @@ fun ViewerScreen(thread: DThread, file: String = "", line: Int = 0, back: () -> 
     var filesListingSig by remember(thread.id) { mutableStateOf("") }
     val viewerScope = rememberCoroutineScope()
     val hasRail = DataClient.has("rail")
+    val hasProjectRail = DataClient.has("rail.project")
     val hasGerbers = DataClient.has("gerbers")
     val strip = remember(railState, hasRail, hasGerbers) {
         railState.strip(hasRail = hasRail, gerbersSupported = hasGerbers)
+    }
+    val splitToggle = remember(railState, hasRail, tab) {
+        railState.splitToggle(hasRail = hasRail, currentTab = tab)
+    }
+    val gerbersToggle = remember(railState, hasRail, hasGerbers, tab) {
+        railState.gerbersToggle(hasRail = hasRail, gerbersSupported = hasGerbers, currentTab = tab)
+    }
+    LaunchedEffect(tab) {
+        if (ViewerRail.isSplitDesignTab(tab)) lastDesignTab = tab
     }
     val online = DataClient.conn == DataClient.Conn.ONLINE
     val liveThread = DataClient.threads.firstOrNull { it.id == thread.id }
@@ -112,7 +125,7 @@ fun ViewerScreen(thread: DThread, file: String = "", line: Int = 0, back: () -> 
         if (!hasRail && files?.pcb?.isNotEmpty() == true && tab == "Files" && file.isEmpty() && railState.localSelectionSeq == 0) tab = "Board"
         DataClient.openViewerTab?.takeIf { it in tabs }?.let { tab = it; railState = railState.onLocalSelect(); DataClient.openViewerTab = null }
     }
-    LaunchedEffect(thread.id, online, hasRail, hasGerbers, sourceSignal, railRefreshTick) {
+    LaunchedEffect(thread.id, online, hasRail, hasProjectRail, hasGerbers, sourceSignal, railRefreshTick) {
         if (!hasRail) {
             railState = railState.onFeatureChanged(false)
             return@LaunchedEffect
@@ -120,7 +133,16 @@ fun ViewerScreen(thread: DThread, file: String = "", line: Int = 0, back: () -> 
         if (!online) return@LaunchedEffect
         val (nextState, req) = railState.beginRequest(thread.id, hasRail = true)
         railState = nextState
-        val res = runCatching { DataClient.viewerRail(thread.id, page = ViewerRail.idForTab(tab), diff = tab == "Diff") }
+        val res = when (val railTarget = ViewerRail.railTarget(thread.id, hasProjectRail = hasProjectRail)) {
+            is ViewerRailTarget.Project -> runCatching {
+                DataClient.viewerRailProject(railTarget.projectId, page = ViewerRail.idForTab(tab), diff = tab == "Diff")
+            }.recoverCatching {
+                DataClient.viewerRail(thread.id, page = ViewerRail.idForTab(tab), diff = tab == "Diff")
+            }
+            is ViewerRailTarget.Thread -> runCatching {
+                DataClient.viewerRail(railTarget.threadId, page = ViewerRail.idForTab(tab), diff = tab == "Diff")
+            }
+        }
         res.onSuccess { got ->
             val out = railState.onReply(
                 token = req,
@@ -167,11 +189,15 @@ fun ViewerScreen(thread: DThread, file: String = "", line: Int = 0, back: () -> 
         var stripW by remember { mutableIntStateOf(0) }
         val selAt = tabAt[tab]
         LaunchedEffect(tab, selAt, stripW) { if (selAt != null && stripW > 0) tabScroll.animateScrollTo((selAt.first + selAt.second / 2 - stripW / 2).coerceIn(0, tabScroll.maxValue)) }
-        Box(Modifier.fillMaxWidth().onSizeChanged { stripW = it.width }) {
-        Row(Modifier.fillMaxWidth().background(dcs.surfaceVariant).horizontalScroll(tabScroll)) {
-            strip.forEach { item ->
+        Row(Modifier.fillMaxWidth().background(dcs.surfaceVariant), verticalAlignment = Alignment.CenterVertically) {
+        Box(Modifier.weight(1f).onSizeChanged { stripW = it.width }) {
+        Row(Modifier.fillMaxWidth().background(dcs.surfaceVariant).horizontalScroll(tabScroll), verticalAlignment = Alignment.CenterVertically) {
+            strip.forEachIndexed { idx, item ->
+                if (idx > 0 && item.group.isNotEmpty() && strip[idx - 1].group.isNotEmpty() && item.group != strip[idx - 1].group) {
+                    Box(Modifier.padding(horizontal = 2.dp).width(1.dp).height(18.dp).background(dcs.outlineVariant))
+                }
                 val t = item.tab
-                val active = !item.disabled && t == tab
+                val active = ViewerRail.isTabLit(item, tab, railState.entries)
                 val fg = if (active) dcs.onPrimary else if (item.disabled) dfaint else dcs.onSurface
                 val bg = if (active) dcs.primary else dcs.surfaceVariant
                 val label = if (item.label.isNotEmpty()) Tr.t(item.label) else tabLabel(t)
@@ -184,6 +210,8 @@ fun ViewerScreen(thread: DThread, file: String = "", line: Int = 0, back: () -> 
                             selected = active
                             if (item.disabled) {
                                 stateDescription = if (item.why.isEmpty()) Msg.gpui_disabled else "${Msg.gpui_disabled}: ${Tr.t(item.why)}"
+                            } else if (item.badge != null && !item.badge.isDot) {
+                                stateDescription = item.badge.text
                             }
                         }
                         .clickable {
@@ -206,13 +234,74 @@ fun ViewerScreen(thread: DThread, file: String = "", line: Int = 0, back: () -> 
                         .testTag("vtab.$t"),
                     contentAlignment = Alignment.Center,
                 ) {
-                    DMono(label, fg, 12, bold = active)
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                        DMono(label, fg, 12, bold = active)
+                        item.badge?.let { ViewerRailBadgeChip(it, active) }
+                    }
                 }
             }
         }
         // drawn over the strip's ends, no pointer input of their own: a touch goes through to the tab under them
         if (tabScroll.canScrollBackward) Box(Modifier.matchParentSize().wrapContentWidth(Alignment.Start).width(24.dp).background(Brush.horizontalGradient(listOf(dcs.surfaceVariant, Color.Transparent))))
         if (tabScroll.canScrollForward) Box(Modifier.matchParentSize().wrapContentWidth(Alignment.End).width(24.dp).background(Brush.horizontalGradient(listOf(Color.Transparent, dcs.surfaceVariant))))
+        }
+        if (gerbersToggle.visible) {
+            Box(Modifier.width(1.dp).height(24.dp).background(dcs.outlineVariant))
+            val gFg = if (gerbersToggle.active) dcs.onPrimary else dcs.onSurface
+            val gBg = if (gerbersToggle.active) dcs.primary else dcs.surfaceVariant
+            Box(
+                Modifier
+                    .heightIn(min = 48.dp)
+                    .background(gBg)
+                    .semantics { selected = gerbersToggle.active }
+                    .clickable {
+                        val out = railState.toggleGerbers(tab)
+                        railState = out.state
+                        if (out.tabChanged) {
+                            target = null
+                            tab = out.tab
+                        }
+                    }
+                    .padding(horizontal = 10.dp, vertical = 12.dp)
+                    .testTag("vtab.Gerbers"),
+                contentAlignment = Alignment.Center,
+            ) {
+                DMono(Msg.gpui_gerbers, gFg, 11, bold = gerbersToggle.active)
+            }
+        }
+        if (splitToggle.visible) {
+            Box(Modifier.width(1.dp).height(24.dp).background(dcs.outlineVariant))
+            val splitFg = if (splitToggle.active) dcs.onPrimary else dcs.onSurface
+            val splitBg = if (splitToggle.active) dcs.primary else dcs.surfaceVariant
+            Box(
+                Modifier
+                    .size(48.dp)
+                    .background(splitBg)
+                    .semantics {
+                        selected = splitToggle.active
+                        stateDescription = Msg.android_viewer_split
+                    }
+                    .clickable {
+                        val out = railState.toggleSplit(tab, lastDesignTab)
+                        railState = out.state
+                        if (out.tabChanged) {
+                            target = null
+                            tab = out.tab
+                        }
+                    }
+                    .testTag("vtab.Split"),
+                contentAlignment = Alignment.Center,
+            ) {
+                Row(
+                    Modifier.size(16.dp).border(1.5.dp, splitFg),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Spacer(Modifier.weight(1f))
+                    Box(Modifier.fillMaxHeight().width(1.5.dp).background(splitFg))
+                    Spacer(Modifier.weight(1f))
+                }
+            }
+        }
         }
         if (railState.disabledWhy.isNotEmpty()) {
             DMono(Tr.t(railState.disabledWhy), dfaint, 11, Modifier.fillMaxWidth().background(dcs.surface).padding(horizontal = 12.dp, vertical = 6.dp).testTag("vtab.why"), lines = 1)
@@ -279,6 +368,59 @@ fun ViewerScreen(thread: DThread, file: String = "", line: Int = 0, back: () -> 
                 else -> BrowserTab(thread)
             }
         }
+    }
+}
+
+/** Compact badge rendered right of a phone viewer tab label: 6dp dot when text is empty,
+ *  solid filled pill for bad/ok, outlined pill for warn (greyscale-distinct from bad), tinted+bordered for accent. */
+@Composable
+internal fun ViewerRailBadgeChip(badge: ViewerRailBadge, activeTab: Boolean) {
+    val toneColor = when (badge.tone) {
+        "bad" -> dcs.error
+        "warn" -> dwarn
+        "ok" -> dok
+        "dim" -> dfaint
+        else -> if (activeTab) dcs.onPrimary else dcs.primary
+    }
+    if (badge.isDot) {
+        Box(
+            Modifier
+                .size(6.dp)
+                .background(if (activeTab && badge.tone == "accent") dcs.onPrimary else toneColor, CircleShape)
+        )
+        return
+    }
+    val shape = RoundedCornerShape(4.dp)
+    val bg: Color
+    val fg: Color
+    val borderColor: Color
+    val borderWidth: androidx.compose.ui.unit.Dp
+    when (badge.tone) {
+        "bad", "ok" -> {
+            bg = toneColor; fg = Color.White; borderColor = toneColor; borderWidth = 1.dp
+        }
+        "warn" -> {
+            bg = if (activeTab) dcs.primary else dcs.surfaceVariant
+            fg = if (activeTab) dcs.onPrimary else toneColor
+            borderColor = if (activeTab) dcs.onPrimary else toneColor
+            borderWidth = 1.2.dp
+        }
+        "dim" -> {
+            bg = dcs.surface; fg = dfaint; borderColor = dcs.outlineVariant; borderWidth = 1.dp
+        }
+        else -> {
+            bg = toneColor.copy(alpha = 0.16f); fg = toneColor; borderColor = toneColor.copy(alpha = 0.55f); borderWidth = 1.dp
+        }
+    }
+    Box(
+        Modifier
+            .defaultMinSize(minWidth = 16.dp, minHeight = 15.dp)
+            .background(bg, shape)
+            .border(borderWidth, borderColor, shape)
+            .padding(horizontal = 4.dp, vertical = 1.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        DMono(badge.text, fg, 10, bold = true)
     }
 }
 

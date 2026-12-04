@@ -63,7 +63,7 @@ class MobileSectionsTest {
         assertEquals(StatusPillModel(PillKind.FAILED, "Failed", PillTone.BAD_OUTLINE), statusPillOf(row("""{"id":"4","word":"failed"}""")))
         assertEquals(StatusPillModel(PillKind.STOPPED, "Stopped", PillTone.BAD_OUTLINE), statusPillOf(row("""{"id":"5","word":"cut"}""")))
         assertEquals(StatusPillModel(PillKind.WORKING, "Working", PillTone.RUN), statusPillOf(row("""{"id":"6","word":"running"}""")))
-        assertEquals(StatusPillModel(PillKind.WAITING, "Waiting", PillTone.WAIT), statusPillOf(row("""{"id":"7","word":"limit"}""")))
+        assertEquals(StatusPillModel(PillKind.WAITING, "Limit", PillTone.WAIT), statusPillOf(row("""{"id":"7","word":"limit"}""")))
         assertEquals(StatusPillModel(PillKind.DONE, "Done", PillTone.OK), statusPillOf(row("""{"id":"8","word":"done"}""")))
         assertNull(statusPillOf(row("""{"id":"9","word":"idle"}""")))
     }
@@ -147,5 +147,98 @@ class MobileSectionsTest {
         assertTrue(benchShows(folded))
         val listed = DSection.list(JSONArray("""[{"id":"active","kind":"projects","title":"Recent","count":1,"rows":[{"id":"p1","key":"k1","title":"BoardA"}]}]"""))
         assertTrue(benchShows(listed))
+    }
+
+    @Test fun parsesRichInboxFieldsAndRecentAndAgendaSections() {
+        val raw = JSONArray(
+            """[
+                {"id":"recent","kind":"threads","title":"Recently finished","count":1,"rows":[
+                    {"id":"t9","title":"Fix USB-C power","word":"done","label":"Done","tone":"ok","ago":"12m","project":"Mainboard","nav":"t9",
+                     "detail":"Updated buck feedback divider and verified DRC",
+                     "refs":[{"label":"#1437","url":"https://github.com/BackplaneWorks/Backplane/pull/1437"}],
+                     "checks":"passed","next":"Review BOM before ordering","model":"claude-sonnet-4"}
+                ]},
+                {"id":"agenda","kind":"agenda","title":"Reminders & tasks","count":2,"rows":[
+                    {"id":"rem1","kind":"reminder","title":"Check fab quote","when":"09:00","status":"upcoming","project":"Mainboard","nav":"t-bub"},
+                    {"id":"tsk1","kind":"task","title":"Verify thermal relief","when":"","status":"open","project":"Mainboard","nav":""}
+                ]}
+            ]"""
+        )
+        val sections = DSection.list(raw)
+        val p = partitionSections(sections)
+        assertEquals(listOf("recent", "agenda"), p.inbox.map { it.id })
+        assertTrue("recent and agenda alone keep All clear", p.inboxEmpty)
+        assertEquals(listOf("recent", "agenda"), quietInbox(p.inbox).map { it.id })
+
+        val r = p.inbox[0].rows[0]
+        assertEquals("Updated buck feedback divider and verified DRC", r.detail)
+        assertEquals(1, r.refs.size)
+        assertEquals("#1437", r.refs[0].label)
+        assertEquals("https://github.com/BackplaneWorks/Backplane/pull/1437", r.refs[0].url)
+        assertEquals("passed", r.checks)
+        assertEquals("Review BOM before ordering", r.next)
+        assertEquals("claude-sonnet-4", r.model)
+
+        val rem = p.inbox[1].rows[0]
+        assertEquals("reminder", rem.kind)
+        assertEquals("09:00", rem.whenText)
+        assertEquals("upcoming", rem.status)
+        assertEquals("t-bub", rem.nav)
+    }
+
+    @Test fun parsesHubTabsExplicitSectionTabAndIdleStaleNote() {
+        val tabs = DSideTab.list(JSONArray(
+            """[
+                {"id":"focus","title":"Focus","count":5,"tone":"bad"},
+                {"id":"projects","title":"Projects","count":41,"tone":""},
+                {"id":"crew","title":"Crew","count":1,"tone":"bad"}
+            ]"""
+        ))
+        assertEquals(3, tabs.size)
+        assertEquals("Focus", tabs[0].title)
+        assertEquals(5, tabs[0].count)
+        assertEquals("bad", tabs[0].tone)
+        assertEquals(41, tabs[1].count)
+
+        val sections = DSection.list(JSONArray(
+            """[
+                {"id":"stale","kind":"note","tab":"focus","title":"Idle","count":4,"summary":"board-a, board-b, +2",
+                 "headAction":{"label":"Settle 4","action":"projects-settle","value":"k1\u001fk2"},"rows":[]},
+                {"id":"chats","kind":"threads","tab":"projects","title":"Chats","count":1,"rows":[{"id":"c1","title":"hi"}]}
+            ]"""
+        ))
+        val p = partitionSections(sections)
+        assertEquals(listOf("stale"), p.inbox.map { it.id })
+        assertEquals(listOf("chats"), p.bench.map { it.id })
+        assertTrue("Idle stale note alone keeps All clear", p.inboxEmpty)
+        assertEquals(listOf("stale"), quietInbox(p.inbox).map { it.id })
+        assertEquals("Settle 4", p.inbox[0].headAction?.label)
+    }
+
+    @Test fun crewTopPlanShowsWhoeverAsksThenWhoeverWorksAndCountsTheRest() {
+        assertEquals(CrewTopPlan(emptyList(), 0, false), crewTopPlan(emptyList(), 3))
+        assertEquals(CrewTopPlan(listOf(1, 0), 0, false), crewTopPlan(listOf("idle", "work"), 3))
+        assertEquals(CrewTopPlan(listOf(2, 3, 0), 3, false), crewTopPlan(listOf("idle", "sleep", "wait", "work", "idle", "idle"), 3))
+        assertEquals(CrewTopPlan(listOf(0, 1, 2), 2, true), crewTopPlan(listOf("wait", "error", "wait", "wait", "idle"), 3))
+        assertEquals(CrewTopPlan(listOf(1), 1, false), crewTopPlan(listOf("idle", "wait"), 1))
+    }
+
+    @Test fun crewDockBounceCurveAndAttentionDetection() {
+        assertEquals(0f, crewBounceOffsetDp(0f), 0.001f)
+        assertEquals(-CREW_BOUNCE_AMPLITUDE_DP, crewBounceOffsetDp(360f), 0.05f)
+        assertEquals(0f, crewBounceOffsetDp(800f), 0.001f)
+        assertEquals(0f, crewBounceOffsetDp(1600f), 0.001f)
+
+        assertTrue(botNeedsAttention("t1", "asking", 0))
+        assertTrue(botNeedsAttention("t1", "idle", 1))
+        assertTrue(botNeedsAttention("t1", "failed", 0))
+        assertTrue(botNeedsAttention("t1", "idle", 0, needsRowIds = setOf("t1")))
+        assertFalse(botNeedsAttention("t1", "working", 0))
+        assertFalse(botNeedsAttention("t1", "idle", 0))
+
+        assertEquals(BotStatusLine("needs you", "bad"), botStatusLine("", "t1", "idle", 1, uber = true))
+        assertEquals(BotStatusLine("working", "run"), botStatusLine("", "t1", "working", 0, uber = false))
+        assertEquals(BotStatusLine("failed", "bad"), botStatusLine("", "t1", "failed", 0, uber = false))
+        assertEquals(BotStatusLine("uberbot", "dim"), botStatusLine("", "t1", "idle", 0, uber = true))
     }
 }

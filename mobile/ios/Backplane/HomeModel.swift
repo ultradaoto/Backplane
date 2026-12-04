@@ -5,7 +5,38 @@ import Foundation
 // projects. The hub decides what is in each section; this file only says which tab draws it and how a row's status reads. No SwiftUI here:
 // HomeModelTests compiles it alone. The same rules as the Android app's HomeModel.kt.
 
-enum HomeTab: String, CaseIterable { case inbox, crew, bench }
+enum HomeTab: String, CaseIterable {
+    case inbox, bench, crew
+    /// Parse a tab name from `BACKPLANE_TAB` or the hub's `tabs[].id` (`focus`|`projects`|`crew`, plus legacy `inbox`|`bench`).
+    static func parse(_ s: String) -> HomeTab? {
+        switch s.lowercased() {
+        case "focus", "inbox": return .inbox
+        case "projects", "bench": return .bench
+        case "crew": return .crew
+        default: return nil
+        }
+    }
+}
+
+/// One stacked sidebar pane supplied by the hub (`tabs` in `sidebar.sections` / `shell.sync`): Crew, Focus, Projects.
+struct DSideTab: Codable, Equatable, Identifiable {
+    var id: String; var title: String; var count: Int; var tone: String
+    var open: Bool; var size: Int
+    enum CodingKeys: String, CodingKey { case id, title, count, tone, open, size }
+    init(id: String, title: String, count: Int = 0, tone: String = "", open: Bool = true, size: Int? = nil) {
+        self.id = id; self.title = title; self.count = count; self.tone = tone
+        self.open = open; self.size = size ?? (id == "crew" ? 20 : 40)
+    }
+    init(from d: Decoder) throws {
+        let c = try d.container(keyedBy: CodingKeys.self)
+        id = (try? c.decode(String.self, forKey: .id)) ?? ""
+        title = (try? c.decode(String.self, forKey: .title)) ?? ""
+        count = (try? c.decode(Int.self, forKey: .count)) ?? 0
+        tone = (try? c.decode(String.self, forKey: .tone)) ?? ""
+        open = (try? c.decode(Bool.self, forKey: .open)) ?? true
+        size = (try? c.decode(Int.self, forKey: .size)) ?? (id == "crew" ? 20 : 40)
+    }
+}
 
 /// One span a row can be snoozed for, the hub's (`snooze`): `value` goes back as it came (`sidebar.act` `row-snooze`).
 struct DSnoozeOpt: Codable, Equatable, Identifiable {
@@ -23,16 +54,17 @@ struct DSnoozeOpt: Codable, Equatable, Identifiable {
 struct HomePill: Equatable { var label: String; var tone: String; var symbol: String }
 
 enum Home {
-    /// The sections of the Inbox tab, in the hub's order.
-    static let inbox: Set<String> = ["needs", "running", "chats", "snoozed"]
+    /// The sections of the Focus (Inbox) tab, in the hub's order, when an older hub sends no `tab`.
+    static let inbox: Set<String> = ["needs", "running", "recent", "agenda", "chats", "snoozed", "waiting", "stale"]
     /// The place of the chats that belong to no project (the hub's `sidebar::CHATS`): `thread.create` with it starts one, in a folder of its own.
     static let chats = "chats"
-    /// Whether the Inbox says All clear: nothing waits and nothing runs. The chats and the snoozed rows stay listed under it.
-    static func allClear(_ sections: [String]) -> Bool { !sections.contains { $0 != "snoozed" && $0 != chats } }
-    static func tab(section id: String, kind: String) -> HomeTab? {
+    /// Whether Focus says All clear: nothing waits and nothing runs. Recent completions, reminders/tasks, chats, waiting/snoozed and Idle stay listed under it.
+    static func allClear(_ sections: [String]) -> Bool { !sections.contains { $0 == "needs" || $0 == "running" } }
+    static func tab(section id: String, kind: String, tab: String = "") -> HomeTab? {
+        if let explicit = HomeTab.parse(tab) { return explicit }
         if kind == "bub" { return .crew }
         if inbox.contains(id) { return .inbox }
-        return kind == "projects" ? .bench : (kind == "threads" ? .inbox : nil)
+        return kind == "projects" ? .bench : ((kind == "threads" || kind == "agenda" || kind == "waiting" || kind == "note") ? .inbox : nil)
     }
     /// The hub's `badge` (sections.rs) for a hub that sends no `label`: the same table, so an older hub's rows read alike.
     static func badge(word: String, want: String) -> (label: String, tone: String) {
@@ -45,7 +77,8 @@ enum Home {
         case ("failed", _): return ("Failed", "bad")
         case ("cut", _), ("interrupted", _): return ("Stopped", "bad")
         case ("running", _): return ("Working", "run")
-        case ("monitoring", _), ("limit", _): return ("Waiting", "wait")
+        case ("monitoring", _): return ("Background", "wait")
+        case ("limit", _): return ("Limit", "wait")
         case ("done", _): return ("Done", "ok")
         default: return ("", "")
         }
@@ -59,7 +92,7 @@ enum Home {
         case "Failed": return "xmark"
         case "Stopped": return "stop.fill"
         case "Working": return "arrow.triangle.2.circlepath"
-        case "Waiting": return "clock"
+        case "Waiting", "Background", "Limit", "Fab", "Parts", "Print", "Review", "Bench", "Other": return "clock"
         case "Done": return "checkmark"
         default: return "circle"
         }
@@ -71,4 +104,47 @@ enum Home {
     }
     /// The hub's span value of a row's first snooze option with this suffix ("1h", "tomorrow", "1w"); nil when the row cannot be snoozed.
     static func span(_ opts: [DSnoozeOpt], _ suffix: String) -> String? { opts.first { $0.value.hasSuffix("|" + suffix) }?.value }
+
+    /// Gentle "needs you" cat hop: ~2.5 pt soft upward bounce over the first 45% of a calm 1.6 s cycle, resting quietly the rest of the cycle.
+    static let bounceCycleMs: Double = 1600.0
+    static let bounceHopFrac: Double = 0.45
+    static let bounceAmplitudePt: Double = 2.5
+    static func bounceOffset(elapsedMs: Double) -> Double {
+        let mod = elapsedMs.truncatingRemainder(dividingBy: bounceCycleMs)
+        let phase = (mod < 0 ? mod + bounceCycleMs : mod) / bounceCycleMs
+        guard phase < bounceHopFrac else { return 0.0 }
+        return -bounceAmplitudePt * sin(Double.pi * (phase / bounceHopFrac))
+    }
+
+    /// The faces the top bar's crew pill shows beside Bub, from the other bots' moods in the hub's order: whoever asks ("wait", "error") first,
+    /// then whoever works ("work", "talk"), then the rest, at most `max`; how many are left for "+n"; and whether a bot left out asks.
+    /// Matches the desktop's crewbar.rs `top_plan` and the web's `crewTopPlan`.
+    static func crewTopPlan(moods: [String], max: Int) -> (faces: [Int], more: Int, hiddenAsks: Bool) {
+        func rank(_ m: String) -> Int { m == "wait" || m == "error" ? 0 : (m == "work" || m == "talk" ? 1 : 2) }
+        let order = moods.indices.sorted { (rank(moods[$0]), $0) < (rank(moods[$1]), $1) }
+        let faces = Array(order.prefix(max))
+        let hiddenAsks = order.dropFirst(max).contains { rank(moods[$0]) == 0 }
+        return (faces, Swift.max(0, moods.count - max), hiddenAsks)
+    }
+
+    /// Whether a bot needs the person's attention (open question/approval, failure, or listed in the hub's `needs` section).
+    static func botNeedsAttention(threadId: String, threadState: String?, waiting: Int, threadStatus: String = "", needsRowIds: Set<String> = []) -> Bool {
+        if !threadId.isEmpty && needsRowIds.contains(threadId) { return true }
+        if waiting > 0 { return true }
+        if threadState == "asking" || threadState == "needs" || threadState == "failed" { return true }
+        if threadStatus == "blocked" || threadStatus == "failed" { return true }
+        return false
+    }
+
+    /// Live status line and tone ("bad" | "run" | "dim") for a bot row in the Crew dock or Crew tab.
+    static func botStatus(note: String, threadId: String, threadState: String?, waiting: Int, threadStatus: String = "", needsRowIds: Set<String> = [], uber: Bool) -> (word: String, tone: String) {
+        if !threadId.isEmpty && needsRowIds.contains(threadId) || waiting > 0 || threadState == "asking" || threadState == "needs" || threadStatus == "blocked" {
+            return ("Needs you", "bad")
+        }
+        if threadState == "failed" || threadStatus == "failed" { return ("Failed", "bad") }
+        if threadState == "working" || threadStatus == "active" { return ("Working", "run") }
+        let trimmed = note.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty { return (trimmed, "dim") }
+        return (uber ? "uberbot" : "bot", "dim")
+    }
 }

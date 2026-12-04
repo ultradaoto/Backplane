@@ -5,7 +5,7 @@ before the first tool call). Over `kicad_ipc` a small edit took 15 to 38 request
 the document, read items (a footprint is 15 to 90 KB of JSON; a 94-part board's footprints are 1.8 MB), begin a
 commit, update, end it, save, then re-read the file to check. `kicad_edit` is the same edit as one request.
 
-`kicad_edit {path, ops, message?, save?, show?}` (`native/host/src/kicad/kedit.rs`; the MCP glue is
+`kicad_edit {path, ops, create?, message?, save?, show?}` (`native/host/src/kicad/kedit.rs`; the MCP glue is
 `Agents::tool_kicad_edit` in `agents/design.rs`). The hub:
 
 1. takes the document's lock for the thread when nobody holds it (as `lock_acquire` would; released at the turn's end);
@@ -29,6 +29,73 @@ keeps and saves what came before that find, and says so.
 
 The answer is `{results: [one per op], saved, check, nets, shown}`. A change answers with the items as they now are (24
 at most, else their count), so nothing is read again to check it.
+
+## New files
+
+An agent starting a project had no way in: `kicad_edit` opened only what was there, so the first schematic was written
+by a Python script emitting S-expressions. Now the first file is made by the call that fills it
+(`native/host/src/kicad/knew.rs`; `Agents::kicad_create` in `agents/design.rs`).
+
+`kicad_edit {path, create, ops?}`. `create` is `true` or the new file's settings:
+
+| Key | What it sets |
+|---|---|
+| `paper`, `portrait` | `A5` to `A0`, `A` to `E`, `USLetter`, `USLegal`, `USLedger` (any case; `letter`, `legal`, `tabloid`), or `[w, h]` in mm. A4 when not given. |
+| `title`, `date`, `rev`, `company`, `comments: [...]` | The title block (nine comments at most). |
+| `layers`, `thickness` | A board: copper layers (2, or an even count to 32) and the board's thickness (1.6), with a stackup of FR4, 35 um copper, prepreg outside and cores between. |
+| `size: [w, h]`, `at: [x, y]` | A board: a rectangular outline on Edge.Cuts, its top left corner at `at` (`[100, 100]`). |
+
+What is written, before KiCad is asked to open anything:
+
+- `path` itself, a `.kicad_sch` or `.kicad_pcb` in KiCad 10.0's file format (schematic 20260306, board 20260206: every
+  KiCad 10 reads it; the call's save rewrites it in the running KiCad's own);
+- `<name>.kicad_pro` beside it when the folder has no project file: its name, the root sheet, and design rules a
+  common board service makes (0.15 mm track and clearance, a 0.2 mm Default class with 0.6/0.3 vias). KiCad fills in
+  the rest when it loads it.
+
+One project to a folder, its board and root schematic named like it: a board or schematic of another name in a
+project's folder is refused, a schematic with the way to make a sub-sheet instead. Then `ops` run on the new document
+as on any other (the lock, one commit, the save, the check), and the answer carries `created: [the files]`. Without
+`ops` the files are made and nothing else.
+
+**It never overwrites.** A `path` that exists is refused before anything is written or locked (`knew::plan`), whatever
+else the call asks, and the answer says to send the call without `create`. Every file is opened with `create_new`
+(O_EXCL), so a file that appeared since is the filesystem's refusal too, and a project file written a moment before is
+removed again (`knew::write_new`). Creation is held to what any write is: refused on a copy hub and in a review, the
+turn's snapshot first, the document's lock taken (a document another thread holds is not created under it). A call
+whose ops fail after the files were made says so: they stay, and the ops are sent again without `create`. A `path`
+that does not exist, without `create`, is refused with the way to make it (before, KiCad's own open error).
+
+### A hierarchical sheet
+
+A sub-sheet's file is never a `create`: KiCad makes it when its sheet symbol is added.
+`{add: [{sheet: {name, file, at, size?, pins?, parent?, page?, paper?, portrait?, title?, date?, rev?, company?, comments?}}]}`:
+a box at `at` (its top left corner; `size` made to fit the pins when left out), the sheet's name above and its file
+below, and each pin on the 2.54 mm grid down the side it names (`side: left|right|top|bottom`, `type:
+input|output|bidirectional|tri_state|passive`). It goes on the op's `sheet` (or its own `parent`), else the root. The
+answer is the sheet's row with each pin's place, which is what a wire in the sheet above joins.
+
+New sheets are made first and end the call's commit so far, as a `find` does, so the same op's other items and the ops
+after it can draw in them (`sheet: "Power"`): a schematic, a sheet, the wires to its pins and the sheet's contents are
+one call. What fails after that keeps the sheets (saved, with what came before them), and the error says not to add
+them again. `paper` and the title block of a new sheet are set over the API once the sheet is in the hierarchy
+(`SetPageSettings`, `SetTitleBlockInfo` on its sheet path).
+
+`file` is a new `.kicad_sch` below the folder of the sheet above (`power.kicad_sch`, `sheets/power.kicad_sch`; no `..`,
+no absolute path, no variables). **A file that exists is refused**: KiCad's API gives a new sheet symbol an empty sheet
+of that name without reading the file, and the save would write the empty sheet over it. So is a name another sheet
+beside it has, and two new sheets of one file.
+
+KiCad (bp.13.5, `api_handler_sch.cpp`) resolves a new sheet's relative file name against the *file* of the sheet
+above, not its folder (`demo.kicad_sch/power.kicad_sch`), and the save of that sheet then fails ("failed to save
+schematic"). So KiCad is given the file's whole path, which it takes as it is, and the symbol's `Sheetfile` is set to
+the name as asked in a commit of its own right after (an update changes the symbol's fields, never the sheet's file).
+If that update is refused the new sheets are removed again rather than left naming a whole path. A KiCad that
+resolves the name rightly behaves the same under this.
+
+`test/kipc_bench/create_e2e.sh HUB RUNTIME` builds a project from an empty folder against a real KiCad (no model):
+the schematic, two sheets, the board, every refusal with the files byte for byte as they were, and `kicad-cli sch erc`
+and `pcb drc` on the result.
 
 ## The geometry is the hub's
 
@@ -109,8 +176,15 @@ to what an edit in twenty was:
   most of all (`kedit::file_prop`): an edit KiCad answered OK but the file does not show is an error, never "done".
   Items KiCad deferred because the person is editing them (`deferred` in the answer) are not read back.
 - **The person's KiCad.** With it open the edit lands in their live document, under the agent's name in the Agents
-  panel, and waits while they have paused the agent. A document their KiCad has not opened is theirs to open: nothing
-  is opened, shown or raised for an agent there (headless, the hub opens it; it never closes one).
+  panel, and waits while they have paused the agent. A document their KiCad has not opened (only the PCB Editor open,
+  and the edit is the schematic's) is opened there by Backplane, never by the person (`embed::agent_open`): out of sight
+  where the runtime can (`open_hidden`, as the BOM edit does; the frame they see is not switched), else as the editor's
+  own tab would (`show_for`); the edit then waits, up to 40 s, until KiCad's IPC reports the document, and goes on.
+  When that KiCad cannot open it, the edit goes to the file: the project's headless KiCad beside it opens, edits and
+  saves the document, and is retired after when the edit started it (the answer's `file_edit` says so). That is refused
+  while the person's KiCad holds unsaved edits of a document of that kind, or another live KiCad has the file open
+  (`embed::file_edit_refused`). No answer tells the agent to ask the person to open an editor or tab. Headless, the hub
+  opens the document itself; it never closes one.
 - **The person first.** While the person is working in that KiCad (a selection or change in the last two minutes,
   `coedit::person_now`), a call that changes anything is answered with what they are doing and changes nothing. The
   agent asks them if its edit touches that, else repeats the call with `person_seen: true`. (Over `kicad_ipc` the agent
@@ -126,17 +200,24 @@ Parts are named by reference; lengths are millimetres, angles degrees, layers as
 
 | Op | What it does |
 |---|---|
-| `{find: {kind, ...match}}` | The rows of a kind. Board: footprint, pad, track, arc, via, zone, text, shape, net. Schematic: symbol, wire, label, junction, no_connect, sheet. `fields: true` adds a part's fields, `raw: true` gives KiCad's own items, `limit` (200). |
+| `{find: {kind, ...match}}` | The rows of a kind. Board: footprint, pad, track, arc, via, zone, text, shape, net. Schematic: symbol, wire, label, junction, no_connect, sheet (a sheet symbol's row: `id, name, file, at, size, page, pins: {name: [x, y]}, sheet`). `fields: true` adds a part's fields, `raw: true` gives KiCad's own items, `limit` (200). |
 | `{move: refs, by: [dx, dy]}` | Also `to: [x, y]` and `rot`. |
 | `{set: refs, footprint: "Lib:Name"}` | A board: the footprint exchanged (above), answered with the pads' new places. A schematic: the symbols' Footprint. |
 | `{set: refs or {kind, ...match}, ...row keys}` | Change what the row shows: `value`, `fields: {MPN: ...}`, `at`, `rot`, a zone's `clearance`, `min_width`, `name`, `priority`, a track's `width`, `layer`, `net`. `raw: {...}` merges into KiCad's own item; a symbol's `definition` is refused (its library symbol is not changed by an update: delete and add). |
-| `{add: [...], sheet?, fit?}` | `{track: {from, to, width, layer, net}}`, `{via: {at, size, drill, net, layers}}`, `{wire: [[x, y] or "REF.PIN", ...]}`, `{label: {text, at, type}}`, `{junction: [x, y]}`, `{no_connect: [x, y]}`, `{symbol: {lib, ref, value, at, rot, footprint, fields, pins}}`, or KiCad's own item with `@type` (a `SchematicSymbolInstance` naming only `definition.id` is placed from its library first, KiCad's definition kept whole, its own keys over it). A new symbol answers with its pins' places. A symbol KiCad gives with no pins and nothing drawn, fields only, is refused unless `allow_empty: true` (#1192: an HTTP library part whose source symbol had not loaded in the headless KiCad up to bp.13.2; place the source symbol itself with the part's fields instead). |
+| `{add: [...], sheet?, fit?}` | `{track: {from, to, width, layer, net}}`, `{via: {at, size, drill, net, layers}}`, `{wire: [[x, y] or "REF.PIN", ...]}`, `{label: {text, at, type}}`, `{junction: [x, y]}`, `{no_connect: [x, y]}`, `{sheet: {name, file, at, size, pins}}` (a new hierarchical sheet: "New files"), `{symbol: {lib, ref, value, at, rot, footprint, fields, pins}}`, or KiCad's own item with `@type` (a `SchematicSymbolInstance` naming only `definition.id` is placed from its library first, KiCad's definition kept whole, its own keys over it). A new symbol answers with its pins' places. A symbol KiCad gives with no pins and nothing drawn, fields only, is refused unless `allow_empty: true` (#1192: an HTTP library part whose source symbol had not loaded in the headless KiCad up to bp.13.2; place the source symbol itself with the part's fields instead). |
 | `{delete: ids or {kind, ...match}}` | A selector must say more than a kind. A selector first ends the call's open commit, so it finds what this call added. |
 | `{netclass: {name, clearance, track_width, diff_pair_width, diff_pair_gap, via_diameter, via_drill, patterns}}` | Added or changed (merged), the patterns assigned to it. |
 | `{rule: {name, condition, constraints: [{type, min, opt, max}], layer, severity}}` | Custom rules by name (`EditCustomRules`); `{rule: {remove: name}}`. |
 | `{refill: true}` | Refill every zone. |
 | `{route: nets or parts, width, layers, vias, via: {size, drill}, ripup}` | Route what is unconnected on those nets (above). Answers per net: width, length, vias, layers; `failed` with why; `already_connected`. |
 | `{place: {ref: "U1.26", ...}, within, pad}` | Each part next to that pin (above). Answers its place, rotation, side and the pad's distance. |
+| `{place_footprint: {lib: "Lib:FP", at: [x, y], rot?, layer?, ref?, value?, fields?}}` | Board only: place one footprint (or a list) from a library at `(x, y)` in mm with optional rotation, layer (`F.Cu`/`B.Cu`), ref, value, and fields. Waits out any library load in flight. |
+| `{reload_library: "MyLib" or ["A", "B"] or {type?, scope?, nickname?, all?} or true}` | Reload specific symbol/footprint library tables (`ReloadLibrary`) after editing local `.kicad_sym`/`.kicad_mod` files, or load all libraries (`true`/`"all"`/`{all: true}` -> `LoadAllLibraries`). Does not save or run DRC/ERC. |
+| `{import_netlist: true or "path.net" or "path.kicad_sch" or {path?, schematic?, netlist?, dry_run?, match_mode?, delete_extra_footprints?, update_footprints?, transfer_groups?, override_locks?}}` | Board only: import a netlist into the board (`ImportNetlist`). Passing `true`, `{}` or a `.kicad_sch` exports a KiCad S-expression netlist via `kicad-cli sch export netlist` first and cleans up the temp file. |
+| `{page_settings: "A3" or {size?, user_size?: [w, h], orientation?: "landscape"\|"portrait", portrait?, drawing_sheet?, sheet?}}` | Update paper size (`A5`..`A0`, `USLetter`, `USLegal`, `USLedger`, `ANSI_A`..`ANSI_E`, `User`), orientation, or drawing sheet (`GetPageSettings` + merge + `SetPageSettings`). |
+| `{title_block: {title?, rev?, date?, company?, comments?: [...] or {"1": ...}, comment1..comment9?, sheet?}}` | Update title block metadata (`GetTitleBlockInfo` + merge + `SetTitleBlockInfo`), preserving untouched fields. |
+| `{revert: true}` | Reload the document from disk, discarding unsaved changes (`RevertDocument` in embedded KiCad, or `CloseDocument` + `OpenDocument` headless). Requires the document lock. |
+| `{close: true}` | Close the document in headless KiCad (`CloseDocument`, no-op if already closed). Refused in the person's open GUI KiCad. |
 | `{ipc: {type, message}}` | Any `kicad_ipc` command in the sequence; `"$doc"` and `"$project"` stand for the document and its project. |
 
 A selector matches a row's keys: text takes `*` and `?`, a list is any-of, `near: [x, y, radius]` is a place (a track
@@ -167,7 +248,8 @@ symbol is updated on its own sheet, so one `set` reaches every sheet of a hierar
 (`Agents::tool_kicad_ipc`):
 
 - a write to a document nobody holds takes its lock (`kicad_gate_take`); a document another thread holds is refused as before;
-- a command that finds its document closed opens it and runs again (headless only: never in the person's KiCad);
+- a command that finds its document closed opens it and runs again; `"$doc"` for a document the person's KiCad has not
+  opened opens it there first (`embed::agent_open`), never asking the person;
 - a short or misplaced command name is completed (`GetItems`, `kiapi.board.commands.CreateItems`), and `"$doc"` /
   `"$project"` in a message stand for the open document and its project. Only the name is completed: a misspelt field
   in the message is still KiCad's error.

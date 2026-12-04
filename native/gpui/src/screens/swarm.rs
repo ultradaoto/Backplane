@@ -97,7 +97,10 @@ fn render_side_rows<'a>(cx: &mut Context<Backplane>, light: bool, rows: impl Ite
         let sel = room == open_room;
         // what it wants of the person, in the hub's one line (present/swarm_need.rs), with the buttons that resolve it; else its members at work
         let need = &r["need"];
-        let line = if need.is_object() { string(need, "line") } else { tf("gpui.swarm.row", &[("n", r["members"].as_u64().unwrap_or(0).into()), ("w", r["working"].as_u64().unwrap_or(0).into())]) };
+        let line = if need.is_object() { string(need, "line") } else {
+            // its members at work, then what the one that worked last is doing (the hub's `detail`: present/home.rs `swarm_detail`)
+            let base = tf("gpui.swarm.row", &[("n", r["members"].as_u64().unwrap_or(0).into()), ("w", r["working"].as_u64().unwrap_or(0).into())]); let d = string(r, "detail");
+            if d.trim().is_empty() { base } else { /* i18n-ok: two texts and a dot */ format!("{base} \u{b7} {}", crate::streamer::shown(&d)) } };
         let rid = string(r, "id");
         let btns: Vec<AnyElement> = need_buttons(r).into_iter().enumerate().map(|(i, (label, v))| {
             ctl.push(CtlEntry { id: format!("swarm-need:{name}:{i}"), label: label.clone(), ctl: Ctl::Node("swarm-need".into(), v.clone()) });
@@ -452,10 +455,12 @@ impl Backplane {
             .child(list_el)
             .child(canvas({
                 let (me, reg) = (cx.entity().downgrade(), reg.clone());
-                move |_, _, cx| {
+                move |_, window, cx| {
                     let Some(this) = me.upgrade() else { return };
                     let rows = this.read(cx).active_rows();
                     reg.borrow_mut().resolve_by(|id| rows.iter().position(|e| e["id"].as_str() == Some(id)));
+                    let needs_poll = { let r = this.read(cx); !r.screens.img_poll && r.screens.images.loading() };
+                    if needs_poll { window.refresh(); }
                 }
             }, |_, _, _, _| {}).absolute().size_0())
             .child(canvas({
@@ -529,16 +534,17 @@ impl Backplane {
         let mentions: Vec<String> = arr(&p, "mentions").filter_map(|m| m.as_str().map(str::to_string)).collect();
 
         let mhash = mentions_fingerprint(&mentions, &meta.names);
+        let target = self.screens.attacher.target.as_ref();
         let body_els: Vec<AnyElement> = match p["blocks"].as_array() {
             Some(blocks) if !blocks.is_empty() => {
                 let blocks_rc = self.screens.parsed.get_with(&id, &text, blocks, mhash, |bs| {
                     *bs = highlight_mentions(bs, &mentions, &meta.names);
                 });
-                super::timeline::blocks(cx, &reg, light, &blocks_rc, &id)
+                super::timeline::chat_blocks(cx, &reg, light, &blocks_rc, &id, &self.screens.images, target)
             }
             _ => {
                 let bs = highlight_mentions(&md::plain_fallback(&text), &mentions, &meta.names);
-                super::timeline::blocks(cx, &reg, light, &bs, &id)
+                super::timeline::chat_blocks(cx, &reg, light, &bs, &id, &self.screens.images, target)
             }
         };
 
@@ -571,7 +577,10 @@ impl Backplane {
         if !held.is_empty() {
             head = head.child(div().text_size(crate::scale::tpx(10.)).text_color(c("faint")).child(tf("gpui.swarm.held", &[("why", held.clone().into())])));
         }
-        head = head.child(div().flex_1()).child(copy_btn);
+        // Delete post (msgdel.rs): beside Copy, shown on the post's hover; one press asks, the second sends
+        let room_id = string(&self.data["bot"]["swarm"]["room"], "id");
+        let del = super::msgdel::post_deletable(&room_id, &id, &string(&p, "from")).then(|| crate::ui::delete_tool(cx, light, &self.screens.delete_ask, super::msgdel::Target::Post { room: room_id.clone(), id: id.clone() }, group.clone()));
+        head = head.child(div().flex_1()).child(copy_btn).children(del);
 
         let files: Vec<String> = arr(&p, "files").filter_map(|f| f.as_str().map(str::to_string)).collect();
         let claim = meta.claims.get(&id);
