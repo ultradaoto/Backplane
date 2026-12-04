@@ -1,0 +1,2602 @@
+//! Native Backplane Enterprise integration for Remote VMs (remote hubs):
+//! PKCE browser sign-in or token entry, `<home>/secrets/enterprise.json` atomic
+//! 0600 storage, supervised `backplane cloud connect` tunnel lifecycle,
+//! per-VM vault secret grants, and `Settings -> Machines` rows.
+
+use crate::api::{Caller, Fut, RpcHandler};
+use crate::copy;
+use crate::hub::{now_ms, Hub};
+use crate::net::{pairing::urandom, settings_backup};
+use crate::plat::fs::{rename, DirBuilderExt, OpenOptionsExt};
+use crate::plat::hub::hostname;
+use crate::proc::{tokio_cmd, Kind};
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::io::Write;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::TcpListener;
+use tokio::sync::oneshot;
+use uuid::Uuid;
+
+pub const DEFAULT_URL: &str = "https://enterprise.backplaneworks.com";
+const LOGIN_TIMEOUT: Duration = Duration::from_secs(300);
+const HTTP_TIMEOUT_SECS: &str = "15";
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+struct CredFile {
+    url: String,
+    token: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VmSummary {
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub kind: String,
+    pub state: String,
+    pub tunnel_state: String,
+    pub region: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VaultSecretSummary {
+    pub id: String,
+    pub scope: String,
+    pub name: String,
+    pub description: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VmGrantSummary {
+    pub secret_id: String,
+    pub name: String,
+    pub env_name: String,
+    pub status: String,
+    pub synced_at: Option<String>,
+    pub last_error: Option<String>,
+}
+
+struct PendingLogin {
+    url: String,
+    started_at: u64,
+    cancel_tx: Option<oneshot::Sender<()>>,
+}
+
+struct BridgeProcess {
+    gen: u64,
+    vm_id: String,
+    vm_name: String,
+    peer_listen: String,
+    status: String,
+    last_error: String,
+    stop_tx: Option<oneshot::Sender<()>>,
+}
+
+#[derive(Default)]
+struct State {
+    signed_in: bool,
+    url: String,
+    org: String,
+    email: String,
+    tenant_name: String,
+    role: String,
+    vms: Vec<VmSummary>,
+    vault_secrets: Vec<VaultSecretSummary>,
+    vm_grants: HashMap<String, Vec<VmGrantSummary>>,
+    selected_vm: Option<String>,
+    login: Option<PendingLogin>,
+    bridge: Option<BridgeProcess>,
+    next_bridge_gen: u64,
+    autolink: super::enterprise_autolink::AutolinkState,
+    note: String,
+    err: String,
+}
+
+pub struct Shared {
+    st: Mutex<State>,
+}
+
+impl Default for Shared {
+    fn default() -> Self {
+        Self { st: Mutex::new(State::default()) }
+    }
+}
+
+static SHARED: OnceLock<Arc<Shared>> = OnceLock::new();
+
+pub fn shared() -> Arc<Shared> {
+    SHARED.get_or_init(|| Arc::new(Shared::default())).clone()
+}
+
+impl Shared {
+    pub(crate) fn with_autolink<R>(
+        &self,
+        f: impl FnOnce(&mut super::enterprise_autolink::AutolinkState) -> R,
+    ) -> R {
+        let mut g = self.st.lock().unwrap();
+        f(&mut g.autolink)
+    }
+
+    /// Sanitized JSON published under `hub.info["enterprise"]`.
+    /// Never includes bearer tokens, PKCE verifiers, or secret values.
+    pub fn view(&self) -> Value {
+        let g = self.st.lock().unwrap();
+        let selected_grants = g
+            .selected_vm
+            .as_ref()
+            .and_then(|id| g.vm_grants.get(id))
+            .cloned()
+            .unwrap_or_default();
+        let mut out = json!({
+            "signedIn": g.signed_in,
+            "url": g.url,
+            "org": g.org,
+            "email": g.email,
+            "tenantName": g.tenant_name,
+            "role": g.role,
+            "vms": g.vms,
+            "vaultSecrets": g.vault_secrets,
+            "selectedVm": g.selected_vm,
+            "selectedGrants": selected_grants,
+            "login": g.login.as_ref().map(|l| json!({"url": l.url, "startedAt": l.started_at})),
+            "bridge": g.bridge.as_ref().map(|b| json!({
+                "vmId": b.vm_id,
+                "vmName": b.vm_name,
+                "peerListen": b.peer_listen,
+                "status": b.status,
+                "lastError": b.last_error,
+            })),
+            "note": g.note,
+            "err": g.err,
+        });
+        if let Some(al) = super::enterprise_autolink::view_value(&g.autolink) {
+            out["autolink"] = al;
+        }
+        out
+    }
+
+    pub async fn publish(&self, hub: &Arc<Hub>) {
+        let txt = serde_json::to_string(&self.view()).unwrap_or_else(|_| "{}".into());
+        let _ = hub.set_info("enterprise", &txt).await;
+    }
+}
+
+struct Rpc(Arc<Shared>);
+
+impl RpcHandler for Rpc {
+    fn methods(&self) -> &'static [&'static str] {
+        &["enterprise.view", "enterprise.act"]
+    }
+
+    fn call<'a>(
+        &'a self,
+        hub: &'a Arc<Hub>,
+        _w: &'a Caller,
+        id: &'a Value,
+        method: &'a str,
+        p: &'a Value,
+    ) -> Fut<'a, Vec<Value>> {
+        Box::pin(async move {
+            if method == "enterprise.view" {
+                return vec![json!({"t": "reply", "id": id, "ok": true, "view": self.0.view()})];
+            }
+            let s = |k: &str| p[k].as_str().unwrap_or("").to_string();
+            let res = act(hub, &self.0, &s("action"), &s("value"), &p["fields"]).await;
+            self.0.publish(hub).await;
+            match res {
+                Ok(x) => {
+                    let mut out = json!({"t": "reply", "id": id, "ok": true});
+                    if let (Some(m), Some(extra)) = (out.as_object_mut(), x.as_object()) {
+                        for (k, v) in extra {
+                            m.insert(k.clone(), v.clone());
+                        }
+                    }
+                    vec![out]
+                }
+                Err(e) => vec![json!({"t": "reply", "id": id, "ok": false, "error": e})],
+            }
+        })
+    }
+}
+
+pub fn install(hub: &Arc<Hub>) {
+    install_with(hub, shared());
+}
+
+pub(crate) fn install_with(hub: &Arc<Hub>, sh: Arc<Shared>) {
+    hub.register_rpc(Arc::new(Rpc(sh.clone())));
+    if let Ok(Some((url, _))) = read_credentials(&hub.cfg.home) {
+        {
+            let mut g = sh.st.lock().unwrap();
+            g.signed_in = true;
+            g.url = url;
+        }
+        let h = hub.clone();
+        let s = sh.clone();
+        tokio::spawn(async move {
+            s.publish(&h).await;
+            if !copy::on() {
+                super::enterprise_autolink::ensure_started(&h, &s).await;
+                let _ = refresh_account(&h, &s).await;
+                s.publish(&h).await;
+            }
+        });
+    } else {
+        let h = hub.clone();
+        let s = sh.clone();
+        tokio::spawn(async move { s.publish(&h).await });
+    }
+}
+
+pub fn normalize_enterprise_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let effective = if trimmed.is_empty() { DEFAULT_URL } else { trimmed };
+    if effective.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return Err("Enterprise URL contains whitespace or control characters".into());
+    }
+    if effective.contains('?') || effective.contains('#') {
+        return Err("Enterprise URL must not contain query or fragment parts".into());
+    }
+    let (is_http, rest) = if let Some(r) = effective.strip_prefix("https://") {
+        (false, r)
+    } else if let Some(r) = effective.strip_prefix("http://") {
+        (true, r)
+    } else {
+        return Err("Enterprise URL must start with https:// (or loopback http://)".into());
+    };
+    let host_port = rest.split('/').next().unwrap_or("");
+    if host_port.is_empty() || host_port.contains('@') {
+        return Err("Enterprise URL has an invalid host".into());
+    }
+    let host = if let Some(after) = host_port.strip_prefix('[') {
+        let Some((h, _)) = after.split_once(']') else {
+            return Err("Enterprise URL has malformed IPv6 host".into());
+        };
+        h
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    if host.is_empty() {
+        return Err("Enterprise URL is missing a host".into());
+    }
+    if is_http && !matches!(host.to_ascii_lowercase().as_str(), "127.0.0.1" | "localhost" | "::1") {
+        return Err("http:// Enterprise URLs are allowed only for loopback addresses".into());
+    }
+    Ok(effective.to_string())
+}
+
+fn secret_path(home: &Path) -> PathBuf {
+    home.join("secrets").join("enterprise.json")
+}
+
+pub(crate) fn secret_path_pub(home: &Path) -> PathBuf {
+    secret_path(home)
+}
+
+pub(crate) fn read_credentials_pub(home: &Path) -> Result<Option<(String, String)>, String> {
+    read_credentials(home)
+}
+
+pub(crate) fn redact_text(s: &str) -> String {
+    redact_enterprise_tokens(s)
+}
+
+pub(crate) fn extra_ca_cert_path_pub() -> Option<String> {
+    extra_ca_cert_path()
+}
+
+pub(crate) fn hub_local_url_pub(hub: &Arc<Hub>) -> String {
+    hub_local_url(hub)
+}
+
+pub(crate) fn resolve_cloud_cli_pub() -> CloudCli {
+    resolve_cloud_cli()
+}
+
+/// Returns the sanitized `autolink` status object for `sh` when enabled; `None` otherwise.
+pub(crate) fn autolink_view_with(sh: &Arc<Shared>) -> Option<Value> {
+    let g = sh.st.lock().unwrap();
+    super::enterprise_autolink::view_value(&g.autolink)
+}
+
+/// The sanitized `autolink` status object; `None` where this hub does not link itself.
+pub fn autolink_view() -> Option<Value> {
+    autolink_view_with(&shared())
+}
+
+/// Called by `crate::enterprise::Enterprise` after PKCE or token sign-in so `enterprise_hub`
+/// stays in sync and this desktop links itself.
+pub async fn sync_after_signin(hub: &Arc<Hub>) {
+    sync_after_signin_with(hub, &shared()).await;
+}
+
+pub(crate) async fn sync_after_signin_with(hub: &Arc<Hub>, sh: &Arc<Shared>) {
+    if let Ok(Some((url, _))) = read_credentials(&hub.cfg.home) {
+        {
+            let mut g = sh.st.lock().unwrap();
+            g.signed_in = true;
+            g.url = url;
+            g.err.clear();
+        }
+        sh.publish(hub).await;
+        if !copy::on() && super::enterprise_autolink::enabled_for(sh) {
+            super::enterprise_autolink::ensure_started(hub, sh).await;
+        }
+    }
+}
+
+/// Called by `crate::enterprise::Enterprise` before removing `secrets/enterprise.json` on sign-out.
+pub async fn sync_before_signout(hub: &Arc<Hub>) {
+    sync_before_signout_with(hub, &shared()).await;
+}
+
+pub(crate) async fn sync_before_signout_with(hub: &Arc<Hub>, sh: &Arc<Shared>) {
+    stop_bridge(sh).await;
+    super::enterprise_autolink::unlink_and_stop(hub, sh, false).await;
+    {
+        let mut g = sh.st.lock().unwrap();
+        let cancel_tx = g.login.take().and_then(|mut l| l.cancel_tx.take());
+        if let Some(tx) = cancel_tx {
+            let _ = tx.send(());
+        }
+        g.signed_in = false;
+        g.email.clear();
+        g.tenant_name.clear();
+        g.role.clear();
+        g.vms.clear();
+        g.vault_secrets.clear();
+        g.vm_grants.clear();
+        g.selected_vm = None;
+        g.note.clear();
+        g.err.clear();
+    }
+    sh.publish(hub).await;
+}
+
+pub fn write_credentials(home: &Path, url: &str, token: &str) -> Result<(), String> {
+    let clean_url = normalize_enterprise_url(url)?;
+    let tok = token.trim();
+    if tok.is_empty() || tok.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return Err("Enterprise token is empty or contains invalid characters".into());
+    }
+    let dir = home.join("secrets");
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dir)
+        .map_err(|e| format!("create secrets directory: {e}"))?;
+    let payload = {
+        let mut obj = std::fs::read_to_string(secret_path(home))
+            .ok()
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            .and_then(|v| v.as_object().cloned())
+            .unwrap_or_default();
+        obj.insert("url".into(), Value::String(clean_url));
+        obj.insert("token".into(), Value::String(tok.to_string()));
+        serde_json::to_string_pretty(&Value::Object(obj))
+            .map_err(|e| format!("serialize Enterprise credentials: {e}"))?
+    };
+    let suffix = hex::encode(urandom(8));
+    let tmp = dir.join(format!(".enterprise.json.tmp.{suffix}"));
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)
+            .map_err(|e| format!("create temp Enterprise credential file: {e}"))?;
+        f.write_all(payload.as_bytes())
+            .and_then(|_| f.write_all(b"\n"))
+            .and_then(|_| f.sync_all())
+            .map_err(|e| {
+                let _ = std::fs::remove_file(&tmp);
+                format!("write Enterprise credential file: {e}")
+            })?;
+    }
+    rename(&tmp, secret_path(home)).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("install Enterprise credential file: {e}")
+    })
+}
+
+fn read_credentials(home: &Path) -> Result<Option<(String, String)>, String> {
+    let p = secret_path(home);
+    let raw = match std::fs::read_to_string(&p) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("read Enterprise credentials: {e}")),
+    };
+    let parsed: CredFile = serde_json::from_str(&raw)
+        .map_err(|e| format!("parse Enterprise credentials: {e}"))?;
+    let url = normalize_enterprise_url(&parsed.url)?;
+    let token = parsed.token.trim().to_string();
+    if token.is_empty() || token.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return Err("Enterprise credentials contain an invalid token".into());
+    }
+    Ok(Some((url, token)))
+}
+
+pub fn clear_credentials(home: &Path) -> Result<(), String> {
+    match std::fs::remove_file(secret_path(home)) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("remove Enterprise credentials: {e}")),
+    }
+}
+
+fn check_header_safe(s: &str, what: &str) -> Result<(), String> {
+    if s.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0)) {
+        return Err(format!("{what} contains forbidden newline/null bytes"));
+    }
+    Ok(())
+}
+
+fn curl_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn curl_argv() -> &'static [&'static str] {
+    // `-q` MUST be the very first argument so user `~/.curlrc` (e.g. verbose/trace) is ignored.
+    &["-q", "--globoff", "-sS", "--max-time", HTTP_TIMEOUT_SECS, "-w", "\n%{http_code}", "-K", "-"]
+}
+
+fn curl_exit_error(status: std::process::ExitStatus) -> String {
+    match status.code() {
+        Some(6) => "Enterprise request failed: DNS resolution error".into(),
+        Some(7) => "Enterprise request failed: could not connect to control plane".into(),
+        Some(28) => "Enterprise request failed: request timed out".into(),
+        Some(35 | 51 | 58 | 60) => "Enterprise request failed: TLS certificate verification error".into(),
+        Some(code) => format!("Enterprise request failed (network status {code})"),
+        None => "Enterprise request interrupted by signal".into(),
+    }
+}
+
+fn redact_enterprise_tokens(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(idx) = rest.find("bpe_") {
+        out.push_str(&rest[..idx]);
+        out.push_str("bpe_[redacted]");
+        let after = &rest[idx + 4..];
+        let end = after
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+            .unwrap_or(after.len());
+        rest = &after[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn extra_ca_cert_path() -> Option<String> {
+    ["BP_EXTRA_CA_CERT_FILE", "BP_ENT_CA_CERT"]
+        .into_iter()
+        .find_map(|k| std::env::var(k).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty()))
+}
+
+async fn api_call(
+    method: &str,
+    url: &str,
+    token: Option<&str>,
+    body: Option<&Value>,
+) -> Result<(u16, String), String> {
+    if copy::on() {
+        return Err(copy::refusal("enterprise"));
+    }
+    check_header_safe(url, "url")?;
+    let mut cfg = format!(
+        "url = \"{}\"\nrequest = \"{}\"\n",
+        curl_escape(url),
+        curl_escape(method)
+    );
+    if let Some(ca) = extra_ca_cert_path() {
+        check_header_safe(&ca, "CA cert path")?;
+        cfg.push_str(&format!("cacert = \"{}\"\n", curl_escape(&ca)));
+    }
+    if let Some(tok) = token {
+        check_header_safe(tok, "token")?;
+        cfg.push_str(&format!("header = \"Authorization: Bearer {}\"\n", curl_escape(tok)));
+    }
+    if let Some(b) = body {
+        let json_str = serde_json::to_string(b).map_err(|e| format!("encode request body: {e}"))?;
+        cfg.push_str("header = \"Content-Type: application/json\"\n");
+        cfg.push_str(&format!("data-raw = \"{}\"\n", curl_escape(&json_str)));
+    }
+
+    let mut cmd = tokio_cmd(Kind::Net, "curl");
+    cmd.args(curl_argv())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    let mut child = cmd.spawn().map_err(|e| format!("start curl: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(cfg.as_bytes())
+            .await
+            .map_err(|e| format!("write curl config: {e}"))?;
+    }
+    let out = child
+        .wait_with_output()
+        .await
+        .map_err(|e| format!("wait curl: {e}"))?;
+    if !out.status.success() {
+        return Err(curl_exit_error(out.status));
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let (resp_body, code_str) = text
+        .rsplit_once('\n')
+        .ok_or_else(|| "unexpected curl response format".to_string())?;
+    let status: u16 = code_str
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid HTTP status {code_str:?}"))?;
+    Ok((status, resp_body.to_string()))
+}
+
+fn api_error_msg(status: u16, body: &str) -> String {
+    if let Ok(v) = serde_json::from_str::<Value>(body) {
+        if let Some(m) = v["error"]["message"].as_str().or_else(|| v["message"].as_str()) {
+            let trimmed = m.trim();
+            if !trimmed.is_empty() {
+                return format!("HTTP {status}: {}", redact_enterprise_tokens(trimmed));
+            }
+        }
+    }
+    format!("HTTP {status}")
+}
+
+fn pct_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for &b in s.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn pct_decode(s: &str) -> String {
+    let raw = s.replace('+', " ");
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(h), Some(l)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            ) {
+                out.push(((h << 4) | l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn parse_uuid(s: &str, what: &str) -> Result<String, String> {
+    let u = Uuid::parse_str(s.trim()).map_err(|_| format!("invalid {what}"))?;
+    Ok(u.to_string())
+}
+
+fn hub_local_url(hub: &Arc<Hub>) -> String {
+    let listen = hub.cfg.listen.trim();
+    if let Ok(addr) = listen.parse::<SocketAddr>() {
+        if addr.port() != 0 {
+            return format!("http://127.0.0.1:{}", addr.port());
+        }
+    }
+    if let Some(port) = listen.rsplit(':').next().and_then(|p| p.parse::<u16>().ok()) {
+        if port != 0 {
+            return format!("http://127.0.0.1:{port}");
+        }
+    }
+    "http://127.0.0.1:3797".to_string()
+}
+
+/// The program that holds this hub's cloud tunnels, and how its commands are spelled: Backplane's own `backplane cloud ...`
+/// (native/guard/src/cloud), or, when `BP_ENT_RELAY_BIN` names one (tests, the Enterprise repo's E2E), a standalone relay client with
+/// the names it has always had.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CloudCli {
+    pub bin: String,
+    legacy: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CloudCmd {
+    /// The bridge to a remote hub, with the person's sign-in.
+    Connect,
+    /// This desktop hub's own link; its events are read from stdout, one JSON object per line.
+    Link,
+    Unlink,
+}
+
+impl CloudCli {
+    /// A standalone relay client (`desktop-bridge`, `desktop-link`, `desktop-unlink`).
+    pub(crate) fn legacy(bin: impl Into<String>) -> Self {
+        Self { bin: bin.into(), legacy: true }
+    }
+    /// The words before the flags.
+    pub(crate) fn head(&self, cmd: CloudCmd) -> &'static [&'static str] {
+        match (self.legacy, cmd) {
+            (true, CloudCmd::Connect) => &["desktop-bridge"],
+            (true, CloudCmd::Link) => &["desktop-link"],
+            (true, CloudCmd::Unlink) => &["desktop-unlink"],
+            (false, CloudCmd::Connect) => &["cloud", "connect"],
+            (false, CloudCmd::Link) => &["cloud", "link", "--json"],
+            (false, CloudCmd::Unlink) => &["cloud", "unlink", "--json"],
+        }
+    }
+    /// The flag that names the remote hub's id.
+    pub(crate) fn vm_flag(&self) -> &'static str {
+        if self.legacy { "--vm-id" } else { "--vm" }
+    }
+}
+
+/// `backplane` for a hub at `exe`: beside it (a build tree, an unpacked archive), or at the prefix of a guarded install
+/// (`<prefix>/builds/<tag>/backplane-hub` with the guard at `<prefix>/backplane`, deploy/install.sh.in); else the one on PATH.
+pub(crate) fn backplane_bin_for(exe: Option<&std::path::Path>) -> String {
+    let name = if cfg!(windows) { "backplane.exe" } else { "backplane" };
+    if let Some(dir) = exe.and_then(|e| e.parent()) {
+        let sibling = dir.join(name);
+        if sibling.is_file() {
+            return sibling.to_string_lossy().into_owned();
+        }
+        if dir.parent().and_then(|b| b.file_name()).is_some_and(|n| n == "builds") {
+            if let Some(guard) = dir.parent().and_then(|b| b.parent()).map(|prefix| prefix.join(name)) {
+                if guard.is_file() {
+                    return guard.to_string_lossy().into_owned();
+                }
+            }
+        }
+    }
+    "backplane".to_string()
+}
+
+pub(crate) fn cloud_cli_with(relay_override: Option<&str>, exe: Option<&std::path::Path>) -> CloudCli {
+    match relay_override.map(str::trim).filter(|p| !p.is_empty()) {
+        Some(p) => CloudCli::legacy(p),
+        None => CloudCli { bin: backplane_bin_for(exe), legacy: false },
+    }
+}
+
+fn resolve_cloud_cli() -> CloudCli {
+    cloud_cli_with(std::env::var("BP_ENT_RELAY_BIN").ok().as_deref(), std::env::current_exe().ok().as_deref())
+}
+
+async fn refresh_account_with(url: &str, token: &str, sh: &Arc<Shared>) -> Result<(), String> {
+    let (me_status, me_body) = api_call("GET", &format!("{url}/v1/me"), Some(token), None).await?;
+    if !(200..300).contains(&me_status) {
+        return Err(api_error_msg(me_status, &me_body));
+    }
+    let me: Value = serde_json::from_str(&me_body).map_err(|e| format!("parse /v1/me: {e}"))?;
+    let email = me["email"].as_str().unwrap_or("").to_string();
+    let tenant_name = me["tenantName"].as_str().unwrap_or("").to_string();
+    let role = me["role"].as_str().unwrap_or("").to_string();
+
+    let (vms_status, vms_body) = api_call("GET", &format!("{url}/v1/vms"), Some(token), None).await?;
+    if !(200..300).contains(&vms_status) {
+        return Err(api_error_msg(vms_status, &vms_body));
+    }
+    let vms_val: Value = serde_json::from_str(&vms_body).map_err(|e| format!("parse /v1/vms: {e}"))?;
+    let vms_arr = vms_val
+        .as_array()
+        .or_else(|| vms_val["vms"].as_array())
+        .cloned()
+        .unwrap_or_default();
+    let vms: Vec<VmSummary> = vms_arr
+        .into_iter()
+        .filter_map(|v| {
+            let id = v["id"].as_str()?.to_string();
+            Some(VmSummary {
+                id,
+                name: v["name"].as_str().unwrap_or("Remote VM").to_string(),
+                kind: v["kind"].as_str().unwrap_or("").to_string(),
+                state: v["state"].as_str().unwrap_or("unknown").to_string(),
+                tunnel_state: v["tunnelState"].as_str().unwrap_or("offline").to_string(),
+                region: v["region"].as_str().unwrap_or("").to_string(),
+            })
+        })
+        .collect();
+
+    let selected = {
+        let mut g = sh.st.lock().unwrap();
+        g.signed_in = true;
+        g.url = url.to_string();
+        g.email = email;
+        g.tenant_name = tenant_name;
+        g.role = role;
+        g.vms = vms;
+        g.err.clear();
+        g.selected_vm.clone()
+    };
+
+    if let Some(vm_id) = selected {
+        let _ = refresh_vm_secrets_with(url, token, &vm_id, sh).await;
+    }
+    Ok(())
+}
+
+async fn refresh_account(hub: &Arc<Hub>, sh: &Arc<Shared>) -> Result<(), String> {
+    let Some((url, token)) = read_credentials(&hub.cfg.home)? else {
+        let mut g = sh.st.lock().unwrap();
+        g.signed_in = false;
+        g.email.clear();
+        g.tenant_name.clear();
+        g.role.clear();
+        g.vms.clear();
+        return Ok(());
+    };
+    if let Err(e) = refresh_account_with(&url, &token, sh).await {
+        sh.st.lock().unwrap().err = e.clone();
+        return Err(e);
+    }
+    Ok(())
+}
+
+async fn refresh_vm_secrets_with(
+    url: &str,
+    token: &str,
+    vm_id: &str,
+    sh: &Arc<Shared>,
+) -> Result<(), String> {
+    let (vs_status, vs_body) =
+        api_call("GET", &format!("{url}/v1/vault/secrets"), Some(token), None).await?;
+    if !(200..300).contains(&vs_status) {
+        return Err(api_error_msg(vs_status, &vs_body));
+    }
+    let vs_json: Value =
+        serde_json::from_str(&vs_body).map_err(|e| format!("parse /v1/vault/secrets: {e}"))?;
+    let vault_secrets: Vec<VaultSecretSummary> = vs_json
+        .as_array()
+        .or_else(|| vs_json["secrets"].as_array())
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|v| {
+            let id = v["id"].as_str()?.to_string();
+            Some(VaultSecretSummary {
+                id,
+                scope: v["scope"].as_str().unwrap_or("org").to_string(),
+                name: v["name"].as_str().unwrap_or("").to_string(),
+                description: v["description"].as_str().unwrap_or("").to_string(),
+            })
+        })
+        .collect();
+
+    let (gs_status, gs_body) =
+        api_call("GET", &format!("{url}/v1/vms/{vm_id}/secrets"), Some(token), None).await?;
+    if !(200..300).contains(&gs_status) {
+        return Err(api_error_msg(gs_status, &gs_body));
+    }
+    let gs_json: Value =
+        serde_json::from_str(&gs_body).map_err(|e| format!("parse /v1/vms/{vm_id}/secrets: {e}"))?;
+    let grants: Vec<VmGrantSummary> = gs_json
+        .as_array()
+        .or_else(|| gs_json["grants"].as_array())
+        .or_else(|| gs_json["secrets"].as_array())
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|v| {
+            let secret_id = v["secretId"].as_str().or_else(|| v["id"].as_str())?.to_string();
+            Some(VmGrantSummary {
+                secret_id,
+                name: v["name"].as_str().unwrap_or("").to_string(),
+                env_name: v["envName"].as_str().unwrap_or("").to_string(),
+                status: v["status"].as_str().unwrap_or("pending").to_string(),
+                synced_at: v["syncedAt"]
+                    .as_str()
+                    .or_else(|| v["lastDeliveredAt"].as_str())
+                    .map(str::to_string),
+                last_error: v["lastError"].as_str().map(str::to_string),
+            })
+        })
+        .collect();
+
+    let mut g = sh.st.lock().unwrap();
+    g.vault_secrets = vault_secrets;
+    g.selected_vm = Some(vm_id.to_string());
+    g.vm_grants.insert(vm_id.to_string(), grants);
+    g.err.clear();
+    Ok(())
+}
+
+async fn pick_login_url(url: &str, org: &str, provider: &str, redirect: &str, challenge: &str) -> Result<String, String> {
+    if !org.is_empty() {
+        let (status, body) = api_call(
+            "GET",
+            &format!("{url}/v1/auth/providers?org={}", pct_encode(org)),
+            None,
+            None,
+        )
+        .await?;
+        if !(200..300).contains(&status) {
+            return Err(api_error_msg(status, &body));
+        }
+        let parsed: Value = serde_json::from_str(&body).map_err(|e| format!("parse providers: {e}"))?;
+        let providers = parsed.as_array().cloned().unwrap_or_default();
+        let chosen = if !provider.is_empty() {
+            providers
+                .iter()
+                .find(|p| p["provider"].as_str() == Some(provider))
+                .or_else(|| providers.first())
+        } else {
+            providers.first()
+        };
+        let mut qs = format!(
+            "org={}&desktopRedirect={}&desktopChallenge={}",
+            pct_encode(org),
+            pct_encode(redirect),
+            pct_encode(challenge)
+        );
+        if let Some(idp) = chosen.and_then(|p| p["id"].as_str()).filter(|s| !s.is_empty()) {
+            qs.push_str(&format!("&idpId={}", pct_encode(idp)));
+        } else if !provider.is_empty() {
+            qs.push_str(&format!("&provider={}", pct_encode(provider)));
+        }
+        Ok(format!("{url}/v1/auth/oauth/start?{qs}"))
+    } else {
+        let prov = match provider {
+            "google" => "google",
+            _ => "github",
+        };
+        Ok(format!(
+            "{url}/v1/signup/start?provider={prov}&intent=login&desktopRedirect={}&desktopChallenge={}",
+            pct_encode(redirect),
+            pct_encode(challenge)
+        ))
+    }
+}
+
+async fn finish_pkce_callback(
+    listener: TcpListener,
+    mut cancel_rx: oneshot::Receiver<()>,
+    hub: Arc<Hub>,
+    sh: Arc<Shared>,
+    url: String,
+    org: String,
+    verifier: String,
+) {
+    let accept_res = tokio::select! {
+        _ = &mut cancel_rx => { return; }
+        _ = tokio::time::sleep(LOGIN_TIMEOUT) => {
+            {
+                let mut g = sh.st.lock().unwrap();
+                g.login = None;
+                g.err = "Enterprise sign-in timed out".into();
+            }
+            sh.publish(&hub).await;
+            return;
+        }
+        res = listener.accept() => res,
+    };
+
+    let Ok((mut stream, _)) = accept_res else {
+        {
+            let mut g = sh.st.lock().unwrap();
+            g.login = None;
+            g.err = "Enterprise sign-in callback listener closed".into();
+        }
+        sh.publish(&hub).await;
+        return;
+    };
+
+    let mut req_line = String::new();
+    let mut reader = BufReader::new(&mut stream);
+    let _ = reader.read_line(&mut req_line).await;
+    let target = req_line.split_whitespace().nth(1).unwrap_or("");
+    let query = target.split_once('?').map_or("", |(_, q)| q);
+    let mut code = None;
+    let mut oauth_err = None;
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            match k {
+                "code" => code = Some(pct_decode(v)),
+                "error" | "error_description" => {
+                    if oauth_err.is_none() {
+                        oauth_err = Some(pct_decode(v));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let reply_html = if code.is_some() {
+        "<!doctype html><html><body><h2>Signed in to Backplane Enterprise</h2><p>You may close this tab and return to Backplane.</p></body></html>"
+    } else {
+        "<!doctype html><html><body><h2>Sign-in did not complete</h2><p>Return to Backplane to retry.</p></body></html>"
+    };
+    let status_line = if code.is_some() { "200 OK" } else { "400 Bad Request" };
+    let http_resp = format!(
+        "HTTP/1.1 {status_line}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply_html}",
+        reply_html.len()
+    );
+    let _ = stream.write_all(http_resp.as_bytes()).await;
+    let _ = stream.shutdown().await;
+
+    let Some(auth_code) = code.filter(|c| !c.trim().is_empty()) else {
+        {
+            let mut g = sh.st.lock().unwrap();
+            g.login = None;
+            g.err = oauth_err.unwrap_or_else(|| "Sign-in callback did not receive a code".into());
+        }
+        sh.publish(&hub).await;
+        return;
+    };
+
+    let device_name = hostname();
+    let exchange = json!({
+        "code": auth_code,
+        "codeVerifier": verifier,
+        "deviceName": device_name,
+    });
+    let res = api_call("POST", &format!("{url}/v1/auth/desktop/token"), None, Some(&exchange)).await;
+    match res {
+        Ok((st, body)) if (200..300).contains(&st) => {
+            let parsed: Result<Value, _> = serde_json::from_str(&body);
+            let tok = parsed
+                .ok()
+                .and_then(|v| v["token"].as_str().map(str::to_string))
+                .unwrap_or_default();
+            if tok.is_empty() {
+                {
+                    let mut g = sh.st.lock().unwrap();
+                    g.login = None;
+                    g.err = "Enterprise token exchange returned no token".into();
+                }
+                sh.publish(&hub).await;
+                return;
+            }
+            if let Err(e) = write_credentials(&hub.cfg.home, &url, &tok) {
+                {
+                    let mut g = sh.st.lock().unwrap();
+                    g.login = None;
+                    g.err = e;
+                }
+                sh.publish(&hub).await;
+                return;
+            }
+            {
+                let mut g = sh.st.lock().unwrap();
+                g.login = None;
+                g.org = org;
+                g.note = "Signed in to Backplane Enterprise.".into();
+                g.err.clear();
+            }
+            let _ = refresh_account_with(&url, &tok, &sh).await;
+            let _ = settings_backup::sync(&hub).await;
+            super::enterprise_autolink::ensure_started(&hub, &sh).await;
+            if let Some(ent) = crate::enterprise::get() {
+                ent.notify_external_change().await;
+            }
+        }
+        Ok((st, body)) => {
+            let mut g = sh.st.lock().unwrap();
+            g.login = None;
+            g.err = api_error_msg(st, &body);
+        }
+        Err(e) => {
+            let mut g = sh.st.lock().unwrap();
+            g.login = None;
+            g.err = e;
+        }
+    }
+    sh.publish(&hub).await;
+    hub.push_all(&json!({"t": "enterprise"}));
+}
+
+async fn stop_bridge(sh: &Arc<Shared>) {
+    let stop_tx = {
+        let mut g = sh.st.lock().unwrap();
+        g.bridge.take().and_then(|mut b| b.stop_tx.take())
+    };
+    if let Some(tx) = stop_tx {
+        let _ = tx.send(());
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum EscrowOutcome {
+    Code(String, String),
+    Unavailable,
+    Cancelled,
+}
+
+async fn request_escrow_code(
+    url: &str,
+    token: &str,
+    vm_id: &str,
+    is_still_active: impl Fn() -> bool,
+) -> Result<EscrowOutcome, String> {
+    let base = format!("{url}/v1/vms/{vm_id}/pairing");
+    let (st, body) = api_call("POST", &base, Some(token), None).await?;
+    if st == 404 {
+        return Ok(EscrowOutcome::Unavailable);
+    }
+    if !(200..300).contains(&st) {
+        return Err(api_error_msg(st, &body));
+    }
+    let parsed: Value =
+        serde_json::from_str(&body).map_err(|e| format!("invalid pairing response: {e}"))?;
+    let exchange_id = parsed["id"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Pairing escrow response missing exchange id".to_string())?
+        .to_string();
+
+    let status_url = format!("{base}?id={}", pct_encode(&exchange_id));
+    let poll_every = if cfg!(test) {
+        Duration::from_millis(20)
+    } else {
+        Duration::from_secs(1)
+    };
+    for _ in 0..45 {
+        if !is_still_active() {
+            return Ok(EscrowOutcome::Cancelled);
+        }
+        let (st, body) = api_call("GET", &status_url, Some(token), None).await?;
+        if !(200..300).contains(&st) {
+            return Err(api_error_msg(st, &body));
+        }
+        let v: Value = serde_json::from_str(&body)
+            .map_err(|e| format!("invalid pairing status JSON: {e}"))?;
+        match v["state"].as_str() {
+            Some("code") => {
+                let code = v["code"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "Pairing escrow returned an empty code".to_string())?
+                    .to_string();
+                return Ok(EscrowOutcome::Code(exchange_id, code));
+            }
+            Some("wanted") => tokio::time::sleep(poll_every).await,
+            _ => return Err("Pairing request was interrupted or expired".into()),
+        }
+    }
+    Err("Remote hub did not publish a pairing code in time (ensure bp-vm-pairing.service is running on the VM)".into())
+}
+
+async fn deposit_escrow_check(
+    url: &str,
+    token: &str,
+    vm_id: &str,
+    exchange_id: &str,
+    check: &str,
+) -> Result<(), String> {
+    let check_url = format!("{url}/v1/vms/{vm_id}/pairing/check");
+    let (st, body) = api_call(
+        "PUT",
+        &check_url,
+        Some(token),
+        Some(&json!({"id": exchange_id, "check": check})),
+    )
+    .await?;
+    if !(200..300).contains(&st) {
+        return Err(api_error_msg(st, &body));
+    }
+    Ok(())
+}
+
+fn vm_port_key(vm_id: &str) -> String {
+    format!("enterprise.vm.port.{vm_id}")
+}
+
+fn vm_peer_key(vm_id: &str) -> String {
+    format!("enterprise.vm.peer.{vm_id}")
+}
+
+fn preferred_vm_port(vm_id: &str) -> u16 {
+    if let Ok(u) = Uuid::parse_str(vm_id) {
+        return 41000 + (u.as_u128() % 9000) as u16;
+    }
+    let digest = Sha256::digest(format!("bp-ent-vm-port:{vm_id}").as_bytes());
+    41000 + (u16::from_be_bytes([digest[0], digest[1]]) % 9000)
+}
+
+async fn save_vm_setting(hub: &Arc<Hub>, key: &str, value: &str) {
+    let ev = json!({"$": "SettingSet", "key": key, "value": value, "at": now_ms() / 1000});
+    let _ = hub.commit(&ev).await;
+}
+
+fn set_bridge_pair_state(
+    sh: &Arc<Shared>,
+    bridge_gen: u64,
+    vm_id: &str,
+    bridge_url: &str,
+    status: &str,
+    last_error: Option<String>,
+    note: Option<String>,
+) {
+    let mut g = sh.st.lock().unwrap();
+    let matches = g.bridge.as_ref().is_some_and(|b| {
+        b.gen == bridge_gen && b.vm_id == vm_id && b.peer_listen == bridge_url
+    });
+    if !matches {
+        return;
+    }
+    if let Some(b) = g.bridge.as_mut() {
+        b.status = status.into();
+        if let Some(e) = last_error {
+            b.last_error = redact_enterprise_tokens(&e);
+        }
+    }
+    if let Some(n) = note {
+        g.note = n;
+    }
+}
+
+async fn auto_pair_bridge(
+    hub: Arc<Hub>,
+    sh: Arc<Shared>,
+    bridge_gen: u64,
+    url: String,
+    token: String,
+    vm_id: String,
+    peer_listen: String,
+) {
+    let bridge_url = format!("http://{peer_listen}");
+    let still_active = || {
+        let g = sh.st.lock().unwrap();
+        g.bridge
+            .as_ref()
+            .is_some_and(|b| b.gen == bridge_gen && b.vm_id == vm_id && b.peer_listen == bridge_url)
+    };
+    let Some(peering) = super::start::peering() else {
+        return;
+    };
+
+    let mut bridge_up = false;
+    for _ in 0..120 {
+        if !still_active() {
+            return;
+        }
+        if matches!(
+            api_call("GET", &format!("{bridge_url}/hello"), None, None).await,
+            Ok((200, _))
+        ) {
+            bridge_up = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    if !bridge_up || !still_active() {
+        return;
+    }
+
+    let target_hp = super::machines::hostport(&bridge_url);
+    let saved_peer = hub.setting(&vm_peer_key(&vm_id)).await.unwrap_or_default();
+    if !saved_peer.is_empty()
+        && peering.table.with(|t| {
+            t.live()
+                .iter()
+                .any(|x| x.id == saved_peer && super::machines::hostport(&x.url) == target_hp)
+        })
+    {
+        set_bridge_pair_state(&sh, bridge_gen, &vm_id, &bridge_url, "paired", Some(String::new()), None);
+        sh.publish(&hub).await;
+        return;
+    }
+
+    set_bridge_pair_state(&sh, bridge_gen, &vm_id, &bridge_url, "pairing", Some(String::new()), None);
+    sh.publish(&hub).await;
+
+    let (exchange_id, code) = match request_escrow_code(&url, &token, &vm_id, still_active).await {
+        Ok(EscrowOutcome::Code(id, code)) => (id, code),
+        Ok(EscrowOutcome::Unavailable) => {
+            set_bridge_pair_state(
+                &sh,
+                bridge_gen,
+                &vm_id,
+                &bridge_url,
+                "connected",
+                Some("Automatic pairing unavailable (VM not assigned or server predates pairing)".into()),
+                None,
+            );
+            sh.publish(&hub).await;
+            return;
+        }
+        Ok(EscrowOutcome::Cancelled) => return,
+        Err(e) => {
+            set_bridge_pair_state(&sh, bridge_gen, &vm_id, &bridge_url, "connected", Some(e), None);
+            sh.publish(&hub).await;
+            return;
+        }
+    };
+
+    let pair_res = peering.pair_over_link(&hub, &bridge_url, &code).await;
+    drop(code);
+    let (attempt_id, check_code) = match pair_res {
+        Ok(res) => res,
+        Err(e) => {
+            set_bridge_pair_state(&sh, bridge_gen, &vm_id, &bridge_url, "connected", Some(e), None);
+            sh.publish(&hub).await;
+            return;
+        }
+    };
+
+    if let Err(e) = deposit_escrow_check(&url, &token, &vm_id, &exchange_id, &check_code).await {
+        set_bridge_pair_state(&sh, bridge_gen, &vm_id, &bridge_url, "connected", Some(e), None);
+        sh.publish(&hub).await;
+        return;
+    }
+
+    for _ in 0..120 {
+        if !still_active() {
+            return;
+        }
+        let st = peering.attempt(&attempt_id);
+        match st["state"].as_str() {
+            Some("linked") => {
+                if let Some(peer_id) = peering.table.with(|t| {
+                    t.live()
+                        .iter()
+                        .find(|x| super::machines::hostport(&x.url) == target_hp)
+                        .map(|x| x.id.clone())
+                }) {
+                    save_vm_setting(&hub, &vm_peer_key(&vm_id), &peer_id).await;
+                }
+                let name = st["name"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("remote hub");
+                set_bridge_pair_state(
+                    &sh,
+                    bridge_gen,
+                    &vm_id,
+                    &bridge_url,
+                    "paired",
+                    Some(String::new()),
+                    Some(format!("Paired with {name} over reverse link.")),
+                );
+                sh.publish(&hub).await;
+                return;
+            }
+            Some("refused") | Some("failed") => {
+                let err = st["error"]
+                    .as_str()
+                    .unwrap_or("Remote hub pairing did not complete")
+                    .to_string();
+                set_bridge_pair_state(&sh, bridge_gen, &vm_id, &bridge_url, "connected", Some(err), None);
+                sh.publish(&hub).await;
+                return;
+            }
+            _ => tokio::time::sleep(Duration::from_millis(500)).await,
+        }
+    }
+    set_bridge_pair_state(
+        &sh,
+        bridge_gen,
+        &vm_id,
+        &bridge_url,
+        "connected",
+        Some("Timed out waiting for remote hub pairing approval".into()),
+        None,
+    );
+    sh.publish(&hub).await;
+}
+
+async fn allocate_peer_listen_for_vm(hub: &Arc<Hub>, vm_id: &str) -> Result<String, String> {
+    let saved_port = hub
+        .setting(&vm_port_key(vm_id))
+        .await
+        .and_then(|s| s.trim().parse::<u16>().ok())
+        .filter(|&p| p >= 1024);
+    let has_saved_peer = hub
+        .setting(&vm_peer_key(vm_id))
+        .await
+        .is_some_and(|s| !s.trim().is_empty());
+
+    if let Some(port) = saved_port {
+        let addr = format!("127.0.0.1:{port}");
+        match TcpListener::bind(&addr).await {
+            Ok(l) => {
+                return Ok(l.local_addr().map(|a| a.to_string()).unwrap_or(addr));
+            }
+            Err(e) if has_saved_peer => {
+                return Err(format!(
+                    "Local bridge port {addr} for this VM is in use ({e}); free it before reconnecting"
+                ));
+            }
+            Err(_) => {}
+        }
+    }
+
+    let pref = preferred_vm_port(vm_id);
+    let pref_addr = format!("127.0.0.1:{pref}");
+    let pref_url = format!("http://{pref_addr}");
+    let pref_taken_by_peer = super::start::peering().is_some_and(|p| {
+        let hp = super::machines::hostport(&pref_url);
+        p.table
+            .with(|t| t.live().iter().any(|x| super::machines::hostport(&x.url) == hp))
+    });
+    let chosen = if !pref_taken_by_peer {
+        if let Ok(l) = TcpListener::bind(&pref_addr).await {
+            l.local_addr().map(|a| a.to_string()).unwrap_or(pref_addr)
+        } else {
+            let l = TcpListener::bind("127.0.0.1:0")
+                .await
+                .map_err(|e| format!("allocate local bridge port: {e}"))?;
+            let addr = l.local_addr().map_err(|e| format!("read bridge port: {e}"))?;
+            addr.to_string()
+        }
+    } else {
+        let l = TcpListener::bind("127.0.0.1:0")
+            .await
+            .map_err(|e| format!("allocate local bridge port: {e}"))?;
+        let addr = l.local_addr().map_err(|e| format!("read bridge port: {e}"))?;
+        addr.to_string()
+    };
+    if let Some((_, p)) = chosen.rsplit_once(':') {
+        save_vm_setting(hub, &vm_port_key(vm_id), p).await;
+    }
+    Ok(chosen)
+}
+
+pub async fn act(
+    hub: &Arc<Hub>,
+    sh: &Arc<Shared>,
+    action: &str,
+    value: &str,
+    fields: &Value,
+) -> Result<Value, String> {
+    match action {
+        "enterprise-login" => {
+            if copy::on() {
+                return Err(copy::refusal("enterprise"));
+            }
+            let url = normalize_enterprise_url(fields["ent_url"].as_str().unwrap_or(""))?;
+            let org = fields["ent_org"].as_str().unwrap_or("").trim().to_string();
+            let verifier = URL_SAFE_NO_PAD.encode(urandom(32));
+            let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+            let listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .map_err(|e| format!("bind sign-in callback listener: {e}"))?;
+            let port = listener
+                .local_addr()
+                .map_err(|e| format!("read callback port: {e}"))?
+                .port();
+            let redirect = format!("http://127.0.0.1:{port}/callback");
+            let start_url = pick_login_url(&url, &org, value.trim(), &redirect, &challenge).await?;
+
+            // Cancel any in-flight login attempt before starting a new one.
+            let prev_cancel = sh
+                .st
+                .lock()
+                .unwrap()
+                .login
+                .take()
+                .and_then(|mut l| l.cancel_tx.take());
+            if let Some(tx) = prev_cancel {
+                let _ = tx.send(());
+            }
+
+            let (cancel_tx, cancel_rx) = oneshot::channel();
+            {
+                let mut g = sh.st.lock().unwrap();
+                g.url = url.clone();
+                g.org = org.clone();
+                g.err.clear();
+                g.login = Some(PendingLogin {
+                    url: start_url.clone(),
+                    started_at: now_ms(),
+                    cancel_tx: Some(cancel_tx),
+                });
+            }
+            let h = hub.clone();
+            let s = sh.clone();
+            tokio::spawn(async move {
+                finish_pkce_callback(listener, cancel_rx, h, s, url, org, verifier).await;
+            });
+            Ok(json!({"url": start_url}))
+        }
+        "enterprise-login-cancel" => {
+            let cancel_tx = sh
+                .st
+                .lock()
+                .unwrap()
+                .login
+                .take()
+                .and_then(|mut l| l.cancel_tx.take());
+            if let Some(tx) = cancel_tx {
+                let _ = tx.send(());
+            }
+            sh.st.lock().unwrap().err.clear();
+            Ok(json!({}))
+        }
+        "enterprise-token" => {
+            if copy::on() {
+                return Err(copy::refusal("enterprise"));
+            }
+            let url = normalize_enterprise_url(fields["ent_url"].as_str().unwrap_or(""))?;
+            let tok = fields["ent_token"].as_str().unwrap_or("").trim();
+            if tok.is_empty() || !tok.starts_with("bpe_") || tok.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+                let msg = "Enter a valid Backplane Enterprise API token (bpe_...)".to_string();
+                sh.st.lock().unwrap().err = msg.clone();
+                return Err(msg);
+            }
+            refresh_account_with(&url, tok, sh).await.map_err(|e| {
+                sh.st.lock().unwrap().err = e.clone();
+                e
+            })?;
+            write_credentials(&hub.cfg.home, &url, tok)?;
+            sh.st.lock().unwrap().note = "Connected to Backplane Enterprise.".into();
+            let _ = settings_backup::sync(hub).await;
+            super::enterprise_autolink::ensure_started(hub, sh).await;
+            if let Some(ent) = crate::enterprise::get() {
+                ent.notify_external_change().await;
+            }
+            hub.push_all(&json!({"t": "enterprise"}));
+            Ok(json!({}))
+        }
+        "enterprise-refresh" => {
+            if copy::on() {
+                return Err(copy::refusal("enterprise"));
+            }
+            refresh_account(hub, sh).await?;
+            Ok(json!({}))
+        }
+        "enterprise-logout" => {
+            stop_bridge(sh).await;
+            super::enterprise_autolink::unlink_and_stop(hub, sh, false).await;
+            if let Ok(Some((url, token))) = read_credentials(&hub.cfg.home) {
+                if !copy::on() {
+                    let _ = api_call("POST", &format!("{url}/v1/auth/logout"), Some(&token), None).await;
+                }
+            }
+            clear_credentials(&hub.cfg.home)?;
+            {
+                let mut g = sh.st.lock().unwrap();
+                let cancel_tx = g.login.take().and_then(|mut l| l.cancel_tx.take());
+                if let Some(tx) = cancel_tx {
+                    let _ = tx.send(());
+                }
+                g.signed_in = false;
+                g.email.clear();
+                g.tenant_name.clear();
+                g.role.clear();
+                g.vms.clear();
+                g.vault_secrets.clear();
+                g.vm_grants.clear();
+                g.selected_vm = None;
+                g.note.clear();
+                g.err.clear();
+            }
+            if let Some(ent) = crate::enterprise::get() {
+                ent.notify_external_change().await;
+            }
+            hub.push_all(&json!({"t": "enterprise"}));
+            Ok(json!({}))
+        }
+        "enterprise-vm-connect" => {
+            if copy::on() {
+                return Err(copy::refusal("enterprise"));
+            }
+            let vm_id = parse_uuid(value, "VM id")?;
+            let (url, token) = read_credentials(&hub.cfg.home)?
+                .ok_or_else(|| "Sign in to Backplane Enterprise first".to_string())?;
+            let _ = api_call(
+                "POST",
+                &format!("{url}/v1/vms/{vm_id}/wake"),
+                Some(&token),
+                None,
+            )
+            .await;
+            let _ = refresh_account_with(&url, &token, sh).await;
+            stop_bridge(sh).await;
+
+            let peer_listen = allocate_peer_listen_for_vm(hub, &vm_id).await?;
+            let local_hub = hub_local_url(hub);
+            let cli = resolve_cloud_cli();
+            let relay_bin = cli.bin.clone();
+            let token_file = secret_path(&hub.cfg.home);
+
+            let mut cmd = tokio_cmd(Kind::Net, &relay_bin);
+            cmd.args(cli.head(CloudCmd::Connect));
+            cmd.args([
+                "--api-url",
+                &url,
+                cli.vm_flag(),
+                &vm_id,
+                "--token-file",
+                &token_file.to_string_lossy(),
+                "--local-hub",
+                &local_hub,
+                "--peer-listen",
+                &peer_listen,
+            ]);
+            if let Ok(ca) = std::env::var("BP_ENT_CA_CERT") {
+                if !ca.trim().is_empty() {
+                    cmd.args(["--ca-cert", ca.trim()]);
+                }
+            }
+            cmd.stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+
+            let mut child = cmd
+                .spawn()
+                .map_err(|e| format!("start remote hub bridge ({relay_bin}): {e}"))?;
+
+            let vm_name = {
+                let g = sh.st.lock().unwrap();
+                g.vms
+                    .iter()
+                    .find(|v| v.id == vm_id)
+                    .map(|v| v.name.clone())
+                    .unwrap_or_else(|| "Remote VM".into())
+            };
+            let (stop_tx, mut stop_rx) = oneshot::channel();
+            let bridge_gen = {
+                let mut g = sh.st.lock().unwrap();
+                g.next_bridge_gen += 1;
+                let bg = g.next_bridge_gen;
+                g.bridge = Some(BridgeProcess {
+                    gen: bg,
+                    vm_id: vm_id.clone(),
+                    vm_name,
+                    peer_listen: format!("http://{peer_listen}"),
+                    status: "connected".into(),
+                    last_error: String::new(),
+                    stop_tx: Some(stop_tx),
+                });
+                g.err.clear();
+                bg
+            };
+
+            let h = hub.clone();
+            let s = sh.clone();
+            let vm_id_owned = vm_id.clone();
+            tokio::spawn(async move {
+                tokio::select! {
+                    _ = &mut stop_rx => {
+                        let _ = child.kill().await;
+                        let _ = child.wait().await;
+                    }
+                    res = child.wait() => {
+                        let msg = match res {
+                            Ok(st) if st.success() => String::new(),
+                            Ok(st) => match st.code() {
+                                Some(code) => format!("Remote hub bridge exited (code {code})"),
+                                None => "Remote hub bridge stopped by signal".into(),
+                            },
+                            Err(_) => "Remote hub bridge failed to wait for exit".into(),
+                        };
+                        {
+                            let mut g = s.st.lock().unwrap();
+                            if g.bridge
+                                .as_ref()
+                                .is_some_and(|b| b.gen == bridge_gen && b.vm_id == vm_id_owned)
+                            {
+                                g.bridge = None;
+                                if !msg.is_empty() {
+                                    g.err = msg;
+                                }
+                            }
+                        }
+                        s.publish(&h).await;
+                    }
+                }
+            });
+
+            tokio::spawn(auto_pair_bridge(
+                hub.clone(),
+                sh.clone(),
+                bridge_gen,
+                url,
+                token,
+                vm_id.clone(),
+                peer_listen.clone(),
+            ));
+
+            Ok(json!({"peerListen": format!("http://{peer_listen}"), "vmId": vm_id}))
+        }
+        "enterprise-vm-disconnect" => {
+            stop_bridge(sh).await;
+            Ok(json!({}))
+        }
+        "enterprise-vm-stop" => {
+            if copy::on() {
+                return Err(copy::refusal("enterprise"));
+            }
+            let vm_id = parse_uuid(value, "VM id")?;
+            let (url, token) = read_credentials(&hub.cfg.home)?
+                .ok_or_else(|| "Sign in to Backplane Enterprise first".to_string())?;
+            let attached = sh
+                .st
+                .lock()
+                .unwrap()
+                .bridge
+                .as_ref()
+                .is_some_and(|b| b.vm_id == vm_id);
+            if attached {
+                stop_bridge(sh).await;
+            }
+            let (st, body) = api_call(
+                "POST",
+                &format!("{url}/v1/vms/{vm_id}/stop"),
+                Some(&token),
+                None,
+            )
+            .await?;
+            if !(200..300).contains(&st) {
+                let msg = api_error_msg(st, &body);
+                sh.st.lock().unwrap().err = msg.clone();
+                return Err(msg);
+            }
+            let _ = refresh_account_with(&url, &token, sh).await;
+            Ok(json!({}))
+        }
+        "enterprise-vm-secrets" => {
+            if copy::on() {
+                return Err(copy::refusal("enterprise"));
+            }
+            let vm_id = parse_uuid(value, "VM id")?;
+            let (url, token) = read_credentials(&hub.cfg.home)?
+                .ok_or_else(|| "Sign in to Backplane Enterprise first".to_string())?;
+            refresh_vm_secrets_with(&url, &token, &vm_id, sh).await.map_err(|e| {
+                sh.st.lock().unwrap().err = e.clone();
+                e
+            })?;
+            Ok(json!({}))
+        }
+        "enterprise-vm-secret-grant" | "enterprise-vm-secret-revoke" => {
+            if copy::on() {
+                return Err(copy::refusal("enterprise"));
+            }
+            let (raw_vm, raw_secret) = value
+                .split_once(':')
+                .ok_or_else(|| "expected <vmId>:<secretId>".to_string())?;
+            let vm_id = parse_uuid(raw_vm, "VM id")?;
+            let secret_id = parse_uuid(raw_secret, "secret id")?;
+            let (url, token) = read_credentials(&hub.cfg.home)?
+                .ok_or_else(|| "Sign in to Backplane Enterprise first".to_string())?;
+            let method = if action == "enterprise-vm-secret-grant" {
+                "PUT"
+            } else {
+                "DELETE"
+            };
+            let (st, body) = api_call(
+                method,
+                &format!("{url}/v1/vms/{vm_id}/secrets/{secret_id}"),
+                Some(&token),
+                None,
+            )
+            .await?;
+            if !(200..300).contains(&st) {
+                let msg = api_error_msg(st, &body);
+                sh.st.lock().unwrap().err = msg.clone();
+                return Err(msg);
+            }
+            refresh_vm_secrets_with(&url, &token, &vm_id, sh).await?;
+            Ok(json!({}))
+        }
+        "enterprise-autolink-reconnect" if super::enterprise_autolink::enabled_for(sh) => {
+            super::enterprise_autolink::reconnect(hub, sh).await?;
+            Ok(json!({}))
+        }
+        "enterprise-autolink-unlink" if super::enterprise_autolink::enabled_for(sh) => {
+            if copy::on() {
+                return Err(copy::refusal("enterprise"));
+            }
+            if read_credentials(&hub.cfg.home)?.is_none() {
+                return Err("Sign in to Backplane Enterprise first.".into());
+            }
+            super::enterprise_autolink::unlink_and_stop(hub, sh, true).await;
+            Ok(json!({}))
+        }
+        _ => Err(format!("unknown Enterprise action {action:?}")),
+    }
+}
+
+fn btn(label: &str, action: &str, value: &str, on: bool) -> Value {
+    json!({"label": label, "action": action, "value": value, "on": on})
+}
+
+fn row(label: &str, note: &str, buttons: Vec<Value>) -> Value {
+    json!({"label": label, "note": note, "buttons": buttons})
+}
+
+fn field(name: &str, hint: &str, secret: bool, value: &str) -> Value {
+    json!({"name": name, "hint": hint, "secret": secret, "value": value})
+}
+
+pub fn view_of(info: &Value) -> Value {
+    info["enterprise"]
+        .as_str()
+        .and_then(|s| serde_json::from_str(s).ok())
+        .unwrap_or(Value::Null)
+}
+
+/// Whether an Enterprise browser sign-in is in flight: phones poll `machines.page`
+/// every 2 s while `busy` is true so sign-in completion refreshes live.
+pub fn busy(info: &Value) -> bool {
+    let v = view_of(info);
+    v["signedIn"] != true
+        && v["login"]["url"]
+            .as_str()
+            .is_some_and(|u| !u.trim().is_empty())
+}
+
+/// Pure settings rows for `Settings -> Machines` (and phone `machines.page`).
+/// Always emits `"Backplane Enterprise"` when signed out or signed in, uses zero
+/// `"Boat"` copy, and never includes secret values or tokens.
+pub fn rows(info: &Value, draft: &dyn Fn(&str) -> String) -> Vec<Value> {
+    let v = view_of(info);
+    let mut r = Vec::new();
+    let ent_url = {
+        let d = draft("ent_url");
+        if !d.trim().is_empty() {
+            d
+        } else {
+            v["url"].as_str().filter(|s| !s.is_empty()).unwrap_or(DEFAULT_URL).to_string()
+        }
+    };
+    let ent_org = {
+        let d = draft("ent_org");
+        if !d.trim().is_empty() {
+            d
+        } else {
+            v["org"].as_str().unwrap_or("").to_string()
+        }
+    };
+
+    if v["signedIn"] != true {
+        if let Some(login_url) = v["login"]["url"].as_str().filter(|s| !s.is_empty()) {
+            r.push(row(
+                "Backplane Enterprise",
+                "Finish signing in using your browser. Your credential will save automatically.",
+                vec![
+                    btn("Open sign-in page", "open-url", login_url, true),
+                    btn("Cancel", "enterprise-login-cancel", "", false),
+                ],
+            ));
+        } else {
+            let sign_in_row = row(
+                "Backplane Enterprise",
+                "For teams: sign in to use the Cloud VMs your organization runs, with no Tailscale and no open ports. Organization SSO, another server and API tokens are under Advanced.",
+                vec![
+                    btn("Sign in with GitHub", "enterprise-login", "github", false),
+                    btn("Sign in with Google", "enterprise-login", "google", false),
+                ],
+            );
+            r.push(sign_in_row);
+            // rarely needed: an organization's own sign-in, another server, a pasted token
+            let mut more = row(
+                "Backplane Enterprise: organization sign-in",
+                "Your organization's slug for SSO, the server's address when it is not Backplane's, or an API token.",
+                vec![
+                    btn("Sign in with Org SSO", "enterprise-login", "sso", false),
+                    btn("Save API token", "enterprise-token", "", false),
+                ],
+            );
+            more["fields"] = json!([
+                field("ent_url", DEFAULT_URL, false, &ent_url),
+                field("ent_org", "Organization slug (for Enterprise SSO)", false, &ent_org),
+                field("ent_token", "Or paste API token (bpe_...)", true, ""),
+            ]);
+            more["adv"] = json!(true);
+            r.push(more);
+        }
+        if let Some(err) = v["err"].as_str().filter(|s| !s.is_empty()) {
+            let mut warn_row = row("Enterprise sign-in error", err, vec![]);
+            warn_row["tone"] = json!("bad");
+            r.push(warn_row);
+        }
+        return r;
+    }
+
+    let who = [
+        v["tenantName"].as_str().unwrap_or("").trim(),
+        v["email"].as_str().unwrap_or("").trim(),
+        v["role"].as_str().unwrap_or("").trim(),
+    ]
+    .into_iter()
+    .filter(|s| !s.is_empty())
+    .collect::<Vec<_>>()
+    .join(" · ");
+    let base_note = if who.is_empty() {
+        format!("Connected to {}", v["url"].as_str().unwrap_or(DEFAULT_URL))
+    } else {
+        format!("{who} · {}", v["url"].as_str().unwrap_or(DEFAULT_URL))
+    };
+    let account_note = match v["note"].as_str().filter(|s| !s.is_empty()) {
+        Some(n) => format!("{base_note}\n{n}"),
+        None => base_note,
+    };
+    r.push(row(
+        "Backplane Enterprise",
+        &account_note,
+        vec![
+            btn("Refresh", "enterprise-refresh", "", false),
+            btn("Sign out", "enterprise-logout", "", false),
+        ],
+    ));
+
+    if let Some(err) = v["err"].as_str().filter(|s| !s.is_empty()) {
+        let mut warn_row = row("Backplane Enterprise error", err, vec![]);
+        warn_row["tone"] = json!("warn");
+        r.push(warn_row);
+    }
+
+    // This desktop's own link. A server that does not offer it draws no row: there is nothing for the person to do about it.
+    let autolink_id = if let Some(al) = v.get("autolink").filter(|x| x.is_object() && x["state"] != "disabled_on_server") {
+        let st = al["state"].as_str().unwrap_or("idle");
+        let name = al["machineName"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("This computer");
+        let reason = al["reason"].as_str().unwrap_or("").trim();
+        let mut parts = vec![name.to_string()];
+        let status_word = match st {
+            "connected" => "linked",
+            "linking" => "linking…",
+            "reconnecting" => "reconnecting…",
+            "unlinked" => "unlinked",
+            "unlinked_by_admin" => "unlinked by your admin",
+            "auth_expired" => "sign-in expired",
+            "error" | "conflict" | "no_relay_url" => "could not link",
+            _ => "starting…",
+        };
+        parts.push(status_word.to_string());
+        // the reason explains a fault; a link that is up, coming up or switched off by the person needs none
+        if !reason.is_empty() && !matches!(st, "connected" | "linking" | "unlinked" | "unlinked_by_admin" | "idle") {
+            parts.push(reason.to_string());
+        }
+        let buttons = match st {
+            "connected" | "linking" => vec![btn("Unlink", "enterprise-autolink-unlink", "", false)],
+            "reconnecting" => vec![
+                btn("Reconnect", "enterprise-autolink-reconnect", "", true),
+                btn("Unlink", "enterprise-autolink-unlink", "", false),
+            ],
+            "unlinked" => vec![btn("Link", "enterprise-autolink-reconnect", "", true)],
+            "error" | "conflict" | "no_relay_url" | "idle" => {
+                vec![btn("Reconnect", "enterprise-autolink-reconnect", "", true)]
+            }
+            _ => Vec::new(),
+        };
+        let mut al_row = row("This computer on Backplane Enterprise", &parts.join(" · "), buttons);
+        if matches!(st, "auth_expired" | "unlinked_by_admin" | "error" | "conflict" | "no_relay_url") {
+            al_row["tone"] = json!("warn");
+        }
+        r.push(al_row);
+        al["machineId"].as_str().unwrap_or("")
+    } else {
+        ""
+    };
+
+    let bridge_vm = v["bridge"]["vmId"].as_str().unwrap_or("");
+    let bridge_listen = v["bridge"]["peerListen"].as_str().unwrap_or("");
+    let bridge_status = v["bridge"]["status"].as_str().unwrap_or("");
+    let bridge_err = v["bridge"]["lastError"].as_str().unwrap_or("");
+    let selected_vm = v["selectedVm"].as_str().unwrap_or("");
+    let vms = v["vms"].as_array().cloned().unwrap_or_default();
+    let visible_vms: Vec<&Value> = vms
+        .iter()
+        .filter(|vm| {
+            let id = vm["id"].as_str().unwrap_or("");
+            autolink_id.is_empty() || id != autolink_id
+        })
+        .collect();
+
+    if visible_vms.is_empty() {
+        r.push(row(
+            "Cloud VMs",
+            "Your organization has no Cloud VM yet. Create one in the Backplane Enterprise portal.",
+            vec![btn("Open Enterprise portal", "open-url", v["url"].as_str().unwrap_or(DEFAULT_URL), false)],
+        ));
+        return r;
+    }
+
+    for vm in visible_vms {
+        let id = vm["id"].as_str().unwrap_or("");
+        let is_desktop = vm["kind"].as_str() == Some("desktop");
+        let name = vm["name"]
+            .as_str()
+            .unwrap_or(if is_desktop { "Computer" } else { "Cloud VM" });
+        let state = vm["state"].as_str().unwrap_or("unknown");
+        let tunnel = vm["tunnelState"].as_str().unwrap_or("offline");
+        let region = vm["region"].as_str().unwrap_or("");
+        let is_connected = !id.is_empty() && id == bridge_vm;
+        // in plain words: how it is, then whether this computer uses it; the relay, the bridge's port and the reverse link are not the person's to read
+        let how = match (state, tunnel) {
+            ("running", "offline") | ("running", "") => "Running, not reachable right now".to_string(),
+            ("running", _) => "Running".to_string(),
+            (s, _) => { let mut c = s.chars(); c.next().map_or(String::new(), |f| f.to_uppercase().collect::<String>() + c.as_str()) }
+        };
+        let mut parts = vec![how];
+        if !region.is_empty() {
+            parts.push(region.to_string());
+        }
+        if is_connected {
+            parts.push(match bridge_status {
+                "paired" => "Connected and paired with this computer: it is in Your machines above".to_string(),
+                "pairing" => "Connecting: pairing with this computer…".to_string(),
+                _ => "Connected".to_string(),
+            });
+            if !bridge_err.is_empty() {
+                parts.push(bridge_err.to_string());
+            }
+        } else {
+            parts.push("Connect pairs it with this computer".to_string());
+        }
+        let _ = bridge_listen;
+        let mut buttons = if is_connected {
+            vec![btn("Disconnect", "enterprise-vm-disconnect", id, true)]
+        } else {
+            vec![btn("Connect", "enterprise-vm-connect", id, true)]
+        };
+        if !is_desktop && state == "running" {
+            buttons.push(btn("Stop VM", "enterprise-vm-stop", id, false));
+        }
+        if !is_desktop {
+            buttons.push(btn("Secrets", "enterprise-vm-secrets", id, selected_vm == id));
+        }
+        let row_label = if is_desktop {
+            format!("Computer: {name}")
+        } else {
+            format!("Cloud VM: {name}")
+        };
+        r.push(row(&row_label, &parts.join(" · "), buttons));
+    }
+
+    if !selected_vm.is_empty() {
+        let grants = v["selectedGrants"].as_array().cloned().unwrap_or_default();
+        let vault_secrets = v["vaultSecrets"].as_array().cloned().unwrap_or_default();
+        let selected_running = vms
+            .iter()
+            .find(|vm| vm["id"].as_str() == Some(selected_vm))
+            .is_some_and(|vm| vm["state"].as_str() == Some("running"));
+        for g in &grants {
+            let sid = g["secretId"].as_str().unwrap_or("");
+            let sname = g["name"].as_str().unwrap_or("Secret");
+            let env_name = g["envName"].as_str().unwrap_or("");
+            let st = g["status"].as_str().unwrap_or("pending");
+            let synced_at = g["syncedAt"]
+                .as_str()
+                .or_else(|| g["lastDeliveredAt"].as_str())
+                .filter(|s| !s.is_empty());
+            let mut parts = Vec::new();
+            if !env_name.is_empty() {
+                parts.push(format!("env {env_name}"));
+            }
+            parts.push(format!("Status: {st}"));
+            if let Some(e) = g["lastError"].as_str().filter(|s| !s.is_empty()) {
+                parts.push(e.to_string());
+            } else if let Some(ts) = synced_at {
+                parts.push(format!("synced {ts}"));
+            } else if !selected_running && st == "pending" {
+                parts.push("VM is stopped — arrives when it next runs".to_string());
+            }
+            let note = parts.join(" · ");
+            r.push(row(
+                &format!("VM secret: {sname}"),
+                &note,
+                vec![btn("Take back", "enterprise-vm-secret-revoke", &format!("{selected_vm}:{sid}"), false)],
+            ));
+        }
+        for vs in &vault_secrets {
+            let sid = vs["id"].as_str().unwrap_or("");
+            if grants.iter().any(|g| g["secretId"].as_str() == Some(sid)) {
+                continue;
+            }
+            let sname = vs["name"].as_str().unwrap_or("Secret");
+            let scope = vs["scope"].as_str().unwrap_or("org");
+            let desc = vs["description"].as_str().unwrap_or("");
+            let note = if desc.is_empty() {
+                format!("{scope} vault secret · not handed to this VM")
+            } else {
+                format!("{scope} vault secret · {desc}")
+            };
+            r.push(row(
+                &format!("Vault secret: {sname}"),
+                &note,
+                vec![btn("Give to VM", "enterprise-vm-secret-grant", &format!("{selected_vm}:{sid}"), true)],
+            ));
+        }
+    }
+
+    r
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::plat::fs::PermissionsExt;
+    use tokio::io::AsyncReadExt;
+
+    struct NullPresenter;
+    impl crate::presenter::Presenter for NullPresenter {
+        fn name(&self) -> &'static str { "null" }
+        fn wants_log(&self) -> bool { false }
+        fn fold<'a>(&'a self, _f: &'a Value) -> crate::presenter::Fut<'a, ()> { Box::pin(async { Ok(()) }) }
+        fn view<'a>(&'a self, _p: &'a Value) -> crate::presenter::Fut<'a, Value> {
+            Box::pin(async { Ok(json!({"remoteReady": true, "shown": {}, "session": {}, "cmds": []})) })
+        }
+        fn ping(&self) -> crate::presenter::Fut<'_, ()> { Box::pin(async { Ok(()) }) }
+    }
+
+    fn rand_uuid() -> String {
+        let bytes: [u8; 16] = urandom(16).try_into().expect("16 random bytes");
+        Uuid::from_bytes(bytes).to_string()
+    }
+
+    async fn test_hub(label: &str) -> crate::hub::TestHub {
+        let tmp = crate::plat::tmp::dir(&format!("bp-ent-{label}"));
+        let cfg = crate::hub::Cfg {
+            home: tmp.path().to_path_buf(),
+            version: "0.16.0-test".into(),
+            commit: "test".into(),
+            listen: "127.0.0.1:3797".into(),
+            os: "linux".into(),
+            arch: "x64".into(),
+        };
+        let hub = Hub::start(cfg, Arc::new(NullPresenter))
+            .await
+            .expect("start test hub");
+        crate::hub::TestHub::new(hub, tmp)
+    }
+
+    async fn spawn_mock_enterprise(
+        routes: Arc<Mutex<Vec<(String, String, u16, Value)>>>,
+    ) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let routes = routes.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 16384];
+                    let Ok(n) = sock.read(&mut buf).await else { return };
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first = req.lines().next().unwrap_or("");
+                    let mut parts = first.split_whitespace();
+                    let method = parts.next().unwrap_or("").to_string();
+                    let raw_target = parts.next().unwrap_or("").to_string();
+                    let path = raw_target.split('?').next().unwrap_or("").to_string();
+                    let (_, body_part) = req.split_once("\r\n\r\n").unwrap_or(("", ""));
+                    let reply = {
+                        let mut reply = (404u16, json!({"error": {"message": "not found"}}));
+                        let mut guard = routes.lock().unwrap();
+                        if let Some(pos) = guard.iter().position(|(m, p, _, _)| m == &method && (p == &raw_target || p == &path)) {
+                            let (_, _, code, mut val) = guard.remove(pos);
+                            if let Some(obj) = val.as_object_mut() {
+                                if obj.remove("__echoBody").is_some() {
+                                    if let Ok(parsed) = serde_json::from_str::<Value>(body_part.trim()) {
+                                        obj.insert("receivedBody".into(), parsed);
+                                    }
+                                }
+                            }
+                            reply = (code, val);
+                        } else if let Some((_, _, code, val)) = guard
+                            .iter()
+                            .find(|(m, p, _, _)| m == &format!("*{method}") && p == &path)
+                            .cloned()
+                        {
+                            reply = (code, val);
+                        }
+                        reply
+                    };
+                    let body = serde_json::to_string(&reply.1).unwrap();
+                    let resp = format!(
+                        "HTTP/1.1 {} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        reply.0,
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    #[test]
+    fn url_validation_accepts_https_and_loopback_and_rejects_plain_remote_http() {
+        assert_eq!(
+            normalize_enterprise_url("https://enterprise.backplaneworks.com/").unwrap(),
+            "https://enterprise.backplaneworks.com"
+        );
+        assert_eq!(
+            normalize_enterprise_url("http://127.0.0.1:8080/").unwrap(),
+            "http://127.0.0.1:8080"
+        );
+        assert_eq!(
+            normalize_enterprise_url("http://localhost:8080").unwrap(),
+            "http://localhost:8080"
+        );
+        assert!(normalize_enterprise_url("http://enterprise.example.com").is_err());
+        assert!(normalize_enterprise_url("https://user@enterprise.example.com").is_err());
+        assert!(normalize_enterprise_url("https://enterprise.example.com\nX-Bad: 1").is_err());
+    }
+
+    #[tokio::test]
+    async fn pkce_browser_login_writes_0600_enterprise_json_and_sanitizes_info() {
+        let th = test_hub("pkce").await;
+        let sh = Arc::new(Shared::default());
+        let vm_id = rand_uuid();
+        let tok = "bpe_u_test_pkce_secret_value_12345";
+        let captured = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let cap_clone = captured.clone();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let cap = cap_clone.clone();
+                let vm_id = vm_id.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 16384];
+                    let n = sock.read(&mut buf).await.unwrap();
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let first = req.lines().next().unwrap_or("");
+                    let path = first.split_whitespace().nth(1).unwrap_or("");
+                    let body = req.split_once("\r\n\r\n").map_or("", |(_, b)| b);
+                    let resp_body = if path == "/v1/auth/desktop/token" {
+                        cap.lock().unwrap().push(("token".into(), body.to_string()));
+                        json!({"token": tok}).to_string()
+                    } else if path == "/v1/me" {
+                        json!({"email": "dev@acme.test", "tenantName": "Acme", "role": "member"}).to_string()
+                    } else if path == "/v1/vms" {
+                        json!([{"id": vm_id, "name": "hub-vm-1", "state": "stopped", "tunnelState": "offline", "region": "us-east-2"}]).to_string()
+                    } else {
+                        "{}".into()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let out = act(
+            &th,
+            &sh,
+            "enterprise-login",
+            "github",
+            &json!({"ent_url": base_url}),
+        )
+        .await
+        .unwrap();
+        let start_url = out["url"].as_str().unwrap();
+        assert!(start_url.contains("provider=github"));
+        let redirect_q = start_url
+            .split("desktopRedirect=")
+            .nth(1)
+            .unwrap()
+            .split('&')
+            .next()
+            .unwrap();
+        let redirect = pct_decode(redirect_q);
+        let challenge = start_url
+            .split("desktopChallenge=")
+            .nth(1)
+            .unwrap()
+            .split('&')
+            .next()
+            .unwrap();
+
+        let (cb_st, _) = api_call("GET", &format!("{redirect}?code=auth_code_99"), None, None)
+            .await
+            .unwrap();
+        assert_eq!(cb_st, 200);
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if sh.st.lock().unwrap().signed_in {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("PKCE callback must complete sign-in");
+
+        let exch_body = captured.lock().unwrap()[0].1.clone();
+        let exch_json: Value = serde_json::from_str(&exch_body).unwrap();
+        let verifier = exch_json["codeVerifier"].as_str().unwrap();
+        assert_eq!(
+            URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes())),
+            challenge
+        );
+
+        let cred_path = secret_path(&th.cfg.home);
+        let meta = std::fs::metadata(&cred_path).unwrap();
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        let cred_json: Value = serde_json::from_str(&std::fs::read_to_string(&cred_path).unwrap()).unwrap();
+        assert_eq!(cred_json["token"], tok);
+
+        let info_str = serde_json::to_string(&th.info_now()).unwrap();
+        assert!(!info_str.contains(tok), "hub.info must never contain bearer token");
+        assert!(!info_str.contains(verifier), "hub.info must never contain PKCE verifier");
+    }
+
+    #[tokio::test]
+    async fn token_paste_rejects_invalid_and_logout_clears_credentials() {
+        let th = test_hub("token").await;
+        let sh = Arc::new(Shared::default());
+        let tok = "bpe_u_valid_pasted_token_xyz";
+        let vm_id = rand_uuid();
+        let routes = Arc::new(Mutex::new(vec![
+            ("GET".into(), "/v1/me".into(), 200, json!({"email": "u@t.test", "tenantName": "T", "role": "org_admin"})),
+            ("GET".into(), "/v1/vms".into(), 200, json!([{"id": vm_id, "name": "workstation-1", "state": "running", "tunnelState": "online", "region": "us-east-2"}])),
+            ("POST".into(), "/v1/auth/logout".into(), 200, json!({"ok": true})),
+        ]));
+        let url = spawn_mock_enterprise(routes).await;
+
+        assert!(act(
+            &th,
+            &sh,
+            "enterprise-token",
+            "",
+            &json!({"ent_url": url, "ent_token": "not-a-valid-token"}),
+        )
+        .await
+        .is_err());
+        assert!(!secret_path(&th.cfg.home).exists());
+
+        act(
+            &th,
+            &sh,
+            "enterprise-token",
+            "",
+            &json!({"ent_url": url, "ent_token": tok}),
+        )
+        .await
+        .unwrap();
+        assert!(secret_path(&th.cfg.home).exists());
+        assert!(sh.st.lock().unwrap().signed_in);
+
+        act(&th, &sh, "enterprise-logout", "", &json!({})).await.unwrap();
+        assert!(!secret_path(&th.cfg.home).exists());
+        assert!(!sh.st.lock().unwrap().signed_in);
+    }
+
+    #[tokio::test]
+    async fn vm_connect_spawns_bridge_with_token_file_no_token_in_argv_and_disconnect_stops_it() {
+        let th = test_hub("bridge").await;
+        let sh = Arc::new(Shared::default());
+        let vm_id = rand_uuid();
+        let tok = "bpe_u_bridge_secret_token_never_argv";
+        write_credentials(&th.cfg.home, "http://127.0.0.1:9999", tok).unwrap();
+
+        let routes = Arc::new(Mutex::new(vec![
+            ("POST".into(), format!("/v1/vms/{vm_id}/wake"), 200, json!({"id": vm_id, "state": "running"})),
+            ("GET".into(), "/v1/me".into(), 200, json!({"email": "u@t.test", "tenantName": "T", "role": "member"})),
+            ("GET".into(), "/v1/vms".into(), 200, json!([{"id": vm_id, "name": "dev-vm", "state": "running", "tunnelState": "online", "region": "us-east-2"}])),
+        ]));
+        let url = spawn_mock_enterprise(routes).await;
+        write_credentials(&th.cfg.home, &url, tok).unwrap();
+
+        let args_log = th.cfg.home.join("bridge-argv.txt");
+        let shim = th.cfg.home.join("fake-bp-ent-relay.sh");
+        {
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o755)
+                .open(&shim)
+                .unwrap();
+            writeln!(f, "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{}\"\nsleep 30\n", args_log.display()).unwrap();
+        }
+        std::env::set_var("BP_ENT_RELAY_BIN", &shim);
+
+        let out = act(&th, &sh, "enterprise-vm-connect", &vm_id, &json!({})).await.unwrap();
+        assert_eq!(out["vmId"], vm_id);
+        std::env::remove_var("BP_ENT_RELAY_BIN");
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if args_log.exists() && std::fs::metadata(&args_log).unwrap().len() > 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("bridge shim must record argv");
+
+        let argv = std::fs::read_to_string(&args_log).unwrap();
+        assert!(argv.contains("desktop-bridge"));
+        assert!(argv.contains("--token-file"));
+        assert!(argv.contains(&secret_path(&th.cfg.home).to_string_lossy().into_owned()));
+        assert!(!argv.contains(tok), "bridge argv must NEVER contain the Enterprise token");
+
+        act(&th, &sh, "enterprise-vm-disconnect", "", &json!({})).await.unwrap();
+        assert!(sh.st.lock().unwrap().bridge.is_none());
+    }
+
+    #[test]
+    fn the_hub_runs_backplane_cloud_itself_and_a_named_relay_client_keeps_its_old_words() {
+        let t = crate::plat::tmp::dir("cloudcli");
+        let name = if cfg!(windows) { "backplane.exe" } else { "backplane" };
+        // a build tree or an unpacked archive: `backplane` beside the hub
+        let flat = t.join("flat");
+        std::fs::create_dir_all(&flat).unwrap();
+        std::fs::write(flat.join(name), b"x").unwrap();
+        let cli = cloud_cli_with(None, Some(&flat.join("backplane-hub")));
+        assert_eq!(cli.bin, flat.join(name).to_string_lossy());
+        assert_eq!(cli.head(CloudCmd::Connect), ["cloud", "connect"]);
+        assert_eq!(cli.head(CloudCmd::Link), ["cloud", "link", "--json"]);
+        assert_eq!(cli.head(CloudCmd::Unlink), ["cloud", "unlink", "--json"]);
+        assert_eq!(cli.vm_flag(), "--vm");
+        // a guarded install: the hub in <prefix>/builds/<tag>/, the guard at <prefix>/backplane
+        let tag = t.join("prefix").join("builds").join("v1");
+        std::fs::create_dir_all(&tag).unwrap();
+        std::fs::write(t.join("prefix").join(name), b"x").unwrap();
+        assert_eq!(cloud_cli_with(Some("  "), Some(&tag.join("backplane-hub"))).bin, t.join("prefix").join(name).to_string_lossy());
+        // neither: the one on PATH; never a separate relay program
+        let bare = t.join("bare");
+        std::fs::create_dir_all(&bare).unwrap();
+        assert_eq!(cloud_cli_with(None, Some(&bare.join("backplane-hub"))).bin, "backplane");
+        assert_eq!(cloud_cli_with(None, None).bin, "backplane");
+        // BP_ENT_RELAY_BIN: that program, with the words it knows
+        let old = cloud_cli_with(Some("/opt/relay-client"), Some(&flat.join("backplane-hub")));
+        assert_eq!(old, CloudCli::legacy("/opt/relay-client"));
+        assert_eq!((old.head(CloudCmd::Connect), old.head(CloudCmd::Link), old.head(CloudCmd::Unlink)), (&["desktop-bridge"][..], &["desktop-link"][..], &["desktop-unlink"][..]));
+        assert_eq!(old.vm_flag(), "--vm-id");
+    }
+
+    #[tokio::test]
+    async fn vm_secrets_list_grant_and_revoke_update_state() {
+        let th = test_hub("secrets").await;
+        let sh = Arc::new(Shared::default());
+        let vm_id = rand_uuid();
+        let sec_id = rand_uuid();
+        let tok = "bpe_u_secrets_token";
+
+        let routes = Arc::new(Mutex::new(vec![
+            ("GET".into(), "/v1/vault/secrets".into(), 200, json!([{"id": sec_id, "scope": "org", "name": "anthropic-api-key", "description": "Claude"}])),
+            ("GET".into(), format!("/v1/vms/{vm_id}/secrets"), 200, json!([])),
+            ("PUT".into(), format!("/v1/vms/{vm_id}/secrets/{sec_id}"), 200, json!({"ok": true})),
+            ("GET".into(), "/v1/vault/secrets".into(), 200, json!([{"id": sec_id, "scope": "org", "name": "anthropic-api-key", "description": "Claude"}])),
+            ("GET".into(), format!("/v1/vms/{vm_id}/secrets"), 200, json!([{"secretId": sec_id, "name": "anthropic-api-key", "envName": "ANTHROPIC_API_KEY", "status": "delivered", "syncedAt": "2026-12-01T00:00:00Z"}])),
+            ("DELETE".into(), format!("/v1/vms/{vm_id}/secrets/{sec_id}"), 200, json!({"ok": true})),
+            ("GET".into(), "/v1/vault/secrets".into(), 200, json!([{"id": sec_id, "scope": "org", "name": "anthropic-api-key", "description": "Claude"}])),
+            ("GET".into(), format!("/v1/vms/{vm_id}/secrets"), 200, json!([])),
+        ]));
+        let url = spawn_mock_enterprise(routes).await;
+        write_credentials(&th.cfg.home, &url, tok).unwrap();
+
+        act(&th, &sh, "enterprise-vm-secrets", &vm_id, &json!({})).await.unwrap();
+        assert_eq!(sh.st.lock().unwrap().vm_grants[&vm_id].len(), 0);
+
+        act(&th, &sh, "enterprise-vm-secret-grant", &format!("{vm_id}:{sec_id}"), &json!({})).await.unwrap();
+        assert_eq!(sh.st.lock().unwrap().vm_grants[&vm_id].len(), 1);
+        assert_eq!(sh.st.lock().unwrap().vm_grants[&vm_id][0].status, "delivered");
+        assert_eq!(sh.st.lock().unwrap().vm_grants[&vm_id][0].env_name, "ANTHROPIC_API_KEY");
+        assert_eq!(sh.st.lock().unwrap().vm_grants[&vm_id][0].synced_at.as_deref(), Some("2026-12-01T00:00:00Z"));
+
+        act(&th, &sh, "enterprise-vm-secret-revoke", &format!("{vm_id}:{sec_id}"), &json!({})).await.unwrap();
+        assert_eq!(sh.st.lock().unwrap().vm_grants[&vm_id].len(), 0);
+    }
+
+    #[test]
+    fn rows_emit_backplane_enterprise_signed_out_and_signed_in_with_zero_boat_copy_and_no_tokens() {
+        let out_rows = rows(&json!({}), &|_| String::new());
+        assert_eq!(out_rows[0]["label"], "Backplane Enterprise");
+        let signed_in_info = json!({
+            "enterprise": serde_json::to_string(&json!({
+                "signedIn": true,
+                "url": DEFAULT_URL,
+                "email": "dev@acme.test",
+                "tenantName": "Acme",
+                "role": "org_admin",
+                "vms": [{"id": "vm-1", "name": "pcb-worker", "state": "stopped", "tunnelState": "offline", "region": "us-east-2"}],
+                "selectedVm": "vm-1",
+                "selectedGrants": [{"secretId": "sec-1", "name": "anthropic-api-key", "envName": "ANTHROPIC_API_KEY", "status": "pending"}],
+                "vaultSecrets": [
+                    {"id": "sec-1", "scope": "org", "name": "anthropic-api-key", "description": "Claude"},
+                    {"id": "sec-2", "scope": "org", "name": "OPENAI_API_KEY", "description": "Codex"}
+                ],
+                "bridge": {"vmId": "vm-1", "vmName": "pcb-worker", "peerListen": "http://127.0.0.1:3796", "status": "connected", "lastError": ""}
+            })).unwrap()
+        });
+        let in_rows = rows(&signed_in_info, &|_| String::new());
+        let dumped = serde_json::to_string(&in_rows).unwrap().to_ascii_lowercase();
+        assert!(!dumped.contains("boat"), "user-facing rows must not contain Boat copy: {dumped}");
+        assert!(!dumped.contains("bpe_"), "rows must never leak tokens");
+        assert!(in_rows.iter().any(|r| r["label"] == "Backplane Enterprise"));
+        assert!(in_rows.iter().any(|r| r["label"] == "Cloud VM: pcb-worker"));
+        assert!(!dumped.contains("cloud hub") && !dumped.contains("relay") && !dumped.contains("bridge"), "the VM rows are in plain words: {dumped}");
+        let grant_row = in_rows.iter().find(|r| r["label"] == "VM secret: anthropic-api-key").unwrap();
+        let grant_note = grant_row["note"].as_str().unwrap();
+        assert!(grant_note.contains("env ANTHROPIC_API_KEY"));
+        assert!(grant_note.contains("stopped"));
+        assert!(in_rows.iter().any(|r| r["label"] == "Vault secret: OPENAI_API_KEY"));
+    }
+
+    #[test]
+    fn busy_is_true_only_while_signed_out_login_url_is_pending() {
+        assert!(!busy(&json!({})));
+        let pending = json!({
+            "enterprise": serde_json::to_string(&json!({
+                "signedIn": false,
+                "login": {"url": "https://enterprise.example.com/v1/auth/oauth/start?x=1"}
+            })).unwrap()
+        });
+        assert!(busy(&pending));
+        let signed_in = json!({
+            "enterprise": serde_json::to_string(&json!({
+                "signedIn": true,
+                "login": {"url": "https://enterprise.example.com/v1/auth/oauth/start?x=1"}
+            })).unwrap()
+        });
+        assert!(!busy(&signed_in));
+    }
+
+    #[test]
+    fn curl_args_disable_rc_and_globbing_and_errors_are_sanitized() {
+        let argv = curl_argv();
+        assert_eq!(argv.first().copied(), Some("-q"));
+        assert!(argv.contains(&"--globoff"));
+        assert!(argv.contains(&"-K"));
+
+        let err = api_error_msg(
+            401,
+            r#"{"error":{"message":"invalid token bpe_u_secret12345"}}"#,
+        );
+        assert!(err.starts_with("HTTP 401: "));
+        assert!(!err.contains("bpe_u_secret12345"));
+        assert!(err.contains("bpe_[redacted]"));
+    }
+
+    #[test]
+    fn copy_mode_refuses_enterprise_network_actions() {
+        assert!(copy::is_on("1"));
+        assert!(!copy::is_on("0"));
+    }
+
+    #[tokio::test]
+    async fn escrow_pairing_flow_binds_exchange_id_and_never_leaks_code() {
+        let vm_id = rand_uuid();
+        let ex_id = rand_uuid();
+        let code = "PAIR999Z";
+        let check = "616010";
+        let sh = Arc::new(Shared::default());
+        let routes = Arc::new(Mutex::new(vec![
+            ("POST".into(), format!("/v1/vms/{vm_id}/pairing"), 200, json!({"id": ex_id})),
+            ("GET".into(), format!("/v1/vms/{vm_id}/pairing?id={ex_id}"), 200, json!({"state": "wanted"})),
+            ("GET".into(), format!("/v1/vms/{vm_id}/pairing?id={ex_id}"), 200, json!({"state": "code", "code": code})),
+            ("PUT".into(), format!("/v1/vms/{vm_id}/pairing/check"), 204, json!({"__echoBody": true})),
+            ("POST".into(), format!("/v1/vms/{vm_id}/pairing"), 404, json!({"error": {"message": "not found"}})),
+        ]));
+        let url = spawn_mock_enterprise(routes.clone()).await;
+
+        let (rx_id, rx_code) = match request_escrow_code(&url, "bpe_u_test", &vm_id, || true)
+            .await
+            .unwrap()
+        {
+            EscrowOutcome::Code(id, code) => (id, code),
+            other => panic!("expected escrow code, got {other:?}"),
+        };
+        assert_eq!(rx_id, ex_id);
+        assert_eq!(rx_code, code);
+        assert!(
+            !sh.view().to_string().contains(code),
+            "pairing code must never be placed into Shared::view"
+        );
+
+        deposit_escrow_check(&url, "bpe_u_test", &vm_id, &rx_id, check)
+            .await
+            .unwrap();
+
+        let fallback = request_escrow_code(&url, "bpe_u_test", &vm_id, || true)
+            .await
+            .unwrap();
+        assert_eq!(fallback, EscrowOutcome::Unavailable, "404 must return EscrowOutcome::Unavailable");
+        assert!(routes.lock().unwrap().is_empty(), "all mock routes should have been consumed");
+    }
+
+    #[tokio::test]
+    async fn deterministic_vm_port_is_stable_and_distinct_per_vm() {
+        let nil_id = "00000000-0000-0000-0000-000000000000";
+        let vm_a = "11110000-0000-0000-0000-000000000001";
+        let vm_b = "11110000-0000-0000-0000-000000000002";
+        assert_eq!(preferred_vm_port(nil_id), 41000);
+        assert_eq!(preferred_vm_port(vm_a), preferred_vm_port(vm_a));
+        assert!((41000..=49999).contains(&preferred_vm_port(vm_a)));
+        assert_ne!(preferred_vm_port(vm_a), preferred_vm_port(vm_b));
+
+        let th = test_hub("vmport").await;
+        let p_a = allocate_peer_listen_for_vm(&th.hub, vm_a).await.unwrap();
+        let p_b = allocate_peer_listen_for_vm(&th.hub, vm_b).await.unwrap();
+        assert_ne!(p_a, p_b, "two distinct VMs must not collide on the same loopback port");
+        assert_eq!(
+            th.hub.setting(&vm_port_key(vm_a)).await.as_deref(),
+            p_a.rsplit(':').next()
+        );
+    }
+
+    #[test]
+    fn stale_bridge_generation_cannot_overwrite_newer_bridge_state() {
+        let sh = Arc::new(Shared::default());
+        {
+            let mut g = sh.st.lock().unwrap();
+            g.next_bridge_gen = 2;
+            g.bridge = Some(BridgeProcess {
+                gen: 2,
+                vm_id: "vm-b".into(),
+                vm_name: "VM B".into(),
+                peer_listen: "http://127.0.0.1:42002".into(),
+                status: "paired".into(),
+                last_error: String::new(),
+                stop_tx: None,
+            });
+            g.note = "Paired with VM B over reverse link.".into();
+        }
+
+        // Stale gen 1 task tries to overwrite state/error/note: must be ignored.
+        set_bridge_pair_state(
+            &sh,
+            1,
+            "vm-b",
+            "http://127.0.0.1:42002",
+            "connected",
+            Some("stale timeout".into()),
+            Some("stale note".into()),
+        );
+        let g = sh.st.lock().unwrap();
+        let b = g.bridge.as_ref().unwrap();
+        assert_eq!(b.status, "paired");
+        assert!(b.last_error.is_empty());
+        assert_eq!(g.note, "Paired with VM B over reverse link.");
+    }
+
+    #[test]
+    fn rows_show_paired_over_reverse_link_status() {
+        let info = json!({
+            "enterprise": serde_json::to_string(&json!({
+                "signedIn": true,
+                "url": DEFAULT_URL,
+                "email": "dev@acme.test",
+                "vms": [{"id": "vm-1", "name": "pcb-worker", "state": "running", "tunnelState": "connected_mtls"}],
+                "bridge": {
+                    "vmId": "vm-1",
+                    "vmName": "pcb-worker",
+                    "peerListen": "http://127.0.0.1:3796",
+                    "status": "paired",
+                    "lastError": ""
+                }
+            })).unwrap()
+        });
+        let r = rows(&info, &|_| String::new());
+        let vm_row = r.iter().find(|row| row["label"] == "Cloud VM: pcb-worker").unwrap();
+        let note = vm_row["note"].as_str().unwrap();
+        assert_eq!(note, "Running · Connected and paired with this computer: it is in Your machines above", "plain words, no relay, bridge or port");
+    }
+}

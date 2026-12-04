@@ -131,8 +131,14 @@ pub enum Press {
     FocusProbe,
     ClearProbe,
     SolidCraftFull,
+    /// A view the rail offers from this page's header (the hub's `under` rows: Gerbers on the Board page), as its rail press would open it
+    Rail(&'static str),
+    /// KiCad's simulator on the schematic on show (the rail's Simulation, offered from the Schematic page's header)
+    Simulate,
     /// Mech: Backplane's own viewer (true) or SolidCraft (false) from now on in this window (viewer::set_mech_native)
     MechView(bool),
+    /// Toggle Follow agent mode between Zoom (auto-frame + layer switch) and Layer (lock camera + layer switch).
+    FollowMode,
 }
 
 impl Press {
@@ -197,9 +203,19 @@ impl Press {
                 super::plotview::report_state(this);
                 cx.notify();
             }
+            Self::Rail(kind) => this.rail_press("view-kind", kind, cx),
+            Self::Simulate => this.open_simulation(cx),
             Self::SolidCraftFull => this.solidcraft_toggle_full(cx),
             // back to SolidCraft: its pane is made now, not on the hub's next change (which may never come: the hub's state did not change)
             Self::MechView(native) => { super::viewer::set_mech_native(this, *native); if !*native { this.solidcraft_sync(cx); } cx.notify(); }
+            Self::FollowMode => {
+                let next = super::follow::toggle_mode();
+                if next == super::follow::Mode::Layer && this.data["thread"]["viewer"]["follow"]["paused"] == true {
+                    let _ = this.tx.try_send(crate::hub::Command::Action("follow".into(), "resume".into()));
+                }
+                this.ui_epoch += 1;
+                cx.notify();
+            }
         }
     }
 }
@@ -375,8 +391,9 @@ fn priority(id: &str, pane_action: bool) -> u8 {
 fn shorten(identity: &Identity, basename: &str, room: f32, measure: impl Fn(&str) -> f32) -> String {
     let chars: Vec<_> = basename.chars().collect();
     let candidate = |keep: usize| {
-        let left: String = chars[..keep / 2].iter().collect();
-        let right: String = chars[chars.len() - keep.div_ceil(2)..].iter().collect();
+        // a third at the start, the rest at the end: a file's name ends in what tells it from its neighbours (`…jig.kicad_pcb`, not `…cad_pcb`)
+        let left: String = chars[..keep / 3].iter().collect();
+        let right: String = chars[chars.len() - (keep - keep / 3)..].iter().collect();
         identity.text(&format!("{left}…{right}"))
     };
     let mut lo = 0;
@@ -719,7 +736,7 @@ mod tests {
         let width = |s: &str| s.chars().count() as f32;
         assert_eq!(tile_title(&id, "longboard.kicad_pcb", width("Board · …"), width), "Board");
         assert_eq!(tile_title(&id, "longboard.kicad_pcb", width("Board · …b"), width), "Board");
-        assert_eq!(tile_title(&id, "longboard.kicad_pcb", width("Board · longbo…ad_pcb"), width), "Board · longbo…ad_pcb");
+        assert_eq!(tile_title(&id, "longboard.kicad_pcb", width("Board · longbo…ad_pcb"), width), "Board · long…icad_pcb");
         assert_eq!(tile_title(&id, "a.sch", width("Board · a.sch"), width), "Board · a.sch");
         assert_eq!(tile_title(&id, "a.sch", width("Board · a.sc"), width), "Board");
         assert_eq!(tile_title(&id, "", 15., width), "Board");
