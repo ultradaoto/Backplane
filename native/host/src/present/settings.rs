@@ -412,16 +412,16 @@ pub fn boat_hub_rows(raw: &str, now_s: u64) -> Vec<Value> {
     let mut note = format!("${rate:.3} an hour, ${:.2} a month around the clock. {} h so far (${:.2}).", rate * 720.0, hours(f("used_hours")), f("used_dollars"));
     if plan > 0.0 { note.push_str(&format!(" Plan: {} of {} h left.", hours(left), hours(plan))); }
     if measured > 0 { note.push_str(&format!(" Measured {}.", ago(now_s.saturating_sub(measured)))); }
-    let name = c["box"].as_str().unwrap_or("Boat");
+    let name = c["box"].as_str().unwrap_or("Cloud VM");
     let kind = c["type"].as_str().unwrap_or("");
     let mut v = vec![row(&format!("Always-on hub: {name}{}", if kind.is_empty() { String::new() } else { format!(" ({kind})") }), &note, vec![])];
     // what the box still needs this period, in plan hours (a small box counts half)
     let need = if end > now_s { (end - now_s) as f64 / 3600.0 * mult } else { 0.0 };
     if plan > 0.0 {
-        if left < need { v.push(row_tone("Boat plan hours run out", &format!("{} h left, the always-on hub needs {} h to the end of the period. Add hours or the hub stops when they run out.", hours(left), hours(need)), "bad")) }
-        else if left < (need * 2.0).max(plan * 0.1) { v.push(row_tone("Boat plan hours running low", &format!("{} h left; the always-on hub needs {} h to the end of the period, and builds use the same hours.", hours(left), hours(need)), "warn")) }
+        if left < need { v.push(row_tone("Hosting plan hours run out", &format!("{} h left, the always-on hub needs {} h to the end of the period. Add hours or the hub stops when they run out.", hours(left), hours(need)), "bad")) }
+        else if left < (need * 2.0).max(plan * 0.1) { v.push(row_tone("Hosting plan hours running low", &format!("{} h left; the always-on hub needs {} h to the end of the period, and builds use the same hours.", hours(left), hours(need)), "warn")) }
     }
-    if measured > 0 && now_s.saturating_sub(measured) > 26 * 3600 { v.push(row_tone("Boat cost not measured", &format!("Last measured {}: the desktop measures it (scripts/boat-hub.sh cost --save).", ago(now_s - measured)), "warn")) }
+    if measured > 0 && now_s.saturating_sub(measured) > 26 * 3600 { v.push(row_tone("Cloud VM cost not measured", &format!("Last measured {}: the desktop measures it (scripts/boat-hub.sh cost --save).", ago(now_s - measured)), "warn")) }
     v
 }
 
@@ -717,8 +717,21 @@ fn privacy(st: &State, info: &Value) -> Vec<Value> {
     let mut note = "All telemetry: installs, updates, daily activity, daily counts of threads, messages, model tokens, bot traffic, boards created and completed board orders; random install id, version, package channel, OS, architecture and UTC day. Used for product and aggregate investor metrics. Board/order data is integer counts only: no design paths, hashes, dimensions, layers, part numbers, BOMs, netlists or prices. No content, files, names or credentials. On unless you turn it off; Off disables every category. Nothing is sent before setup or the one-time notice has shown this. Local diagnostics stay on this device unless you choose to export them. Privacy policy: https://backplane.works/privacy".to_string();
     if !id.is_empty() { note.push_str(&format!(" Install id: {id}")); }
     let n = set(st, "telemetry.reset", "").parse::<u64>().unwrap_or(0) + 1;
-    vec![row("Share anonymous usage", &note, vec![btn("On", "telemetry-on", &tm_token(st), on), btn("Off", "setting", "telemetry.share=off", !on), btn("Reset id", "setting", &format!("telemetry.reset={n}"), false),
-        btn("Privacy", "open-url", "https://backplane.works/privacy", false), btn("Report an issue", "open-url", &bug_url(info), false)])]
+    let ft_on = set(st, "fine-tune.capture", "") == "on";
+    let ft_redact = set(st, "fine-tune.capture.redact", "") != "off";
+    let ft_auto = set(st, "fine-tune.capture.auto_build", "") != "off";
+    let ft_dir = set(st, "fine-tune.capture.dir", "");
+    let ft_where = if ft_dir.is_empty() { "<home>/fine-tune/".to_string() } else { ft_dir.to_string() };
+    vec![
+        row("Share anonymous usage", &note, vec![btn("On", "telemetry-on", &tm_token(st), on), btn("Off", "setting", "telemetry.share=off", !on), btn("Reset id", "setting", &format!("telemetry.reset={n}"), false),
+            btn("Privacy", "open-url", "https://backplane.works/privacy", false), btn("Report an issue", "open-url", &bug_url(info), false)]),
+        row("Fine-tune session capture", &format!("Opt-in local capture of verbatim agent turns (thinking, tool calls/outputs, DRC/ERC & design commits) as episode.jsonl bundles in {ft_where} for post-training. Stays on this machine only; off by default."),
+            vec![btn("On", "setting", "fine-tune.capture=on", ft_on), btn("Off", "setting", "fine-tune.capture=off", !ft_on)]),
+        row("Auto-build training datasets", &format!("Automatically rebuild trainer-ready SFT, thinking-SFT, clean-turn RFT, DPO preference pairs, tool-use, and reward JSONL files under {ft_where}datasets/latest/ after every completed turn."),
+            vec![btn("On", "setting", "fine-tune.capture.auto_build=on", ft_auto), btn("Off", "setting", "fine-tune.capture.auto_build=off", !ft_auto)]),
+        row("Redact secrets in capture", "Scrub API key patterns (sk-, gh_, AKIA, AIza, Bearer, x-api-key) before writing captured episode.jsonl records.",
+            vec![btn("On", "setting", "fine-tune.capture.redact=on", ft_redact), btn("Off", "setting", "fine-tune.capture.redact=off", !ft_redact)]),
+    ]
 }
 
 /// Settings > Mouse and trackpad: the bindings of the built-in viewers (mouse.rs), a section for the flat views and one for the 3D views.
@@ -1011,18 +1024,23 @@ fn voice(st: &State, session: &Value, info: &Value) -> Vec<Value> {
     rows
 }
 
-/// Settings > Usage: the thread totals the agents lane counts (`tok.<epoch>.t.<thread>`: "turns/in/cread/cwrite/out/reasoning/cost/costTurns/knownTurns"), added up per provider.
+/// Settings > Usage: the thread totals the agents lane counts (`tok.<epoch>.t.<thread>`: "turns/in/cread/cwrite/out/reasoning/cost/costTurns/knownTurns"), added up per provider:
+/// a thread several agents ran counts each one's turns under that agent (`tok.<epoch>.tm.<thread>`), not all of them under the agent it has now.
 fn usage(st: &State) -> Vec<Value> {
     use super::tokstats::{num, usd};
     let ep = format!("{}{}", set(st, "tok.epoch", ""), set(st, "tok.recount", ""));
     let pre = if ep.is_empty() { "tok.".to_string() } else { format!("tok.{ep}.") };
     let mut per: std::collections::BTreeMap<String, [u64; 7]> = Default::default();
+    let mut add = |pv: &str, v: &str| {
+        let n: Vec<u64> = v.split('/').map(|x| x.parse().unwrap_or(0)).collect();
+        if n.first().copied().unwrap_or(0) == 0 { return }
+        let a = per.entry(pv.to_string()).or_default();
+        for (i, k) in [0usize, 1, 2, 3, 4, 6, 7].into_iter().enumerate() { a[i] += n.get(k).copied().unwrap_or(0); }
+    };
     for (id, t) in st.threads.iter().filter(|(_, t)| !t.deleted) {
         let Some(v) = st.settings.get(&format!("{pre}t.{id}")) else { continue };
-        let n: Vec<u64> = v.split('/').map(|x| x.parse().unwrap_or(0)).collect();
-        if n.first().copied().unwrap_or(0) == 0 { continue }
-        let a = per.entry(t.provider.clone()).or_default();
-        for (i, k) in [0usize, 1, 2, 3, 4, 6, 7].into_iter().enumerate() { a[i] += n.get(k).copied().unwrap_or(0); }
+        let mix = super::tokstats::mix_lines(st.settings.get(&format!("{pre}tm.{id}")).map(String::as_str).unwrap_or(""));
+        if mix.is_empty() { add(&t.provider, v) } else { for (pv, _, tv, _, _) in &mix { add(pv, tv) } }
     }
     let line = |a: &[u64; 7]| format!("{} turn{} · input {} · cache read {} · cache write {} · output {} · {}", num(a[0]), if a[0] == 1 { "" } else { "s" }, num(a[1]), num(a[2]), num(a[3]), num(a[4]), if a[6] == 0 { "cost not reported".to_string() } else { usd(a[5]) });
     if per.is_empty() { return vec![row("Tokens and cost", "No turns counted yet.", vec![])] }
@@ -1107,7 +1125,7 @@ const ADV: &[(&str, &[&str])] = &[
     ("agents", &["Bots: infinite context (beta)"]),
     ("cad", &["KiCad over its API", "Board 3D", "Open designs in"]),
     ("voice", &["Dictionary", "Learned fixes", "Pebble ring", "How eager", "End of turn: Jev…", "Jev check", "Voice commands", "Send after silence"]),
-    ("machines", &["Home", "Home move", "This machine stays on"]),
+    ("machines", &["Rename a machine", "This machine stays on"]),
 ];
 /// Page `page`'s rows with the ones `ADV` names marked rarely needed (`adv`), and every row so marked after the others, each part in its own
 /// order. A row that warns (`tone`) is never marked: a move that failed or a check's warning stays in sight; nor is a machine's own row, which
@@ -1115,7 +1133,7 @@ const ADV: &[(&str, &[&str])] = &[
 pub fn mark_adv(page: &str, rows: Vec<Value>) -> Vec<Value> {
     let names = ADV.iter().find(|(p, _)| *p == page).map_or(&[][..], |(_, l)| *l);
     let named = |l: &str| names.iter().any(|n| n.strip_suffix('…').map_or(*n == l, |pre| l.starts_with(pre)));
-    let machine = |r: &Value| r["buttons"].as_array().map_or(false, |b| b.iter().any(|b| matches!(s(b, "action"), "machine-remove" | "machine-introduce")));
+    let machine = |r: &Value| r["machine"].is_string() || r["buttons"].as_array().map_or(false, |b| b.iter().any(|b| matches!(s(b, "action"), "machine-remove" | "machine-introduce")));
     let rows = rows.into_iter().map(|r| if named(s(&r, "label")) && r["tone"].is_null() && !machine(&r) { adv(r) } else { r });
     let (mut v, last): (Vec<Value>, Vec<Value>) = rows.partition(|r| r["adv"] != true);
     v.extend(last); v
@@ -1163,10 +1181,12 @@ fn rows_of(st: &State, session: &Value, info: &Value, p: &str) -> Vec<Value> {
         "about" => { let mut r = updates(st, info); r.extend(about(info)); r.push(head("Network")); r.extend(net(info)); r }
         "setup" => { let mut r = super::onboard::settings_rows(st, session, info, &super::onboard::Client::of(info), &super::onboard::home_dir()); r.extend(setup_rest(st, info)); r },
         "cad" => empty_says(cad(st, session, info)),
-        "browser" => browser(st, session), "keys" => keys(st, session, info), "ordering" => ordering(st), "devices" => devices_and_web(st, session, info), "machines" => { let mut r = crate::net::machinespage::rows(&info["machines"], &|k| draft(session, &format!("@f.{k}")).to_string());
-            r.extend(crate::net::homemove::rows(!set(st, "uber.bot", "").is_empty(), set(st, "home.at", ""), info["home.move"].as_str().unwrap_or(""), &info["machines"]["linked"]));
-            r.extend(crate::net::alwayson::rows::machines_rows(info, set(st, crate::net::alwayson::other::STAYS_ON, "") == "on"));
-            r.extend(super::signin_there::open_rows(info)); r }, "rules" => rules(st, session), "privacy" => privacy(st, info),
+        "browser" => browser(st, session), "keys" => keys(st, session, info), "ordering" => ordering(st), "devices" => devices_and_web(st, session, info), "machines" => {
+            let d = &info["machines"];
+            let hidden: Vec<String> = d["linked"].as_array().into_iter().flatten().filter_map(|l| l["id"].as_str()).filter(|id| !set(st, &crate::net::machinespage::hide_key(id), "").is_empty()).map(str::to_string).collect();
+            let r = crate::net::machinespage::page(&crate::net::machinespage::Facts { d, info, uber: !set(st, "uber.bot", "").is_empty(), home_at: set(st, "home.at", ""), stays_on: set(st, crate::net::alwayson::other::STAYS_ON, "") == "on", hidden },
+                &|k| draft(session, &format!("@f.{k}")).to_string());
+            r }, "rules" => rules(st, session), "privacy" => privacy(st, info),
         "voice" => { let mut r = voice(st, session, info); r.push(head("Ring")); r.extend(ring(st, session, info)); r }
         "usage" => usage(st), "mcp" => mcp(session, info), "skills" => skills(session, info), _ => vec![] };
     mark_adv(p, rows)
@@ -1186,7 +1206,7 @@ const ALSO: &[(&str, &str)] = &[("Quiet hours", "night do not disturb dnd silenc
     ("Board 3D", "render model cad pcb 3d"), ("Open designs in", "viewer kicad editor cad pcb schematic"), ("Plan before routing", "routing plan approve"),
     ("Start page", "browser home new tab"), ("Zoom direction", "scroll wheel invert natural"), ("Ordering", "buy it order boards parts purchase"),
     ("Price estimates", "buy it quote cost"), ("Add a device", "pair phone qr code link android iphone"), ("Browser access", "web ui https tailscale proxy network remote"),
-    ("Pair a machine", "link computer code"), ("Update channel", "updates version stable beta nightly upgrade proxy offline firewall"), ("Pairing link", "network tailscale proxy vpn remote pair"),
+    ("Pair another computer", "link machine code cloud vm uberbot move agents sign in"), ("Backplane Enterprise", "enterprise sso login remote vm hub credentials vault bridge"), ("Update channel", "updates version stable beta nightly upgrade proxy offline firewall"), ("Pairing link", "network tailscale proxy vpn remote pair"),
     ("Share anonymous usage", "telemetry analytics privacy data"), ("Replay first run", "setup onboarding again"), ("Standing rules", "instructions always")];
 fn also(label: &str) -> &'static str {
     if let Some((_, a)) = ALSO.iter().find(|(l, _)| *l == label) { return a; }
@@ -1273,6 +1293,7 @@ pub fn act(hub: &str, session: &Value, action: &str, value: &str) -> Option<Out>
             // opening a page (Notifications holds the webhook) fills its fields from the saved settings (Settings.seed): the drafts are dropped so the saved values show
             if p == "voice" { send(session, hub, "bots.voice", json!({"op": "status"}), &mut cmds, &mut rid); } // what is downloaded, the key's mask and the microphones are read afresh
             if p == "voice" { send(session, hub, "ring.search", json!({}), &mut cmds, &mut rid); } // the list and the setup as they stand now, the search kept
+            if p == "machines" { send(session, hub, "machines.page.act", json!({"action": "machine-steps-refresh", "value": "", "fields": {}}), &mut cmds, &mut rid); } // each linked machine is asked what agents it has
             let mut patch = json!({"drafts": {"@settings.page": p, "@f.whurl": Value::Null, "@f.qfrom": Value::Null, "@f.qto": Value::Null, "@quiet.err": "", "@f.whsec": Value::Null, "@hook.err": "", "@f.tzname": "", "@tz.err": "", "@f.kpath": Value::Null, "@f.fpath": Value::Null, "@kinstall": "", "@f.kname": "", "@keys.rm": "", "@key.err": ""}});
             // a page asked for while Settings is shut (the KiCad pane's Install Backplane KiCad): Settings opens on it in this one action. A
             // flag sent just before it carries the same session, so this one's answer would overwrite its opening and leave Settings shut
@@ -1370,6 +1391,19 @@ pub fn act(hub: &str, session: &Value, action: &str, value: &str) -> Option<Out>
             let fields = json!({"addr": draft(session, "@f.aonaddr"), "code": draft(session, "@f.aoncode")});
             send(session, hub, "alwayson.act", json!({"action": a, "value": value, "fields": fields}), &mut cmds, &mut rid);
             if a == "alwayson-other-pair" { json!({"drafts": {"@f.aonaddr": "", "@f.aoncode": ""}}) } else { json!({}) }
+        }
+        a if a.starts_with("enterprise-") => {
+            let fields = json!({
+                "ent_url": draft(session, "@f.ent_url"),
+                "ent_org": draft(session, "@f.ent_org"),
+                "ent_token": draft(session, "@f.ent_token"),
+            });
+            send(session, hub, "enterprise.act", json!({"action": a, "value": value, "fields": fields}), &mut cmds, &mut rid);
+            if !draft(session, "@f.ent_token").is_empty() || a == "enterprise-token" {
+                json!({"drafts": {"@f.ent_token": ""}})
+            } else {
+                json!({})
+            }
         }
         // MCP: a press that only moves the page stays here; the rest go to the hub as mcp.page.act with the page state and what is typed (the phones send the same)
         a if a.starts_with("mcp-") => {
@@ -2262,10 +2296,10 @@ mod tests {
         let n = r[0]["note"].as_str().unwrap(); assert!(n.contains("$0.018 an hour") && n.contains("$12.96 a month") && n.contains("2,418 of 2,778 h left") && n.contains("5 min ago"), "{n}");
         // 23 days at half rate needs 276 h: 400 left is under twice that, 200 is under it
         let w = rows(&c(400.0, now + 23 * day, now), now); assert_eq!(w[1]["tone"], "warn", "{w:?}");
-        let b = rows(&c(200.0, now + 23 * day, now), now); assert_eq!((b[1]["label"].as_str(), b[1]["tone"].as_str()), (Some("Boat plan hours run out"), Some("bad")));
+        let b = rows(&c(200.0, now + 23 * day, now), now); assert_eq!((b[1]["label"].as_str(), b[1]["tone"].as_str()), (Some("Hosting plan hours run out"), Some("bad")));
         // a tenth of the plan warns even near the end of the period
         assert_eq!(rows(&c(250.0, now + day, now), now)[1]["tone"], "warn");
-        let s = rows(&c(2418.0, now + 23 * day, now - 2 * day), now); assert_eq!(s.last().unwrap()["label"], "Boat cost not measured");
+        let s = rows(&c(2418.0, now + 23 * day, now - 2 * day), now); assert_eq!(s.last().unwrap()["label"], "Cloud VM cost not measured");
     }
 
     /// Every setting, action and field Settings had before its pages were regrouped (night n1128), frozen: a fresh hub's pages must still reach each one.
@@ -2349,19 +2383,18 @@ mod tests {
         assert_eq!((s(n.last().unwrap(), "label"), n.iter().filter(|x| x["adv"] == true).count()), ("iPhones that hear a push", 1), "none yet: rarely needed");
         let d = rows_of(&st(&[]), &json!({}), &json!({}), "notifications");
         assert_eq!(d.iter().filter(|x| x["adv"] == true).map(|x| s(x, "label")).collect::<Vec<_>>(), ["iPhones that hear a push", "Webhook", "Address", "Secret file"]);
-        // Machines: the home move and this machine staying on fold; a machine the person called Home and a move that failed do not
-        let linked = json!([{"id": "m1", "name": "Home", "url": "http://h.example:3787", "state": "paired"}]);
-        let mut r = crate::net::machinespage::rows(&json!({"linked": linked}), &|_| String::new());
-        r.extend(crate::net::homemove::rows(true, "", r#"{"state":"failed","note":"no room"}"#, &linked));
-        r.push(crate::net::alwayson::rows::stays_on_row(false, false));
+        // Machines: renaming, removing and this machine staying on fold; a machine the person called "Rename a machine" does not, nor does the uberbot's row
+        let linked = json!([{"id": "m1", "name": "Rename a machine", "url": "http://h.example:3787", "state": "paired"}]);
+        let r = crate::net::machinespage::page(&crate::net::machinespage::Facts { d: &json!({"linked": linked}), info: &json!({"home.move": r#"{"state":"failed","note":"no room"}"#}), uber: true, home_at: "", stays_on: false, hidden: vec!["m1".into()] }, &|_| String::new());
         let m = mark_adv("machines", r.clone());
         let adv: Vec<&Value> = m.iter().filter(|x| x["adv"] == true).collect();
-        assert_eq!(adv.iter().map(|x| s(x, "label")).collect::<Vec<_>>(), ["Home", "This machine stays on"], "{m:?}");
-        assert_eq!(adv[0]["buttons"][0]["action"], "machine-home", "the move, not the machine");
-        assert!(m.iter().any(|x| x["label"] == "Home" && x["adv"].is_null()) && m.iter().any(|x| x["label"] == "Home move" && x["adv"].is_null()));
+        assert_eq!(adv.iter().map(|x| s(x, "label")).collect::<Vec<_>>(), ["Backplane Enterprise: organization sign-in", "Rename a machine", "Remove Rename a machine", "This machine stays on"], "{m:?}");
+        assert_eq!(adv[1]["buttons"][0]["action"], "machine-rename", "the rename, not the machine");
+        assert!(m.iter().any(|x| x["label"] == "Rename a machine" && x["adv"].is_null() && x["machine"] == "m1") && m.iter().any(|x| x["label"] == "Uberbot" && x["adv"].is_null()) && m.iter().any(|x| x["label"] == "Uberbot move" && x["adv"].is_null()));
         assert_eq!(m.len(), r.len());
         // the other phone pages are as they were
-        for page in ["devices", "ring", "browser"] { assert_eq!(mark_adv(page, r.clone()), r, "{page}"); }
+        let plain: Vec<Value> = r.iter().filter(|x| x["adv"].is_null()).cloned().collect();
+        for page in ["devices", "ring", "browser"] { assert_eq!(mark_adv(page, plain.clone()), plain, "{page}"); }
     }
     #[test] fn quiet_hours_save_with_one_box_edited() {
         // a box sent empty (the one the person did not touch) is the saved end, else the default's; both empty change nothing
