@@ -4,6 +4,7 @@
 use super::plot::{Chunk, Frame, View};
 use crate::{hub::Command, theme, Backplane};
 use gpui::{prelude::*, *};
+use lyon::tessellation::{LineCap, LineJoin};
 use crate::mouse::{Action, Scroll};
 
 #[derive(Default)]
@@ -197,31 +198,57 @@ fn chunk_paths(c: &Chunk, v: &View, o: Point<Pixels>, w: f32, h: f32, pad: f32, 
     if !c.caps.is_empty() {
         let width = (c.caps[4] * 2. * v.scale).max(1.0);
         let rpx = width / 2.;
-        // a dot (a round pad, a via, a hole) is a zero-length capsule: a butt-capped stroke of no length draws nothing, so it is a filled circle;
-        // a stroke wide enough to see gets round ends the same way
-        let round_ends = width >= 3.0;
+        // Real round line caps & joins via Lyon StrokeOptions: avoids both flat-cap tearing at trace corners
+        // (when duplicate end-cap circles caused `dots.build()` to fail) and double-alpha polka-dots on translucent layers.
+        let tol = (width * 0.015).clamp(0.05, 0.25);
+        let mut pb = PathBuilder::stroke(px(width)).with_style(PathStyle::Stroke(
+            gpui::StrokeOptions::default()
+                .with_line_width(width)
+                .with_line_cap(LineCap::Round)
+                .with_line_join(LineJoin::Round)
+                .with_tolerance(tol),
+        ));
+        let mut any = false;
+        // Zero-length capsules (round pads, vias, drill holes) have no stroke length, so they are drawn as filled circles.
+        // Deduplicate identical centers so coincident pads/vias never hand Lyon overlapping edges in a fill path.
         let n = ((6. + rpx * 2.) as usize).clamp(8, 32);
         let circle = |pb: &mut PathBuilder, x: f32, y: f32| {
             for k in 0..n { let t = std::f32::consts::TAU * k as f32 / n as f32; let q = point(o.x + px(x + rpx * t.cos()), o.y + px(y + rpx * t.sin())); if k == 0 { pb.move_to(q) } else { pb.line_to(q) } }
             pb.close();
         };
-        let mut pb = PathBuilder::stroke(px(width)); let mut any = false;
         let mut dots = PathBuilder::fill(); let mut any_dot = false;
+        let mut seen_dots: std::collections::HashSet<(u32, u32)> = std::collections::HashSet::new();
         let margin = 50. + rpx + pad;
         let near = |x: f32, y: f32| x >= -margin && x <= w + margin && y >= -margin && y <= h + margin;
         // where the last piece ended (plot units) and the pixel last drawn to: a polyline's pieces follow one another (plot.rs `path`)
         let mut last: Option<((f32, f32), (f32, f32))> = None;
+        // exact pixel endpoint of the last emitted stroke segment, so contiguous segments chain with `line_to` (LineJoin::Round)
+        let mut drawn_end: Option<(f32, f32)> = None;
         for s in c.caps.chunks_exact(5) {
             let (a, b) = (v.to_px(s[0], s[1], w, h), v.to_px(s[2], s[3], w, h));
-            if s[0] == s[2] && s[1] == s[3] { last = None; if near(a.0, a.1) { circle(&mut dots, a.0, a.1); any_dot = true; } else { culled = true; } continue; }
+            if s[0] == s[2] && s[1] == s[3] {
+                last = None;
+                drawn_end = None;
+                if near(a.0, a.1) {
+                    if seen_dots.insert((s[0].to_bits(), s[1].to_bits())) {
+                        circle(&mut dots, a.0, a.1);
+                        any_dot = true;
+                    }
+                } else {
+                    culled = true;
+                }
+                continue;
+            }
             // (a piece of a polyline that ends within `FINE` of the pixel last drawn to adds nothing at this zoom: an arc's or a letter's many short pieces)
             let Some(a) = step(last, (s[0], s[1]), a, b) else { last = last.map(|l| ((s[2], s[3]), l.1)); continue };
             last = Some(((s[2], s[3]), b));
-            if !crosses(a, b, w, h, margin) { culled = true; continue; }
-            pb.move_to(point(o.x + px(a.0), o.y + px(a.1)));
+            if !crosses(a, b, w, h, margin) { drawn_end = None; culled = true; continue; }
+            if drawn_end != Some(a) {
+                pb.move_to(point(o.x + px(a.0), o.y + px(a.1)));
+            }
             pb.line_to(point(o.x + px(b.0), o.y + px(b.1)));
+            drawn_end = Some(b);
             any = true;
-            if round_ends { circle(&mut dots, a.0, a.1); circle(&mut dots, b.0, b.1); any_dot = true; }
         }
         lap(0, &mut sp);
         if any { if let Ok(path) = pb.build() { lap(1, &mut sp); out.push(path); } }
@@ -1242,5 +1269,36 @@ mod tests {
         assert_eq!((s["open"].as_str(), s["gerbers"].as_bool(), s["empty"].as_str()), (Some("board"), Some(true), Some("No Gerber files in this project yet")));
         let plain = state_json(&serde_json::json!({"open": "board", "key": "0|/p|"}), None, 0);
         assert!(plain.get("gerbers").is_none() && plain.get("empty").is_none());
+    }
+    #[test] fn wide_bent_traces_use_single_round_stroke_path_without_dot_overlays() {
+        // Multi-segment bent trace at high zoom (width = 2 * 100 * 0.08 = 16 px):
+        // must tessellate into 1 single round-capped/round-joined stroke path (no separate fill dots path),
+        // and duplicate zero-length pads/vias must deduplicate cleanly.
+        let v = View { cx: 500., cy: 500., scale: 0.08 };
+        let o = point(px(0.), px(0.));
+        let trace = Chunk {
+            layer: 5, color: 0x00f0ff, alpha: 0.85, r: 100.,
+            caps: vec![
+                0., 0., 400., 0., 100.,
+                400., 0., 700., 300., 100.,
+                700., 300., 700., 800., 100.,
+            ],
+            ..Default::default()
+        };
+        let (paths, culled) = chunk_paths(&trace, &v, o, 400., 400., 50., None);
+        assert!(!culled);
+        assert_eq!(paths.len(), 1, "strokes emit one single round-cap/join path, never a second overlapping dot fill");
+
+        let dup_vias = Chunk {
+            layer: 23, color: 0x1e78ff, alpha: 1.0, r: 150.,
+            caps: vec![
+                500., 500., 500., 500., 150.,
+                500., 500., 500., 500., 150.,
+                600., 500., 600., 500., 150.,
+            ],
+            ..Default::default()
+        };
+        let (dot_paths, _) = chunk_paths(&dup_vias, &v, o, 400., 400., 50., None);
+        assert_eq!(dot_paths.len(), 1, "duplicate zero-length dots deduplicate and tessellate cleanly");
     }
 }
