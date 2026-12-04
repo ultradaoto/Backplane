@@ -1,47 +1,39 @@
 //! M6 KiCad side: a project's design files, the plot actor behind `kicad.watch` / `kicad.info`, and (next) KiCad IPC.
 //! `files::start` registers it (the one line main.rs calls); no signal is sent to any process here.
-pub mod bj;
+pub use bp_kicad_core::{
+    bj, board, cad, checks, drawings, fl, glb, hostlibs, kexport, kipc, kserve,
+    ksim_log, ksim_wave, locks, mem, mesh, nng, plot, png, proto, release,
+    review, schematic, schlint, sexpr, stepglb, strokefont, strokefont_data,
+};
+pub mod gerber;
+pub mod ksim;
+pub mod progress;
+pub mod render;
+pub mod solid;
 pub mod bom;
-pub mod cad;
-pub mod drawings;
 pub mod canonical;
-pub mod checks;
 pub mod embed;
 pub mod remote;
 pub mod remote_embed;
-pub mod hostlibs;
 pub mod ipc;
 pub mod kedit;
-pub mod ksim;
-pub mod ksim_log;
+pub mod knew;
 pub mod ksim_parts;
 pub mod ksim_tool;
-pub mod ksim_wave;
 pub mod kroute;
-pub mod kexport;
-pub mod kipc;
-pub mod kserve;
-pub mod locks;
-pub mod mem;
-pub mod nng;
-pub mod proto;
 pub mod boards;
-pub mod board;
-pub mod fl;
-pub mod glb;
-pub mod mesh;
 pub mod pcb3d;
-pub mod plot;
 pub mod plotgen;
 pub mod plotread;
 /// What the shared plot readers (plotgen, plotread; also built into bin/bp-plot, which has no altium/) ask of the Altium readers
 pub mod altium_hook {
     use crate::files::altium::{pcb, prj, sch};
     pub fn is_cfb(b: &[u8]) -> bool { crate::files::altium::is_cfb(b) }
-    /// a board (kind 0) or sheet's items and its board thickness (um; 0 for a sheet); `path` "" unknown
+    /// a board (kind 0 or NETCOLOR) or sheet's items and its board thickness (um; 0 for a sheet); `path` "" unknown
     pub fn items(kind: u32, b: &[u8], path: &str) -> Option<(Vec<super::board::Item>, u32)> {
-        let its = if kind == 0 { pcb::items(b) } else if path.is_empty() { sch::items(b) } else { sch::items_in(b, sch::Ctx::of_path(path)) }?;
-        Some((its, if kind == 0 { pcb::thickness_um(b) } else { 0 }))
+        let is_board = kind == 0 || kind == super::plotgen::NETCOLOR;
+        let its = if is_board { pcb::items(b) } else if path.is_empty() { sch::items(b) } else { sch::items_in(b, sch::Ctx::of_path(path)) }?;
+        Some((its, if is_board { pcb::thickness_um(b) } else { 0 }))
     }
     pub fn sheets(b: &[u8]) -> Vec<(String, String)> { sch::sheets(b) }
     pub fn sheet_file(p: &str) -> String { crate::files::altium::sheet_file(p) }
@@ -49,29 +41,17 @@ pub mod altium_hook {
     pub fn sheet_boxes(b: &[u8]) -> Vec<(f32, f32, f32, f32)> { sch::sheet_boxes(b) }
     pub fn refdes(b: &[u8]) -> Vec<String> { sch::parts(b).into_iter().map(|p| p.refdes).collect() }
 }
-pub mod png;
-pub mod render;
 pub mod vrender;
-pub mod schematic;
-pub mod sexpr;
-pub mod solid;
 pub mod solidread;
-pub mod stepglb;
-pub mod strokefont;
-pub mod strokefont_data;
 pub mod project;
-pub mod release;
-pub mod review;
 pub mod watch;
 pub mod xprobe;
 pub mod reload;
 pub mod comment;
-pub mod progress;
 pub mod findings;
 pub mod checkrun;
 pub mod savegate;
 pub mod edchecks;
-pub mod gerber;
 pub mod geomguard;
 pub mod coedit;
 pub mod follow;

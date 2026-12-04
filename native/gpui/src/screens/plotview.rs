@@ -4,6 +4,7 @@
 use super::plot::{Chunk, Frame, View};
 use crate::{hub::Command, theme, Backplane};
 use gpui::{prelude::*, *};
+use lyon::tessellation::{LineCap, LineJoin};
 use crate::mouse::{Action, Scroll};
 
 #[derive(Default)]
@@ -197,31 +198,57 @@ fn chunk_paths(c: &Chunk, v: &View, o: Point<Pixels>, w: f32, h: f32, pad: f32, 
     if !c.caps.is_empty() {
         let width = (c.caps[4] * 2. * v.scale).max(1.0);
         let rpx = width / 2.;
-        // a dot (a round pad, a via, a hole) is a zero-length capsule: a butt-capped stroke of no length draws nothing, so it is a filled circle;
-        // a stroke wide enough to see gets round ends the same way
-        let round_ends = width >= 3.0;
+        // Real round line caps & joins via Lyon StrokeOptions: avoids both flat-cap tearing at trace corners
+        // (when duplicate end-cap circles caused `dots.build()` to fail) and double-alpha polka-dots on translucent layers.
+        let tol = (width * 0.015).clamp(0.05, 0.25);
+        let mut pb = PathBuilder::stroke(px(width)).with_style(PathStyle::Stroke(
+            gpui::StrokeOptions::default()
+                .with_line_width(width)
+                .with_line_cap(LineCap::Round)
+                .with_line_join(LineJoin::Round)
+                .with_tolerance(tol),
+        ));
+        let mut any = false;
+        // Zero-length capsules (round pads, vias, drill holes) have no stroke length, so they are drawn as filled circles.
+        // Deduplicate identical centers so coincident pads/vias never hand Lyon overlapping edges in a fill path.
         let n = ((6. + rpx * 2.) as usize).clamp(8, 32);
         let circle = |pb: &mut PathBuilder, x: f32, y: f32| {
             for k in 0..n { let t = std::f32::consts::TAU * k as f32 / n as f32; let q = point(o.x + px(x + rpx * t.cos()), o.y + px(y + rpx * t.sin())); if k == 0 { pb.move_to(q) } else { pb.line_to(q) } }
             pb.close();
         };
-        let mut pb = PathBuilder::stroke(px(width)); let mut any = false;
         let mut dots = PathBuilder::fill(); let mut any_dot = false;
+        let mut seen_dots: std::collections::HashSet<(u32, u32)> = std::collections::HashSet::new();
         let margin = 50. + rpx + pad;
         let near = |x: f32, y: f32| x >= -margin && x <= w + margin && y >= -margin && y <= h + margin;
         // where the last piece ended (plot units) and the pixel last drawn to: a polyline's pieces follow one another (plot.rs `path`)
         let mut last: Option<((f32, f32), (f32, f32))> = None;
+        // exact pixel endpoint of the last emitted stroke segment, so contiguous segments chain with `line_to` (LineJoin::Round)
+        let mut drawn_end: Option<(f32, f32)> = None;
         for s in c.caps.chunks_exact(5) {
             let (a, b) = (v.to_px(s[0], s[1], w, h), v.to_px(s[2], s[3], w, h));
-            if s[0] == s[2] && s[1] == s[3] { last = None; if near(a.0, a.1) { circle(&mut dots, a.0, a.1); any_dot = true; } else { culled = true; } continue; }
+            if s[0] == s[2] && s[1] == s[3] {
+                last = None;
+                drawn_end = None;
+                if near(a.0, a.1) {
+                    if seen_dots.insert((s[0].to_bits(), s[1].to_bits())) {
+                        circle(&mut dots, a.0, a.1);
+                        any_dot = true;
+                    }
+                } else {
+                    culled = true;
+                }
+                continue;
+            }
             // (a piece of a polyline that ends within `FINE` of the pixel last drawn to adds nothing at this zoom: an arc's or a letter's many short pieces)
             let Some(a) = step(last, (s[0], s[1]), a, b) else { last = last.map(|l| ((s[2], s[3]), l.1)); continue };
             last = Some(((s[2], s[3]), b));
-            if !crosses(a, b, w, h, margin) { culled = true; continue; }
-            pb.move_to(point(o.x + px(a.0), o.y + px(a.1)));
+            if !crosses(a, b, w, h, margin) { drawn_end = None; culled = true; continue; }
+            if drawn_end != Some(a) {
+                pb.move_to(point(o.x + px(a.0), o.y + px(a.1)));
+            }
             pb.line_to(point(o.x + px(b.0), o.y + px(b.1)));
+            drawn_end = Some(b);
             any = true;
-            if round_ends { circle(&mut dots, a.0, a.1); circle(&mut dots, b.0, b.1); any_dot = true; }
         }
         lap(0, &mut sp);
         if any { if let Ok(path) = pb.build() { lap(1, &mut sp); out.push(path); } }
@@ -431,15 +458,20 @@ fn paint_lit(window: &mut Window, p: &super::plot::Pick, v: &View, o: Point<Pixe
 
 /// The canvas for a frame; its size comes from the layout, the camera from `Screens.plotview`.
 /// `slot` is the camera this canvas drives: 0 the Board/Schematic page, 1 and 2 a Split's schematic and board panes (`Screens::pv`).
-pub fn canvas_el(cx: &mut Context<Backplane>, slot: usize, focus: Option<FocusHandle>, light: bool, frame: &Frame, view: Option<View>, masks: crate::viewers::layers::Masks) -> AnyElement {
+pub fn canvas_el(cx: &mut Context<Backplane>, slot: usize, focus: Option<FocusHandle>, light: bool, gerbers: bool, frame: &Frame, view: Option<View>, masks: crate::viewers::layers::Masks) -> AnyElement {
     let c = |n: &str| theme::color(light, n);
     let chunks = frame.chunks.clone(); let fkey = frame.key.clone();
+    let net_color = crate::viewers::layers::is_net_color(&fkey);
     // the hub's masks decide which chunks are drawn, dimmed, and which one is painted last
     let order = crate::viewers::layers::plan(&chunks.iter().map(|c| c.layer).collect::<Vec<_>>(), &masks);
     let this = cx.entity();
-    let (key, off) = (frame.key.clone(), masks.off); let (key2, key3) = (key.clone(), key.clone());
+    let (key, off) = (frame.key.clone(), masks.off); let (key2, key3, key_kbd) = (key.clone(), key.clone(), key.clone());
     // a probe: the rest dims towards the canvas's ground, and what it lights gets an edge in the text's colour (light on the dark ground, dark on the light)
-    let (dim, edge): (Hsla, Hsla) = ({ let mut d = c("view"); d.a = PROBE_DIM; d.into() }, { let mut e = c("text"); e.a = 0.77; e.into() });
+    let (dim, edge): (Hsla, Hsla) = if net_color {
+        ({ let mut d = rgb(0x000000); d.a = PROBE_DIM; d.into() }, { let mut e = rgb(0x00ffff); e.a = 0.92; e.into() })
+    } else {
+        ({ let mut d = c("view"); d.a = PROBE_DIM; d.into() }, { let mut e = c("text"); e.a = 0.77; e.into() })
+    };
     let el = canvas(|b, _, _| b, move |_, b, window, cx| {
         let (w, h) = (f32::from(b.size.width), f32::from(b.size.height));
         this.update(cx, |app, _| { app.screens.pv(slot).bounds = Some(b); });
@@ -503,7 +535,7 @@ pub fn canvas_el(cx: &mut Context<Backplane>, slot: usize, focus: Option<FocusHa
             if let Some(p) = &lit { paint_lit(window, p, &v, b.origin, w, h); }
             // the routing plan's bands and regions over the board, read-only (the hub's mgmt.plan data; steering is in KiCad), only while the Plan panel is
             // open: drawn always, a proposed plan's grey corridors covered the board with nothing saying what they were or how to hide them (Nov 16)
-            if fkey.starts_with("0|") { let draw = this.update(cx, |app, _| if plan_shown(&app.screens.mgmt.peek()) { app.screens.mgmt.data("plan")["draw"].clone() } else { serde_json::Value::Null }); if !draw.is_null() { paint_plan(window, &draw, &v, b.origin, w, h); } }
+            if fkey.starts_with("0|") || fkey.starts_with("5|") { let draw = this.update(cx, |app, _| if plan_shown(&app.screens.mgmt.peek()) { app.screens.mgmt.data("plan")["draw"].clone() } else { serde_json::Value::Null }); if !draw.is_null() { paint_plan(window, &draw, &v, b.origin, w, h); } }
         });
         if let Some(t0) = t0 {
             let ms = t0.elapsed().as_secs_f32() * 1000.0;
@@ -513,9 +545,14 @@ pub fn canvas_el(cx: &mut Context<Backplane>, slot: usize, focus: Option<FocusHa
         // (a paint of the plot that was on show at the press is not it: the press asked for another)
         this.update(cx, |app, _| { if app.screens.plot_click.as_ref().map_or(false, |c| c.1 != fkey) { let (t, _) = app.screens.plot_click.take().unwrap(); app.m("plot_painted", serde_json::json!({"ms": (t.elapsed().as_secs_f64() * 1e6).round() / 1e3, "key": fkey.clone(), "chunks": chunks.len()})); } });
     }).size_full();
-    div().id(SharedString::from(format!("plot-{slot}"))).flex_1().min_h_0().bg(c("view")).child(el)
+    div().id(SharedString::from(format!("plot-{slot}"))).flex_1().min_h_0().bg(if net_color { rgb(0x000000) } else { c("view") }).child(el)
         .when_some(focus, |d, f| d.track_focus(&f).key_context("Viewer Plot").on_key_down(cx.listener(move |this, e: &KeyDownEvent, _, cx| {
-            // keys on the plot: arrows move the view, + and - zoom at the centre, 0 or Home fits again, Escape puts the tapped piece away
+            // keys on the plot: arrows move the view, + and - zoom at the centre, 0 or Home fits again, N toggles Net-Color / PDN on Boards, Escape puts the tapped piece away
+            let km = crate::mousecfg::mods(&e.keystroke.modifiers);
+            if e.keystroke.key.as_str() == "n" && !km.ctrl && !km.alt && !e.keystroke.modifiers.platform && crate::viewers::layers::supports_net_color(&key_kbd, gerbers) {
+                let _ = this.tx.try_send(Command::Action("view-net-color".into(), String::new()));
+                cx.notify(); return
+            }
             let pv = this.screens.pv(slot);
             let (Some(v), Some(b)) = (pv.view, pv.bounds) else { return };
             let (w, h) = (f32::from(b.size.width), f32::from(b.size.height));
@@ -751,7 +788,7 @@ pub fn probe_one(app: &mut Backplane, slot: usize, key: &str, card: &super::plot
     if key.is_empty() { return }
     let get = |k: &str| card.rows.iter().find(|r| r.0 == k).map(|r| r.1.clone()).filter(|v| !v.is_empty());
 
-    let board = |k: &str| k.starts_with("0|");
+    let board = |k: &str| k.starts_with("0|") || k.starts_with("5|");
     // (a schematic pin names its part as `symbol`: the part is probed)
     let net = get("net").and_then(|n| if board(key) { Some(n) } else if board(&card.src) { Some(format!("{}\u{1}{n}", card.src)) } else { None });
     // (a pin or a symbol is its part; a wire, label or junction is its connection)
@@ -1233,5 +1270,36 @@ mod tests {
         assert_eq!((s["open"].as_str(), s["gerbers"].as_bool(), s["empty"].as_str()), (Some("board"), Some(true), Some("No Gerber files in this project yet")));
         let plain = state_json(&serde_json::json!({"open": "board", "key": "0|/p|"}), None, 0);
         assert!(plain.get("gerbers").is_none() && plain.get("empty").is_none());
+    }
+    #[test] fn wide_bent_traces_use_single_round_stroke_path_without_dot_overlays() {
+        // Multi-segment bent trace at high zoom (width = 2 * 100 * 0.08 = 16 px):
+        // must tessellate into 1 single round-capped/round-joined stroke path (no separate fill dots path),
+        // and duplicate zero-length pads/vias must deduplicate cleanly.
+        let v = View { cx: 500., cy: 500., scale: 0.08 };
+        let o = point(px(0.), px(0.));
+        let trace = Chunk {
+            layer: 5, color: 0x00f0ff, alpha: 0.85, r: 100.,
+            caps: vec![
+                0., 0., 400., 0., 100.,
+                400., 0., 700., 300., 100.,
+                700., 300., 700., 800., 100.,
+            ],
+            ..Default::default()
+        };
+        let (paths, culled) = chunk_paths(&trace, &v, o, 400., 400., 50., None);
+        assert!(!culled);
+        assert_eq!(paths.len(), 1, "strokes emit one single round-cap/join path, never a second overlapping dot fill");
+
+        let dup_vias = Chunk {
+            layer: 23, color: 0x1e78ff, alpha: 1.0, r: 150.,
+            caps: vec![
+                500., 500., 500., 500., 150.,
+                500., 500., 500., 500., 150.,
+                600., 500., 600., 500., 150.,
+            ],
+            ..Default::default()
+        };
+        let (dot_paths, _) = chunk_paths(&dup_vias, &v, o, 400., 400., 50., None);
+        assert_eq!(dot_paths.len(), 1, "duplicate zero-length dots deduplicate and tessellate cleanly");
     }
 }
