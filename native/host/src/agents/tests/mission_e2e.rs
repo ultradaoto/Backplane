@@ -102,6 +102,12 @@ async fn scoped(hub: &Arc<Hub>, ag: &Arc<Agents>, extra: Value, tasks: Value) ->
     // each thread has its role's settings and belongs to the mission; only the validator is read-only
     assert_eq!((setting(&ev, &format!("effort.{s1}")), setting(&ev, &format!("review.ro.{s1}")), setting(&ev, &format!("review.ro.{val}"))), ("high".to_string(), String::new(), "pin".to_string()));
     for t in [&s1, &s2, &s3, &val] { assert_eq!(setting(&ev, &mission::of_key(t)), id, "{t}") }
+    // and from the commit that creates it, before its first message: an end that comes at once is still the mission's to take
+    for t in [&s1, &s2, &s3, &val] {
+        let bound = pos(&ev, "the thread is bound", |e| is(e, "SettingSet") && e["key"] == mission::of_key(t).as_str());
+        assert!(bound > pos(&ev, "the thread", |e| is(e, "ThreadCreated") && e["id"] == t.as_str()) && bound < pos(&ev, "its first message", |e| is(e, "MessagePosted") && e["thread"] == t.as_str()), "{t}");
+        assert_eq!(ev.iter().filter(|e| is(e, "SettingSet") && e["key"] == mission::of_key(t).as_str()).count(), 1, "{t} is bound once");
+    }
     // each is told its own part only; a later task gets the handoff of the task it needs; the validator gets the milestone's assertions and handoffs
     let (b1, b3, bv) = (brief_of(&ev, &s1), brief_of(&ev, &s3), brief_of(&ev, &val));
     assert!(b1.starts_with(&format!("[Backplane mission {id}] You are doing one task")) && b1.contains("Mission: A small sensor board.") && b1.contains("Task s1 (role schematic): Power\n\nDraw the power sheet."), "{b1}");
@@ -274,6 +280,54 @@ async fn scoped(hub: &Arc<Hub>, ag: &Arc<Agents>, extra: Value, tasks: Value) ->
     ag.shutdown();
 }
 
+/// A one-task mission at its validator: the mission and the validator's thread.
+async fn at_validator(hub: &Arc<Hub>, ag: &Arc<Agents>) -> (Mission, String) {
+    let ask = scoped(hub, ag, json!({}), json!([{"id":"w1","role":"worker","prompt":"Do the work.","asserts":["VAL-A-001"]}])).await;
+    ag.answer(&ask, APPROVE_YES).await.unwrap();
+    let m = mission_when(hub, "the validator", |m| !m.milestones[0].validator.is_empty()).await; let val = m.milestones[0].validator.clone(); (m, val)
+}
+
+/// The orchestrator's thread settled while its mission worked (it only waits, so it looks idle). A settled thread files what the hub sends
+/// it and starts no turn: the fix note brings it back first, then starts its turn, or the mission would wait for fixes nobody plans.
+#[tokio::test(flavor = "multi_thread")] async fn a_fix_note_reaches_a_settled_orchestrator() {
+    let (hub, ag, _sd) = mission_up("mi10", |w| codex_log(w)).await;
+    let (_, val) = at_validator(&hub, &ag).await;
+    ag.commit_events(vec![json!({"$":"ThreadSettled","id":T1,"manual":false,"at":now_s()})]).await;
+    assert!(ag.world().await.threads.get(T1).is_some_and(|t| t.settled), "the orchestrator's thread is settled");
+    let from = len(&hub).await;
+    let (ok, r) = call(&ag, &val, "mission_verdict", json!({"failed":["VAL-A-001"],"notes":"It does not work."})).await; assert!(ok, "{r}");
+    let ev = until(&hub, from, 60, |ev| ev.iter().any(|e| turn_is(e, "completed") && e["thread"] == T1)).await;
+    let back = pos(&ev, "the thread is brought back", |e| is(e, "ThreadUnsettled") && e["id"] == T1);
+    let note = pos(&ev, "the note", |e| is(e, "MessagePosted") && e["thread"] == T1 && e["role"] == "system");
+    let turn = pos(&ev, "its turn", |e| turn_is(e, "running") && e["thread"] == T1);
+    assert!(back < note && note < turn, "brought back, then told, then at work: {back} {note} {turn}");
+    assert_eq!(ev[note]["msg"], format!("t:{val}:mi-M1-r1")); assert!(ev[note]["text"].as_str().unwrap().contains("(fix round 1 of 3): VAL-A-001.\n\nIt does not work."), "{}", ev[note]);
+    assert!(ev.iter().any(|e| turn_is(e, "completed") && e["thread"] == T1), "the orchestrator's turn ran: {:?}", said(&ev));
+    assert!(!ag.world().await.threads.get(T1).is_some_and(|t| t.settled), "it is not settled any more");
+    let m = mission_when(&hub, "the note left the outbox", |m| m.outbox.is_empty() && m.told == ["M1-r1"]).await; assert!(m.state == State::Running && m.milestones[0].fixing, "{m:?}");
+    assert_eq!(told(&log_from(&hub, 0).await).len(), 1, "one note"); ag.shutdown();
+}
+
+/// A note counts as delivered by its marker, and the marker is written in the commit that posts the note: at no moment is the note in the
+/// thread and still owed (it would be sent twice), or marked and not in the thread (it would be lost).
+#[tokio::test(flavor = "multi_thread")] async fn the_told_marker_is_in_the_posts_commit() {
+    let (hub, ag, _sd) = mission_up("mi11", |w| codex_log(w)).await;
+    let (m, val) = at_validator(&hub, &ag).await; let mark = mission::told_key(&m.id, "M1-r1");
+    let (ok, r) = call(&ag, &val, "mission_verdict", json!({"failed":["VAL-A-001"],"notes":"It does not work."})).await; assert!(ok, "{r}");
+    let ev = until(&hub, 0, 60, |ev| !setting(ev, &mark).is_empty() && ev.iter().any(|e| turn_is(e, "completed") && e["thread"] == T1)).await;
+    assert_eq!(setting(&ev, &mark), "1", "the note's marker: {:?}", said(&ev));
+    // the marker lies inside the commit that starts the orchestrator's turn: after the message, before what that commit writes after it
+    let post = pos(&ev, "the note", |e| is(e, "MessagePosted") && e["thread"] == T1 && e["role"] == "system");
+    let at = pos(&ev, "its marker", |e| is(e, "SettingSet") && e["key"] == mark.as_str());
+    let last = pos(&ev, "the turn's input", |e| is(e, "SettingSet") && e["key"] == format!("fallback.input.{T1}").as_str());
+    assert!(post < at && at < last, "the marker is written with the message: {post} {at} {last}");
+    assert_eq!((told(&ev).len(), ev.iter().filter(|e| is(e, "SettingSet") && e["key"] == mark.as_str()).count()), (1, 1), "one message, one marker");
+    // delivered, the note is out of the outbox, and pumping the mission again sends nothing
+    let m = mission_when(&hub, "the note left the outbox", |m| m.outbox.is_empty() && m.told == ["M1-r1"]).await; assert!(m.milestones[0].fixing, "{m:?}");
+    ag.mission_pump(&m.id).await; tokio::time::sleep(Duration::from_millis(300)).await;
+    let ev = log_from(&hub, 0).await; assert_eq!(told(&ev).len(), 1, "one note, however often the mission is pumped: {:?}", told(&ev)); ag.shutdown();
+}
+
 fn ev_line(v: Value) -> String { format!("{v}\n") }
 fn kept(state: State, tasks: Vec<Task>) -> Mission {
     let mut m = Mission { id: "miA".into(), project: "p1".into(), brief: "A small board.".into(), thread: T1.into(), state, parallel: 1, contract: vec!["VAL-A-001".into()], ..Default::default() };
@@ -325,6 +379,26 @@ fn kept_log(w: &Path, n: usize, m: &Mission, extra: &str) -> String {
     let ev = log_from(&hub, 0).await; assert!(!ev.iter().any(|e| is(e, "AskClosed")) && count(&ev, "TaskDelegated") == 0, "the ask stays open and nothing starts");
     ag.answer("q7", APPROVE_YES).await.unwrap();
     mission_when(&hub, "approved after the restart, it runs", |m| done(m, "w1") && !m.milestones[0].validator.is_empty()).await; ag.shutdown();
+}
+
+/// The hub stopped a moment after it counted a note's first try and before the message was in the log: at the next start the note is sent
+/// again without waiting for its gap, as a new message, and leaves the outbox. The mission was paused meanwhile: it is still told what it
+/// is owed, and it stays paused.
+#[tokio::test(flavor = "multi_thread")] async fn a_restart_sends_a_note_that_was_still_owed() {
+    let child = tid(1);
+    let w1 = Task { id: "w1".into(), role: "worker".into(), prompt: "First.".into(), asserts: vec!["VAL-A-001".into()], state: TaskState::Done, thread: child.clone(), ..Default::default() };
+    let mut m = kept(State::Paused, vec![w1]); m.why = "paused by its orchestrator".into();
+    m.milestones[0].round = 1; m.milestones[0].failed = vec!["VAL-A-001".into()]; m.milestones[0].fixing = true;
+    assert!(m.note("M1-r1", "", &child, "Milestone M1 failed its validation: it does not work. Plan the fixes.")); m.tried("M1-r1", now_s());
+    let (hub, ag, _sd) = mission_up("mi12", |w| kept_log(w, 2, &m, "")).await;
+    let ev = until(&hub, 0, 60, |ev| !told(ev).is_empty() && ev.iter().any(|e| turn_is(e, "completed") && e["thread"] == T1)).await;
+    let note = told(&ev).first().cloned().cloned().unwrap_or_else(|| panic!("the owed note was not sent: {:?}", said(&ev)));
+    assert_eq!(note["msg"], format!("t:{child}:mi-M1-r1-2"), "the second try is a message of its own");
+    assert_eq!(note["text"], "Milestone M1 failed its validation: it does not work. Plan the fixes.");
+    assert!(ev.iter().any(|e| turn_is(e, "completed") && e["thread"] == T1), "the orchestrator's turn ran");
+    assert_eq!(setting(&ev, &mission::told_key("miA", "M1-r1")), "1");
+    let m = mission_when(&hub, "the note left the outbox", |m| m.outbox.is_empty() && m.told == ["M1-r1"]).await; assert_eq!(m.state, State::Paused, "{m:?}");
+    assert_eq!(told(&log_from(&hub, 0).await).len(), 1, "one note"); ag.shutdown();
 }
 
 /// A mission of `milestones` with one assertion, scoped and waiting for the person; the approval's ask id.
@@ -389,4 +463,187 @@ fn drc(unrouted: usize) -> Value { json!({"violations":[{"type":"silk_overlap","
     let ev = until(&hub, 0, 60, |ev| says(ev, "Mission complete")).await;
     assert!(says(&ev, "Mission complete") && says(&ev, "Milestone M2 passed Backplane's own checks: drc_zero, unrouted_zero."), "{:?}", said(&ev));
     assert_eq!((count(&ev, "TaskDelegated"), told(&ev).len()), (3, 1), "three tasks and never a validator"); ag.shutdown();
+}
+
+/// A task sends its result up while it is at work, as an agent does: the tool, called on its own thread in the middle of its turn. The task
+/// after it is handed that report (the checks marked as the worker's word, the values by name, what is left open by its number) and not
+/// the thread's last words, and so is the validator. A task that sent none hands off its last words, as before.
+#[tokio::test(flavor = "multi_thread")] async fn a_report_is_the_handoff_the_next_task_gets() {
+    let (hub, ag, sd) = mission_up("mi13", |w| codex_log(w)).await;
+    let ask = scoped(&hub, &ag, json!({}), json!([{"id":"w1","role":"worker","prompt":"ZQWAIT measure the outline.","asserts":["VAL-A-001"]}, {"id":"w2","role":"worker","prompt":"Place the holes.","needs":["w1"]}])).await;
+    ag.answer(&ask, APPROVE_YES).await.unwrap();
+    let m = mission_when(&hub, "the first task is at work", |m| m.task("w1").is_some_and(|t| t.state == TaskState::Running)).await; let (id, w1) = (m.id.clone(), thread_of(&m, "w1"));
+    // a report says what was done, and a task that may change files has checked something; a refused report records nothing
+    let check = json!({"name":"outline","how":"kicad_edit measure","result":"pass","evidence":"40.00 x 30.00 mm"});
+    let (ok, r) = call(&ag, &w1, "mission_report", json!({"checks":[check.clone()]})).await; assert!(!ok && err(&r).contains("a report needs `summary`"), "{r}");
+    let (ok, r) = call(&ag, &w1, "mission_report", json!({"summary":"Measured the outline."})).await; assert!(!ok && err(&r).contains("a report needs at least one check you ran"), "{r}");
+    let (ok, r) = call(&ag, &w1, "mission_report", json!({"summary":"Measured the outline.","checks":[{"name":"outline","result":"fine"}]})).await; assert!(!ok && err(&r) == "check outline: result must be pass, fail or not_run", "{r}");
+    let ev = log_from(&hub, 0).await; assert!(setting(&ev, &mission::report_key(&id, "w1")).is_empty() && !mission_in(&ev).unwrap().task("w1").unwrap().reported, "nothing is recorded yet");
+    // taken: it is kept beside the mission and the task is marked; a second report while the task is at work replaces the first
+    let (ok, r) = call(&ag, &w1, "mission_report", json!({"summary":"Measured the outline: 39 x 30.","checks":[check.clone()],"issues":["The corners are not rounded.", "The mounting holes are not placed."]})).await;
+    assert!(ok && r["task"] == "w1" && r["issues"] == json!(["w1#1", "w1#2"]), "{r}");
+    let (ok, r) = call(&ag, &w1, "mission_report", json!({"summary":"Measured the outline.","checks":[check.clone()],"values":{"outline_w_mm":40,"outline_h_mm":"30.0"},"issues":["The mounting holes are not placed."],"files":["board.kicad_pcb"]})).await;
+    assert!(ok && r["ok"] == true && r["task"] == "w1" && r["issues"] == json!(["w1#1"]) && r["note"].as_str().unwrap_or("").starts_with("Reported."), "{r}");
+    let ev = log_from(&hub, 0).await; let m = mission_in(&ev).unwrap(); let t = m.task("w1").unwrap();
+    assert!(t.reported && t.issues == ["The mounting holes are not placed."] && t.state == TaskState::Running && m.next() == crate::missions::Next::Wait, "a report marks the task and moves nothing: {m:?}");
+    let kept: Value = serde_json::from_str(&setting(&ev, &mission::report_key(&id, "w1"))).expect("the report is kept as JSON");
+    assert_eq!(kept, json!({"summary":"Measured the outline.","checks":[check.clone()],"values":{"outline_h_mm":"30.0","outline_w_mm":"40"},"issues":["The mounting holes are not placed."],"files":["board.kicad_pcb"]}), "the second report, a number kept as its text");
+    // the task ends: the next one is handed the report under the task's heading, and still told to end with its own
+    std::fs::write(sd.join("go"), "").unwrap();
+    let m = mission_when(&hub, "the next task starts", |m| done(m, "w1") && !thread_of(m, "w2").is_empty()).await;
+    let b2 = brief_of(&log_from(&hub, 0).await, &thread_of(&m, "w2"));
+    assert!(b2.contains("Handoffs from the tasks this one builds on:\n\n--- w1 ---\nMeasured the outline.\n\nChecks the worker ran (its own word, not verified by Backplane):\n- outline: pass. kicad_edit measure. 40.00 x 30.00 mm\n\nValues: outline_h_mm = 30.0; outline_w_mm = 40\n\nFiles it changed: board.kicad_pcb\n\nStill open:\n- w1#1: The mounting holes are not placed.\n\nBefore you end, call mission_report"), "{b2}");
+    assert!(!b2.contains("--- w1 ---\nre: ") && b2.ends_with("the next task sees of this one."), "the report, not the thread's last words: {b2}");
+    // ended, its result stands; the validator is handed the report too, told whose word it is, and the last words of the task that sent none
+    let (ok, r) = call(&ag, &w1, "mission_report", json!({"summary":"One more thing.","checks":[check]})).await; assert!(!ok && err(&r) == "task w1 has already ended", "{r}");
+    let m = mission_when(&hub, "the validator", |m| !m.milestones[0].validator.is_empty()).await; let bv = brief_of(&log_from(&hub, 0).await, &m.milestones[0].validator);
+    assert!(bv.contains("Reports are the workers' own words. Verify, do not trust them.\n\n--- w1 ---\nMeasured the outline.\n\nChecks the worker ran (its own word, not verified by Backplane):") && bv.contains("- w1#1: The mounting holes are not placed.\n\n--- w2 ---\nre: "), "{bv}");
+    assert!(m.task("w1").unwrap().reported && !m.task("w2").unwrap().reported && m.task("w1").unwrap().issues.len() == 1, "{m:?}");
+    ag.shutdown();
+}
+
+/// Only a task's thread reports, and only while its task is at work: not a thread of no mission, not the orchestrator, not a validator (it
+/// gives a verdict), not a task that has ended. A read-only task's thread is offered the tool like any other and may report having run no
+/// check: its role changes no file.
+#[tokio::test(flavor = "multi_thread")] async fn mission_report_is_refused_outside_a_task() {
+    let (hub, ag, sd) = mission_up("mi14", |w| codex_log(w)).await;
+    const NOT_ONE: &str = "mission_report is for a mission's task thread: this thread is not one";
+    let report = json!({"summary":"Read the board: the outline is closed."});
+    let (ok, r) = call(&ag, T1, "mission_report", report.clone()).await; assert!(!ok && err(&r) == NOT_ONE, "a thread of no mission: {r}");
+    let (ok, r) = call(&ag, T1, "mission_create", json!({"brief":"A small board.","roles":{"analyst":{"provider":"codex","read_only":true},"validator":{"provider":"codex","read_only":true}}})).await; assert!(ok, "{r}");
+    let (ok, r) = call(&ag, T1, "mission_contract", json!({"markdown":"- VAL-A-001: the outline is closed (read the board)."})).await; assert!(ok, "{r}");
+    let (ok, r) = call(&ag, T1, "mission_plan", json!({"milestones":[{"id":"M1","gates":["validator"],"tasks":[{"id":"a1","role":"analyst","prompt":"ZQWAIT read the board.","asserts":["VAL-A-001"]}]}]})).await; assert!(ok, "{r}");
+    let open = open_approval(&hub).await; assert_eq!(open.len(), 1, "one approval is open"); ag.answer(&open[0], APPROVE_YES).await.unwrap();
+    let m = mission_when(&hub, "the task is at work", |m| m.task("a1").is_some_and(|t| t.state == TaskState::Running)).await; let a1 = thread_of(&m, "a1");
+    assert_eq!(setting(&log_from(&hub, 0).await, &format!("review.ro.{a1}")), "pin", "the analyst's thread is read-only");
+    let (_, l) = rpc_mcp(&ag, &a1, "", "tools/list", json!({})).await;
+    assert!(l["result"]["tools"].as_array().is_some_and(|v| v.iter().any(|t| t["name"] == "mission_report")), "a read-only task's thread is offered the tool");
+    let (ok, r) = call(&ag, T1, "mission_report", report.clone()).await; assert!(!ok && err(&r) == NOT_ONE, "the orchestrator: {r}");
+    let (ok, r) = call(&ag, &a1, "mission_report", json!({"checks":[{"name":"outline","result":"pass"}]})).await; assert!(!ok && err(&r).contains("a report needs `summary`"), "{r}");
+    let (ok, r) = call(&ag, &a1, "mission_report", report.clone()).await; assert!(ok && r["task"] == "a1" && r["issues"] == json!([]), "a read-only task may have run no check: {r}");
+    std::fs::write(sd.join("go"), "").unwrap();
+    let m = mission_when(&hub, "the validator", |m| !m.milestones[0].validator.is_empty()).await; let val = m.milestones[0].validator.clone();
+    let (ok, r) = call(&ag, &val, "mission_report", report.clone()).await; assert!(!ok && err(&r) == "a validator answers with mission_verdict, not mission_report", "{r}");
+    let (ok, r) = call(&ag, &a1, "mission_report", report.clone()).await; assert!(!ok && err(&r) == "task a1 has already ended", "{r}");
+    let ev = log_from(&hub, 0).await; let bv = brief_of(&ev, &val);
+    assert!(bv.contains("Reports are the workers' own words. Verify, do not trust them.\n\n--- a1 ---\nRead the board: the outline is closed.\n\nFinish by calling `mission_verdict` once"), "{bv}");
+    assert_eq!(ev.iter().filter(|e| is(e, "SettingSet") && e["key"] == mission::report_key(&m.id, "a1").as_str()).count(), 1, "one report was taken");
+    assert!(told(&ev).is_empty(), "a report is not a message to the orchestrator: {:?}", told(&ev)); ag.shutdown();
+}
+
+/// The owner's loop, round by round, on one hub. The first milestone is planned in rounds and starts with a round of two tasks; one sends
+/// its report up with an issue left open. When the round has ended nothing is validated: the orchestrator is sent one note with what
+/// each task said. It cannot close the milestone over the open issue, so it plans a second round with a task that answers it, is sent
+/// that round's note, and closes: only then does the validator run, as for every milestone. The second milestone begins with nothing
+/// planned: the orchestrator is told what the first delivered, plans its first round, closes it, and its verdict ends the mission. The
+/// orchestrator's thread is sent exactly four notes, each once.
+#[tokio::test(flavor = "multi_thread")] async fn a_milestone_runs_in_rounds() {
+    let (hub, ag, sd) = mission_up("mi15", |w| codex_log(w)).await;
+    let (ok, c) = call(&ag, T1, "mission_create", json!({"brief":"A small board.","roles":{"worker":{"provider":"codex"},"validator":{"provider":"codex","read_only":true}},"rounds_per_milestone":2})).await; assert!(ok, "{c}");
+    let id = c["missionId"].as_str().unwrap().to_string();
+    let (ok, r) = call(&ag, T1, "mission_contract", json!({"markdown":"- VAL-A-001: the holes are placed (read the board).\n- VAL-B-001: the outline is closed (measure it)."})).await; assert!(ok, "{r}");
+    // what a plan in rounds must have: the first milestone its first round, and one that begins empty what it answers for, with the validator
+    let first = json!({"id":"M1","rounds":true,"gates":["validator"],"tasks":[
+        {"id":"a1","role":"worker","title":"Outline","prompt":"ZQWAIT measure the outline.","asserts":["VAL-A-001"]}, {"id":"a2","role":"worker","prompt":"Check the stackup."}]});
+    for (ms, why) in [(json!([{"id":"M1","rounds":true,"gates":["validator"],"covers":["VAL-A-001","VAL-B-001"],"tasks":[]}]), "the first milestone needs its first round of tasks"),
+        (json!([first.clone(), {"id":"M2","rounds":true,"gates":["validator"]}]), "milestone M2 begins with no task: name the assertions it answers for (covers)"),
+        (json!([first.clone(), {"id":"M2","gates":["validator"],"covers":["VAL-B-001"]}]), "milestone M2 has no task"),
+        (json!([first.clone(), {"id":"M2","rounds":true,"gates":["validator"],"covers":["VAL-C-009"]}]), "milestone M2 covers VAL-C-009, which is not in the contract")] {
+        let (ok, r) = call(&ag, T1, "mission_plan", json!({"milestones":ms})).await; assert!(!ok && err(&r).contains(why), "{why}: {r}");
+    }
+    let (ok, r) = call(&ag, T1, "mission_plan", json!({"milestones":[first, {"id":"M2","title":"Layout","rounds":true,"gates":["validator"],"covers":["VAL-B-001"]}]})).await; assert!(ok, "{r}");
+    let ev = log_from(&hub, 0).await; let ask = ev.iter().find(|e| is(e, "AskOpened") && e["tool"] == APPROVE_TOOL).expect("the person is asked").clone();
+    let detail = ask["detail"].as_str().unwrap();
+    assert!(detail.contains("\n\nM1: planned in rounds (at most 2); first round: Outline (worker), a2 (worker)\nGates: validator") && detail.contains("\n\nM2 Layout: planned in rounds when it is reached (at most 2); answers for VAL-B-001\nGates: validator"), "the person approves the bound, not tasks nobody has planned: {detail}");
+    ag.answer(ask["id"].as_str().unwrap(), APPROVE_YES).await.unwrap();
+
+    // round 1: the first task sends its report up with an issue left open; no round is planned and nothing is closed while it is at work
+    let m = mission_when(&hub, "the first task is at work", |m| m.task("a1").is_some_and(|t| t.state == TaskState::Running)).await; let a1 = thread_of(&m, "a1");
+    let more = |tid: &str, answers: &[&str]| json!({"milestone":"M1","tasks":[{"id":tid,"role":"worker","prompt":"Place the mounting holes.","needs":["a1"],"answers":answers}]});
+    let (ok, r) = call(&ag, T1, "mission_round", more("b1", &[])).await; assert!(!ok && err(&r) == "round 1 of M1 is still at work: wait for Backplane's note", "{r}");
+    let (ok, r) = call(&ag, T1, "mission_close", json!({"milestone":"M1"})).await; assert!(!ok && err(&r) == "round 1 of M1 is still at work: wait for Backplane's note", "{r}");
+    let check = json!({"name":"outline","how":"kicad_edit measure","result":"pass","evidence":"40.00 x 30.00 mm"});
+    let (ok, r) = call(&ag, &a1, "mission_report", json!({"summary":"Measured the outline.","checks":[check],"issues":["The mounting holes are not placed."]})).await; assert!(ok && r["issues"] == json!(["a1#1"]), "{r}");
+    std::fs::write(sd.join("go"), "").unwrap();
+    // the round has ended: one note to the orchestrator, from the round's last task, with the report and the last words of the task that sent none
+    let turns = |ev: &[Value]| ev.iter().filter(|e| turn_is(e, "completed") && e["thread"] == T1).count();
+    let ev = until(&hub, 0, 90, |ev| told(ev).len() == 1 && turns(ev) >= 1).await; let m = mission_in(&ev).unwrap();
+    let note = told(&ev).first().cloned().cloned().unwrap_or_else(|| panic!("no round note: {:?} {m:?}", said(&ev))); let a2 = thread_of(&m, "a2");
+    assert_eq!(note["msg"], format!("t:{a2}:mi-plan-M1-w0")); let text = note["text"].as_str().unwrap();
+    assert!(text.starts_with(&format!("[Backplane mission {id}] Round 1 of milestone M1 has ended: 2 tasks done.\n\n--- a1 ---\nMeasured the outline.\n\nChecks the worker ran (its own word, not verified by Backplane):\n- outline: pass. kicad_edit measure. 40.00 x 30.00 mm\n\nStill open:\n- a1#1: The mounting holes are not placed.\n\n--- a2 ---\nNo report. Its last message: re: [Backplane mission {id}] You are doing one task")), "{text}");
+    assert!(text.ends_with("\n\nOpen issues not yet answered:\n- a1#1: The mounting holes are not placed.\nNow either plan the next round (mission_round: small tasks, each naming its files, what it needs and the issue it answers) or close the milestone (mission_close) so it is checked and validated. Do not do the work yourself. The next round would be round 2 of at most 2."), "{text}");
+    assert!(done(&m, "a1") && done(&m, "a2") && m.milestones[0].validator.is_empty() && !m.milestones[0].closing && m.next() == crate::missions::Next::Plan("M1".into()), "the round is done and nothing is validated: {m:?}");
+    assert_eq!((count(&ev, "TaskDelegated"), count(&ev, "TaskDelivered")), (2, 2), "two tasks, no validator");
+    // the note was put in the mission's outbox by the commit that recorded the end of the round's last task
+    let end = pos(&ev, "a2 done", |e| is(e, "TaskStateSet") && e["task"] == task_id_of(&ev, &a2).as_str() && e["state"] == "done");
+    let owed: Mission = serde_json::from_str(ev[end..].iter().find(|e| is(e, "SettingSet") && e["key"] == mission::key(&id).as_str()).expect("the mission is saved with the end")["value"].as_str().unwrap()).unwrap();
+    assert!(owed.outbox.len() == 1 && owed.outbox[0].key == "plan-M1-w0" && owed.outbox[0].tries == 0 && done(&owed, "a2"), "{owed:?}");
+    let (ok, st) = call(&ag, T1, "mission_status", json!({})).await; assert!(ok && st["next"] == "plan the next round of milestone M1 (mission_round) or close it (mission_close)", "{st}");
+
+    // the orchestrator cannot close over the open issue, cannot dismiss it without a reason, and nobody can validate what is not closed
+    let (ok, r) = call(&ag, T1, "mission_close", json!({"milestone":"M1"})).await;
+    assert!(!ok && err(&r) == "milestone M1 cannot close: unanswered issues a1#1. Plan a task that answers them (mission_round, answers) or dismiss each with a reason (mission_close, dismiss)", "{r}");
+    let (ok, r) = call(&ag, T1, "mission_close", json!({"milestone":"M1","dismiss":[{"issue":"a1#1","why":" "}]})).await; assert!(!ok && err(&r).contains("dismissing a1#1 needs a reason"), "{r}");
+    let (ok, r) = call(&ag, T1, "mission_close", json!({"milestone":"M2"})).await; assert!(!ok && err(&r) == "milestone M2 is not the one at work (M1)", "{r}");
+    let (ok, r) = call(&ag, &a1, "mission_close", json!({"milestone":"M1","dismiss":[{"issue":"a1#1","why":"It is fine."}]})).await; assert!(!ok && err(&r).contains("only the thread that created the mission"), "a task does not close its milestone: {r}");
+    let (ok, r) = call(&ag, &a1, "mission_verdict", json!({"failed":[]})).await; assert!(!ok && err(&r).contains("only the validator"), "{r}");
+    let (ok, r) = call(&ag, T1, "mission_fix", more("f1", &[])).await; assert!(!ok && err(&r).contains("is not waiting for fix tasks"), "{r}");
+    // round 2 is planned from the report: its task answers the issue by name
+    let (ok, r) = call(&ag, &a1, "mission_round", more("b1", &["a1#1"])).await; assert!(!ok && err(&r).contains("only the thread that created the mission"), "only the orchestrator plans a round: {r}");
+    let (ok, r) = call(&ag, T1, "mission_round", more("b1", &["a1#2"])).await; assert!(!ok && err(&r).starts_with("task b1 answers a1#2, which no report raised"), "{r}");
+    let (ok, r) = call(&ag, T1, "mission_round", json!({"milestone":"M1","tasks":[]})).await; assert!(!ok && err(&r) == "a round needs at least one task", "{r}");
+    let ev = log_from(&hub, 0).await; assert!(mission_in(&ev).unwrap().milestones[0].tasks.len() == 2 && count(&ev, "TaskDelegated") == 2 && told(&ev).len() == 1, "a refused round and a refused close change nothing");
+    let (ok, r) = call(&ag, T1, "mission_round", more("b1", &["a1#1"])).await; assert!(ok && r["ok"] == true && r["milestone"] == "M1" && r["round"] == 2 && r["tasks"] == json!(["b1"]), "{r}");
+    let ev = until(&hub, 0, 90, |ev| told(ev).len() == 2 && turns(ev) >= 2).await; let m = mission_in(&ev).unwrap();
+    assert_eq!(told(&ev).len(), 2, "the second round's note: {:?} {m:?}", said(&ev)); let (note, b1) = (told(&ev)[1].clone(), thread_of(&m, "b1"));
+    assert_eq!(note["msg"], format!("t:{b1}:mi-plan-M1-w1")); let text = note["text"].as_str().unwrap();
+    assert!(text.starts_with(&format!("[Backplane mission {id}] Round 2 of milestone M1 has ended: 1 task done.\n\n--- b1 ---\nNo report. Its last message: re: ")) && !text.contains("\n--- a1 ---\n") && text.contains("\n\nOpen issues not yet answered: none.\nNow either plan the next round"), "{text}");
+    assert!(text.ends_with("This was round 2 of at most 2, the last this mission allows the milestone: close it (every open issue dismissed with a reason), or pause the mission for the person (mission_control)."), "{text}");
+    let t = m.task("b1").unwrap(); assert!(t.wave == 1 && t.round == 0 && t.answers == ["a1#1"] && m.milestones[0].wave == 1 && m.unanswered("M1").is_empty(), "{m:?}");
+    assert!(brief_of(&ev, &b1).contains("--- a1 ---\nMeasured the outline."), "a round's task is handed the report of the task it needs: {}", brief_of(&ev, &b1));
+    let (ok, r) = call(&ag, T1, "mission_round", json!({"milestone":"M1","tasks":[{"id":"c9","role":"worker","prompt":"One more."}]})).await;
+    assert!(!ok && err(&r) == "milestone M1 has had 2 rounds, the most this mission allows: close it (mission_close) or pause for the person", "{r}");
+    assert_eq!(count(&ev, "TaskDelegated"), 3, "three tasks so far, and still no validator");
+
+    // closed, the milestone is judged as every milestone is: its validator is handed the last round and told of the rounds before it
+    let (ok, r) = call(&ag, T1, "mission_close", json!({"milestone":"M1"})).await; assert!(ok && r["ok"] == true && r["milestone"] == "M1" && r["next"] == "validation", "{r}");
+    let m = mission_when(&hub, "M1 reaches its validator", |m| !m.milestones[0].validator.is_empty()).await; let val = m.milestones[0].validator.clone();
+    assert!(m.milestones[0].closing && !m.milestones[0].passed && m.at == 0, "closing passes nothing: {m:?}");
+    let ev = log_from(&hub, 0).await; let bv = brief_of(&ev, &val);
+    assert!(title_of(&ev, &val) == "Validate M1" && setting(&ev, &format!("review.ro.{val}")) == "pin" && bv.contains("- VAL-A-001: the holes are placed") && !bv.contains("VAL-B-001"), "{bv}");
+    assert!(bv.contains("\n\n--- b1 ---\nre: ") && !bv.contains("\n--- a1 ---\n") && bv.contains("\n\nThis milestone was planned in rounds. The tasks before those above, whose work is part of what you judge:\n- a1: Outline (round 1): done\n- a2 (round 1): done\n\nFinish by calling `mission_verdict` once"), "{bv}");
+    let (ok, r) = call(&ag, T1, "mission_round", more("c1", &[])).await; assert!(!ok && err(&r).starts_with("milestone M1 is closing: it is being validated"), "{r}");
+    let (ok, r) = call(&ag, &val, "mission_verdict", json!({"failed":[],"notes":"All hold."})).await; assert!(ok, "{r}");
+
+    // the second milestone begins with nothing planned: the orchestrator is told what the first delivered, and plans its first round
+    let ev = until(&hub, 0, 90, |ev| told(ev).len() == 3 && turns(ev) >= 3).await; let m = mission_in(&ev).unwrap();
+    assert_eq!(told(&ev).len(), 3, "the note that begins M2: {:?} {m:?}", said(&ev)); let note = told(&ev)[2].clone();
+    assert_eq!(note["msg"], format!("t:{b1}:mi-plan-M2-start")); let text = note["text"].as_str().unwrap();
+    assert!(text.starts_with(&format!("[Backplane mission {id}] Milestone M2 (Layout) begins: nothing is planned for it yet. It answers for VAL-B-001.\n\nWhat milestone M1 delivered:\n- a1: Outline (done): Measured the outline.\n- a2 (done): no report; its last message: re: ")) && text.contains("\n- b1 (done): no report; its last message: re: "), "{text}");
+    assert!(text.ends_with("\n\nNow plan its first round (mission_round: small tasks, each naming its files and what it needs), from the design as it is now. Do not do the work yourself. The milestone may have at most 2 rounds; when its work is done, close it (mission_close) so it is checked and validated."), "{text}");
+    assert!(says(&ev, "Milestone M1 passed its validation.") && m.milestones[0].passed && m.at == 1 && m.milestones[1].tasks.is_empty() && m.state == State::Running, "{m:?}");
+    let (ok, st) = call(&ag, T1, "mission_status", json!({})).await; assert!(ok && st["next"] == "plan the first round of milestone M2 (mission_round)" && st["milestone"] == "M2", "{st}");
+    let (ok, r) = call(&ag, T1, "mission_close", json!({"milestone":"M2"})).await; assert!(!ok && err(&r) == "milestone M2 has no task yet: plan its first round (mission_round)", "{r}");
+    let (ok, r) = call(&ag, T1, "mission_round", json!({"milestone":"M2","tasks":[{"id":"c1","role":"worker","title":"Close the outline","prompt":"Close the outline.","needs":["b1"]}]})).await;
+    assert!(ok && r["round"] == 1 && r["tasks"] == json!(["c1"]), "its first round is round 1: {r}");
+    let ev = until(&hub, 0, 90, |ev| told(ev).len() == 4 && turns(ev) >= 4).await; let m = mission_in(&ev).unwrap();
+    assert_eq!(told(&ev).len(), 4, "the note of M2's first round: {:?} {m:?}", said(&ev)); let (note, c1) = (told(&ev)[3].clone(), thread_of(&m, "c1"));
+    assert_eq!(note["msg"], format!("t:{c1}:mi-plan-M2-w0"));
+    assert!(note["text"].as_str().unwrap().starts_with(&format!("[Backplane mission {id}] Round 1 of milestone M2 (Layout) has ended: 1 task done.\n\n--- c1 ---\nNo report. Its last message: re: ")), "{note}");
+    assert!(m.task("c1").is_some_and(|t| t.wave == 0) && m.milestones[1].wave == 0 && title_of(&ev, &c1) == "c1: Close the outline" && brief_of(&ev, &c1).contains("--- b1 ---\nre: "), "{m:?}");
+    let (ok, r) = call(&ag, T1, "mission_close", json!({"milestone":"M2"})).await; assert!(ok, "{r}");
+    let m = mission_when(&hub, "M2 reaches its validator", |m| m.at == 1 && !m.milestones[1].validator.is_empty()).await; let val2 = m.milestones[1].validator.clone();
+    let bv = brief_of(&log_from(&hub, 0).await, &val2);
+    assert!(bv.contains("against the design as it is now:\n- VAL-B-001: the outline is closed") && bv.contains("\n\n--- c1 ---\nre: ") && !bv.contains("planned in rounds"), "what the milestone covers is the validator's to check: {bv}");
+    let (ok, r) = call(&ag, &val2, "mission_verdict", json!({"failed":[]})).await; assert!(ok, "{r}");
+    let ev = until(&hub, 0, 60, |ev| says(ev, "Mission complete")).await; assert!(says(&ev, "Mission complete: every milestone passed its validation."), "{:?}", said(&ev));
+    tokio::time::sleep(Duration::from_millis(500)).await; ag.mission_pump(&id).await;
+    // done: four tasks and two validators; the orchestrator was sent the four notes, each once, each marked as told, and nothing else
+    let ev = log_from(&hub, 0).await; let m = mission_in(&ev).unwrap();
+    assert!(m.state == State::Done && m.milestones.iter().all(|x| x.passed && x.closing) && m.outbox.is_empty(), "{m:?}");
+    assert_eq!(m.told, ["plan-M1-w0", "plan-M1-w1", "plan-M2-start", "plan-M2-w0"]);
+    assert_eq!(told(&ev).iter().map(|e| e["msg"].as_str().unwrap_or("").to_string()).collect::<Vec<_>>(), [format!("t:{a2}:mi-plan-M1-w0"), format!("t:{b1}:mi-plan-M1-w1"), format!("t:{b1}:mi-plan-M2-start"), format!("t:{c1}:mi-plan-M2-w0")], "exactly these, each once");
+    for k in ["plan-M1-w0", "plan-M1-w1", "plan-M2-start", "plan-M2-w0"] { assert_eq!(ev.iter().filter(|e| is(e, "SettingSet") && e["key"] == mission::told_key(&id, k).as_str()).count(), 1, "{k} is marked once") }
+    assert_eq!((count(&ev, "TaskDelegated"), count(&ev, "AskOpened")), (6, 1)); assert_eq!(setting(&ev, &format!("mission.done.{id}")), "1");
+    ag.shutdown();
 }

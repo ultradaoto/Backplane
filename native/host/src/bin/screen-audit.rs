@@ -45,6 +45,8 @@ mod settings { pub mod order { pub use crate::order_view::*; } pub mod models {
 #[path="../present/layout.rs"] mod layout;
 #[path="../present/rail.rs"] mod rail;
 #[path="../present/viewer.rs"] mod viewer;
+// the panels list a mission's milestones and tasks (present/panels.rs): the mission as data, which starts nothing and reads no file
+#[path="../missions.rs"] #[allow(dead_code)] mod missions;
 #[path="../present/panels.rs"] mod panels;
 #[path="../present/ready.rs"] pub mod ready;
 mod identity_context {
@@ -68,6 +70,8 @@ mod skillx { pub use crate::skillx_model_ as model; }
 #[path="../agents/review_mode.rs"] pub mod review_mode_;
 #[path="../agents/unanswered.rs"] pub mod unanswered_;
 #[path="../agents/budget.rs"] pub mod budget_;
+// (agents/quota.rs names its sibling `super::budget`; its parent here is this file)
+pub use budget_ as budget;
 #[path="../agents/quota.rs"] pub mod quota_;
 #[path="../agents/speed.rs"] pub mod speed_;
 #[path="../agents/ask.rs"] pub mod ask_;

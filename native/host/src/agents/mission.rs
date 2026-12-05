@@ -1,32 +1,48 @@
 //! Missions in the hub: the tools an orchestrating thread plans one with, the person's approval, and the hub's own scheduling of it.
 //! The rules are `crate::missions` (pure); this file keeps a mission in the log and acts on what `Mission::next` says.
 //!
-//! - A mission is one setting, `mission.<id>` (its JSON); `mission.of.<thread>` names the mission a thread belongs to (its orchestrator, a
-//!   task's thread, a validator's); `mission.contract.<id>` is the contract's text.
+//! - A mission is one setting, `mission.<id>` (its JSON); `mission.of.<thread>` names the mission a thread belongs to (its orchestrator, set
+//!   by `mission_create`; a task's thread and a validator's, set in the commit that creates the thread); `mission.contract.<id>` is the
+//!   contract's text; `mission.report.<id>.<task>` is what a task reported.
 //! - `mission_create`, `mission_contract`, `mission_plan`: the calling thread scopes a mission. The plan is checked, then the person is asked
 //!   (an ask in that thread). Nothing runs before their yes.
 //! - Approved, the hub runs it (`mission_pump`): each task is a delegated task of the orchestrator's thread, started in a fresh thread with its
 //!   role's provider, model, effort, speed and read-only pin, and told only its own part (missions/brief.rs). A task's end is taken by the hub
 //!   (`mission_task_end`), not delivered to the orchestrator: its thread stays small however long the mission is.
+//! - A task's thread sends its result up with `mission_report` before it ends: what it did, the checks it says it ran, values by name, what
+//!   is still open. The tasks that need it and the validator are given that, not its thread's last words. It is the worker's word and
+//!   passes nothing.
 //! - A milestone whose tasks are done is checked by Backplane itself first (KiCad's ERC and DRC of the saved files, missions/gates.rs), then
 //!   judged by a fresh read-only validator, which answers with `mission_verdict`. What fails goes to the orchestrator as one note; it plans
 //!   fix tasks (`mission_fix`). Out of rounds, out of budget or a failed task: the mission pauses and says why.
+//! - A milestone may be planned in rounds (`rounds: true` in the plan). When a round's tasks are done nothing is validated: the orchestrator
+//!   is sent one note with what each task reported, and answers with `mission_round` (the next round, planned from those reports) or
+//!   `mission_close` (refused while a reported issue of any round is neither answered by a later task nor dismissed with a reason). Closed,
+//!   the milestone gets the same checks and validator as any other. One that begins with nothing planned is planned when the mission
+//!   reaches it, from a note that says what the milestone before it delivered.
+//! - What the hub owes a thread (that note) waits in the mission's own outbox, saved with the change that caused it. `mission_notes` sends
+//!   it with a marker (`mission.told.<id>.<key>`) in the message's own commit, and sends it again, whenever the mission is next pumped, while
+//!   the marker is missing; a note that reaches nobody in all its tries pauses the mission, which says so.
 //! - Every change is made under one lock and written as one commit, and `mission_repair` pumps every running mission at start, so a restart
 //!   between a task's end and the next task's start loses nothing.
 use super::{hub_id, lines::s, now_s, Agents};
-use crate::missions::{brief, gates, Milestone, Mission, Next, Role, State, Task, TaskState, VALIDATOR};
+use crate::missions::{brief, gates, issue_id, Dismissal, Milestone, Mission, Next, Report, Role, Said, State, Task, TaskState, NOTE_TRIES, VALIDATOR};
 use serde_json::{json, Value};
-use std::{collections::BTreeMap, sync::Arc};
+use std::{collections::{BTreeMap, HashSet}, sync::Arc};
 
 /// The ask the person approves a plan with.
 pub const APPROVE_TOOL: &str = "mission_approve";
 pub const APPROVE_YES: &str = "Approve and start";
 pub const APPROVE_NO: &str = "Not yet";
-pub const TOOLS: [&str; 7] = ["mission_create", "mission_contract", "mission_plan", "mission_status", "mission_fix", "mission_verdict", "mission_control"];
+pub const TOOLS: [&str; 10] = ["mission_create", "mission_contract", "mission_plan", "mission_status", "mission_round", "mission_close", "mission_fix", "mission_verdict", "mission_report", "mission_control"];
 
 pub fn key(id: &str) -> String { format!("mission.{id}") }
 pub fn of_key(thread: &str) -> String { format!("mission.of.{thread}") }
 pub fn contract_key(id: &str) -> String { format!("mission.contract.{id}") }
+/// The marker of a delivered note ("1"), written in the commit that posts the note's message: the note of this key reached its thread.
+pub fn told_key(id: &str, note: &str) -> String { format!("mission.told.{id}.{note}") }
+/// What a task of the mission reported (a `Report`'s JSON): beside the mission, so the mission itself stays small. Only the hub reads it.
+pub fn report_key(id: &str, task: &str) -> String { format!("mission.report.{id}.{task}") }
 /// Whether a setting is a mission itself (not one of its side keys).
 pub fn is_mission_key(k: &str) -> bool { k.strip_prefix("mission.").is_some_and(|r| !r.is_empty() && !r.contains('.')) }
 fn fail(m: &str) -> (bool, Value) { (false, json!({"error": m})) }
@@ -36,11 +52,12 @@ fn save(m: &Mission, at: u64) -> Value { set(key(&m.id), serde_json::to_string(m
 /// One mission changes at a time: a tool's change, a task's end and the pump never interleave.
 static GATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// A plan as an agent gives it, made a plan that has not started: no task is running, done or spent, whatever the JSON said.
+/// A plan as an agent gives it, made a plan that has not started: no task is running, done or spent, and no milestone has had a round, is
+/// closed or has dismissed anything, whatever the JSON said. What the agent plans is kept: `rounds`, `covers`, a task's `answers`.
 pub fn fresh_plan(mut milestones: Vec<Milestone>) -> Vec<Milestone> {
     for m in milestones.iter_mut() {
-        m.round = 0; m.failed.clear(); m.fixing = false; m.passed = false; m.validator.clear();
-        for t in m.tasks.iter_mut() { t.state = TaskState::Pending; t.thread.clear(); t.round = 0; t.spent_nano = 0; }
+        m.round = 0; m.failed.clear(); m.fixing = false; m.passed = false; m.validator.clear(); m.wave = 0; m.closing = false; m.dismissed.clear();
+        for t in m.tasks.iter_mut() { t.state = TaskState::Pending; t.thread.clear(); t.round = 0; t.spent_nano = 0; t.reported = false; t.issues.clear(); t.wave = 0; }
     }
     milestones
 }
@@ -71,6 +88,7 @@ pub fn status_json(m: &Mission) -> Value {
         Next::Dispatch(ids) => format!("starting {}", ids.join(", ")),
         Next::Validate(x) => format!("validating milestone {x}"),
         Next::Fix(x, failed) => format!("milestone {x} needs fix tasks (mission_fix) for: {}", failed.join(", ")),
+        Next::Plan(x) => if m.milestones.get(m.at).is_some_and(|ms| ms.tasks.is_empty()) { format!("plan the first round of milestone {x} (mission_round)") } else if m.milestones.get(m.at).is_some_and(|ms| ms.rounds_had() >= m.waves()) { format!("close milestone {x} (mission_close): it has had all its rounds") } else { format!("plan the next round of milestone {x} (mission_round) or close it (mission_close)") },
         Next::Wait => match m.state { State::Scoping => "being scoped: mission_contract, then mission_plan".into(), State::Awaiting => "waiting for the person's approval".into(), State::Paused => format!("paused: {}", m.why), _ => "tasks are at work".into() },
         Next::Ask(why) => format!("needs the person: {why}"),
         Next::Done => "done".into(),
@@ -92,17 +110,77 @@ impl Agents {
         let now = now_s();
         self.commit_events(vec![json!({"$":"ActivityLogged","thread":thread,"act":hub_id("mi", now, self.seq_n()),"tone":tone,"kind":"mission","summary":summary,"at":now})]).await
     }
-    /// A note to the orchestrator that starts its turn (as a task's result does).
-    async fn mission_tell(self: &Arc<Self>, m: &Mission, from: &str, tag: &str, text: &str) {
-        if let Err(e) = self.inbound("system", &m.thread, &format!("t:{from}:mi-{tag}"), text, (from.to_string(), "task".into(), String::new()), vec![]).await { eprintln!("mission {}: the orchestrator was not told: {e}", m.id) }
+    /// What the mission owes its threads is sent (its outbox: a note to the orchestrator starts its turn, as a task's result does). Called
+    /// with the lock held. A note has arrived when its marker is in the log. The marker goes in `inbound`'s `extra`, which every path that
+    /// posts the message commits with it (a thread that is idle, at work or settled; mail filed for a bot), so a note is never posted and
+    /// still owed. Where nothing is posted (an error, a full queue, a budget or quota hold, a thread that is moving to another machine) the
+    /// marker is missing and the note is sent again, as a new message, the next time the mission is pumped once NOTE_GAP_S has passed (a
+    /// task's end, a mission tool: no timer pumps it yet) or, without that wait, at the hub's next start (`mission_repair`). `tried`: the notes this run of the caller already sent. A
+    /// note that is out of tries pauses the mission, at the next such pump, and the person is told which thread to open.
+    async fn mission_notes(self: &Arc<Self>, m: &mut Mission, tried: &mut HashSet<String>) {
+        let mut unsaved = false;
+        for n in m.outbox.clone() {
+            let (now, tk) = (now_s(), told_key(&m.id, &n.key));
+            let arrived = !self.world().await.setting(&tk).is_empty();
+            if arrived { m.delivered(&n.key); unsaved = true; continue }
+            if tried.contains(&n.key) || !m.due(now).iter().any(|d| d.key == n.key) { continue }
+            // the try is counted and saved before the send: a hub that stops in the middle sends the next try, never this one twice
+            tried.insert(n.key.clone()); m.tried(&n.key, now);
+            self.commit_events(vec![save(m, now)]).await; unsaved = false;
+            let Some(n) = m.outbox.iter().find(|x| x.key == n.key).cloned() else { continue };
+            let (to, id) = (m.note_to(&n), n.msg());
+            // a settled thread files what the hub sends it and starts no turn (mailroom.rs): this note is work for it, so it is brought back first
+            let settled = self.world().await.threads.get(&to).map_or(false, |t| t.settled);
+            if settled { self.commit_events(vec![json!({"$":"ThreadUnsettled","id":to,"at":now})]).await }
+            let sent = self.inbound("system", &to, &id, &n.text, (n.from.clone(), "task".into(), String::new()), vec![set(tk.clone(), "1".into(), now)]).await;
+            let (mut arrived, ride) = { let w = self.world().await; let (told, ride) = (!w.setting(&tk).is_empty(), w.setting(&format!("ride.{to}")).to_string()); (told, ride) };
+            // on a copy of the hub (only the person starts a turn there) the message is posted and waits in the thread's ride, and `extra` is
+            // not written: the note is in the thread, so its marker is written now
+            let rides = super::codex::ride_read(&ride).iter().any(|(i, _)| *i == id);
+            if !arrived && rides { self.commit_events(vec![set(tk, "1".into(), now_s())]).await; arrived = true }
+            if arrived { m.delivered(&n.key); unsaved = true }
+            else { eprintln!("mission {}: note {} did not reach its thread (try {} of {NOTE_TRIES}){}", m.id, n.key, n.tries, match &sent { Err(e) => format!(": {e}"), Ok(()) => String::new() }) }
+        }
+        let mut say = None;
+        if let Some(n) = m.lost(now_s()) {
+            let to = m.note_to(&n); m.gave_up(&n.key);
+            if m.state == State::Running { let _ = m.pause(&format!("could not reach thread {to} with note {}", n.key)); }
+            unsaved = true; say = Some(brief::lost_note(&to, &n.key));
+        }
+        if unsaved { self.commit_events(vec![save(m, now_s())]).await }
+        if let Some(t) = say { self.mission_say(&m.thread, "warn", t).await }
     }
-    /// What each of `tasks` handed off: its delegated task's summary (its thread's last words).
+    /// What each of `tasks` said when it ended: its report when it sent one up, and its delegated task's summary (its thread's last words).
+    async fn mission_said(&self, m: &Mission, tasks: &[String]) -> Vec<Said> {
+        let last: Vec<(String, bool, String)> = { let w = self.world().await;
+            tasks.iter().filter_map(|id| { let t = m.task(id)?; if t.thread.is_empty() { return None } let k = w.tasks.values().find(|k| k.child == t.thread)?; Some((id.clone(), t.reported, k.summary.clone())) }).collect() };
+        let mut out = Vec::with_capacity(last.len());
+        for (id, reported, summary) in last {
+            // only a report of the run that counts: a failed run's report stays in the log, and its task is not marked as having reported
+            let report: Option<Report> = if reported { self.hub.setting(&report_key(&m.id, &id)).await.and_then(|v| serde_json::from_str(&v).ok()) } else { None };
+            out.push((id, report, summary));
+        }
+        out
+    }
+    /// What each of `tasks` handed off: its report as those after it read it (missions/brief.rs `report_text`) when it sent one up, else its
+    /// delegated task's summary (its thread's last words).
     async fn mission_handoffs(&self, m: &Mission, tasks: &[String]) -> Vec<(String, String)> {
-        let w = self.world().await;
-        tasks.iter().filter_map(|id| { let t = m.task(id)?; if t.thread.is_empty() { return None } let k = w.tasks.values().find(|k| k.child == t.thread)?; Some((id.clone(), k.summary.clone())) }).collect()
+        self.mission_said(m, tasks).await.into_iter().map(|(id, report, summary)| { let text = match &report { Some(r) => brief::report_text(r, &id), None => summary }; (id, text) }).collect()
+    }
+    /// A round of the milestone at work has ended, or the milestone begins with nothing planned (`Mission::next` says Plan): the note that
+    /// hands the orchestrator what the tasks said and asks for the next round is put in the outbox, once. The caller saves the mission with
+    /// the change that made it so (a task's end, a verdict), so the note is owed from that commit on, and `mission_notes` sends it. `last`:
+    /// a task whose end is being recorded by that same commit, and its last words (the log does not have them yet). False: no such note is
+    /// owed now (nothing is to be planned, or the note waits or was delivered), and nothing changed.
+    async fn mission_note_plan(&self, m: &mut Mission, last: Option<(&str, &str)>) -> bool {
+        let Some(ids) = m.plan_tasks() else { return false };
+        let mut said = self.mission_said(m, &ids).await;
+        if let Some((id, words)) = last { if let Some(x) = said.iter_mut().find(|x| x.0 == id) { x.2 = words.to_string() } }
+        m.note_plan(&said)
     }
 
-    /// The tool mission_create {brief, roles, budget_usd?, max_rounds?, parallel?}: the calling thread becomes the mission's orchestrator.
+    /// The tool mission_create {brief, roles, budget_usd?, max_rounds?, rounds_per_milestone?, parallel?}: the calling thread becomes the
+    /// mission's orchestrator.
     pub async fn tool_mission_create(self: &Arc<Self>, thread: &str, a: &Value) -> (bool, Value) {
         let _g = GATE.lock().await;
         if let Some(m) = self.mission_of(thread).await { if m.state != State::Done { return fail(&format!("this thread already belongs to mission {} ({}): one mission per thread", m.id, status_json(&m)["next"].as_str().unwrap_or(""))) } }
@@ -119,7 +197,7 @@ impl Agents {
         let project = { let w = self.world().await; match w.threads.get(thread) { Some(t) => t.project.clone(), None => return fail("unknown thread") } };
         let now = now_s(); let id = hub_id("mi", now, self.seq_n());
         let m = Mission { id: id.clone(), project, brief, thread: thread.to_string(), roles, budget_nano,
-            max_rounds: a.get("max_rounds").and_then(Value::as_u64).unwrap_or(0).min(10) as u32, parallel: a.get("parallel").and_then(Value::as_u64).unwrap_or(1).clamp(1, 4) as usize, ..Default::default() };
+            max_rounds: a.get("max_rounds").and_then(Value::as_u64).unwrap_or(0).min(10) as u32, max_waves: a.get("rounds_per_milestone").and_then(Value::as_u64).unwrap_or(0).min(24) as u32, parallel: a.get("parallel").and_then(Value::as_u64).unwrap_or(1).clamp(1, 4) as usize, ..Default::default() };
         self.commit_events(vec![save(&m, now), set(of_key(thread), id.clone(), now)]).await;
         (true, json!({"missionId": id, "state": "scoping", "next": "Write the validation contract first, from the brief alone: numbered, testable assertions (VAL-<GROUP>-<N>), each with how it is checked. Lock it with mission_contract. Only then plan milestones and tasks with mission_plan."}))
     }
@@ -131,15 +209,15 @@ impl Agents {
         if let Err(e) = m.lock(&text) { return fail(&e) }
         let now = now_s();
         self.commit_events(vec![save(&m, now), set(contract_key(&m.id), text, now)]).await;
-        (true, json!({"missionId": m.id, "assertions": m.contract, "next": "Plan with mission_plan: milestones of small tasks. Every assertion must be covered by a task, and every milestone ends at gates that judge it: the validator, or checks Backplane runs itself (erc_zero, drc_zero, unrouted_zero)."}))
+        (true, json!({"missionId": m.id, "assertions": m.contract, "next": "Plan with mission_plan: milestones of small tasks. Every assertion must be covered by a task or by the covers of a milestone, and every milestone ends at gates that judge it: the validator, or checks Backplane runs itself (erc_zero, drc_zero, unrouted_zero)."}))
     }
     /// The tool mission_plan {milestones}: checked, then the person is asked. Planning again before their answer replaces the plan and its ask.
     pub async fn tool_mission_plan(self: &Arc<Self>, thread: &str, a: &Value) -> (bool, Value) {
         let _g = GATE.lock().await;
         let mut m = match self.mission_mine(thread).await { Ok(m) => m, Err(e) => return fail(&e) };
         if m.state == State::Awaiting { let _ = m.revise(); }
-        if m.state != State::Scoping { return fail("the plan is set while the mission is being scoped; a running mission takes fix tasks (mission_fix)") }
-        let milestones: Vec<Milestone> = match serde_json::from_value(a.get("milestones").cloned().unwrap_or(Value::Null)) { Ok(v) => v, Err(e) => return fail(&format!("milestones must be a list of {{id, title?, gates, tasks: [{{id, role, title?, prompt, files?, asserts?, needs?}}]}}: {e}")) };
+        if m.state != State::Scoping { return fail("the plan is set while the mission is being scoped; a running mission takes the next round of a milestone planned in rounds (mission_round) and fix tasks (mission_fix)") }
+        let milestones: Vec<Milestone> = match serde_json::from_value(a.get("milestones").cloned().unwrap_or(Value::Null)) { Ok(v) => v, Err(e) => return fail(&format!("milestones must be a list of {{id, title?, gates, rounds?, covers?, tasks: [{{id, role, title?, prompt, files?, asserts?, needs?}}]}}: {e}")) };
         m.milestones = fresh_plan(milestones); m.at = 0;
         if let Err(e) = every_milestone_judged(&m) { return fail(&e) }
         if let Some(t) = m.milestones.iter().flat_map(|x| &x.tasks).find(|t| t.prompt.trim().is_empty()) { return fail(&format!("task {} has no prompt: a fresh thread knows only what its prompt says", t.id)) }
@@ -151,7 +229,9 @@ impl Agents {
         ev.push(json!({"$":"AskOpened","id":ask,"thread":thread,"kind":"input","tool":APPROVE_TOOL,"detail":brief::plan_summary(&m),"options":format!("{APPROVE_YES}\n{APPROVE_NO}"),"at":now}));
         ev.push(self.pending_ev(thread, 1, "", now).await);
         self.commit_events(ev).await;
-        (true, json!({"missionId": m.id, "state": "awaiting approval", "note": "The person was asked to approve the plan. End your turn: nothing starts before their yes, and Backplane runs the tasks itself once they give it. You are told when a milestone needs fix tasks or the mission ends."}))
+        // a plan with a milestone planned in rounds is told of the notes it will answer; any other plan reads what it always read
+        let rounds = if m.milestones.iter().any(|x| x.open) { "when a round of a milestone planned in rounds has ended or such a milestone begins with nothing planned (answer with mission_round or mission_close), " } else { "" };
+        (true, json!({"missionId": m.id, "state": "awaiting approval", "note": format!("The person was asked to approve the plan. End your turn: nothing starts before their yes, and Backplane runs the tasks itself once they give it. You are told {rounds}when a milestone needs fix tasks or the mission ends.")}))
     }
     /// The person answered the plan's ask.
     pub async fn mission_answer(self: &Arc<Self>, ask: &str, thread: &str, answer: &str) -> Result<(), String> {
@@ -174,6 +254,38 @@ impl Agents {
     pub async fn tool_mission_status(self: &Arc<Self>, thread: &str) -> (bool, Value) {
         match self.mission_of(thread).await { Some(m) => (true, status_json(&m)), None => fail("this thread has no mission") }
     }
+    /// The tool mission_round {milestone, tasks}: the next round of the milestone at work, which is planned in rounds, by the orchestrator,
+    /// once the round before has ended (or the first round of a milestone that begins with nothing planned). The rules are
+    /// `Mission::add_round`; the hub starts the tasks.
+    pub async fn tool_mission_round(self: &Arc<Self>, thread: &str, a: &Value) -> (bool, Value) {
+        let (m, ms, round, ids) = {
+            let _g = GATE.lock().await;
+            let mut m = match self.mission_mine(thread).await { Ok(m) => m, Err(e) => return fail(&e) };
+            let tasks: Vec<Task> = match serde_json::from_value(a.get("tasks").cloned().unwrap_or(Value::Null)) { Ok(v) => v, Err(e) => return fail(&format!("tasks must be a list of {{id, role, title?, prompt, files?, asserts?, needs?, answers?}}: {e}")) };
+            if let Some(t) = tasks.iter().find(|t| t.prompt.trim().is_empty()) { return fail(&format!("task {} has no prompt: a fresh thread knows only what its prompt says", t.id)) }
+            let (ms, ids) = (s(a, "milestone").trim().to_string(), tasks.iter().map(|t| t.id.clone()).collect::<Vec<_>>());
+            if let Err(e) = m.add_round(&ms, tasks) { return fail(&e) }
+            let round = m.milestones.get(m.at).map_or(1, |x| x.wave + 1);
+            self.commit_events(vec![save(&m, now_s())]).await; (m, ms, round, ids)
+        };
+        let (me, id) = (self.clone(), m.id.clone()); tokio::spawn(async move { me.mission_pump(&id).await });
+        (true, json!({"ok": true, "missionId": m.id, "milestone": ms, "round": round, "tasks": ids, "note": "The round is queued; Backplane runs its tasks and sends you their reports in one note when the round has ended. End your turn."}))
+    }
+    /// The tool mission_close {milestone, dismiss?: [{issue, why}]}: the orchestrator closes the milestone at work, which is planned in
+    /// rounds. It passes nothing: the milestone's own checks run and its validator judges it, as for every milestone. The rules are
+    /// `Mission::close` (refused while a reported issue is neither answered nor dismissed with a reason).
+    pub async fn tool_mission_close(self: &Arc<Self>, thread: &str, a: &Value) -> (bool, Value) {
+        let (m, ms) = {
+            let _g = GATE.lock().await;
+            let mut m = match self.mission_mine(thread).await { Ok(m) => m, Err(e) => return fail(&e) };
+            let dismiss: Vec<Dismissal> = match a.get("dismiss") { None | Some(Value::Null) => vec![], Some(v) => match serde_json::from_value(v.clone()) { Ok(d) => d, Err(e) => return fail(&format!("dismiss must be a list of {{issue, why}}: {e}")) } };
+            let ms = s(a, "milestone").trim().to_string();
+            if let Err(e) = m.close(&ms, dismiss) { return fail(&e) }
+            self.commit_events(vec![save(&m, now_s())]).await; (m, ms)
+        };
+        let (me, id) = (self.clone(), m.id.clone()); tokio::spawn(async move { me.mission_pump(&id).await });
+        (true, json!({"ok": true, "missionId": m.id, "milestone": ms, "next": "validation", "note": "The milestone is closed: Backplane checks it and its validator judges it now. End your turn; you are told if it needs fix tasks, and when a later milestone planned in rounds needs its next round."}))
+    }
     /// The tool mission_fix {milestone, tasks}: the fix tasks of a failed validation, by the orchestrator.
     pub async fn tool_mission_fix(self: &Arc<Self>, thread: &str, a: &Value) -> (bool, Value) {
         let m = {
@@ -189,27 +301,56 @@ impl Agents {
     }
     /// The tool mission_verdict {failed, notes}: the validator's answer for the milestone it was started to judge. Once.
     pub async fn tool_mission_verdict(self: &Arc<Self>, thread: &str, a: &Value) -> (bool, Value) {
-        let (m, told) = {
+        let m = {
             let _g = GATE.lock().await;
             let Some(mut m) = self.mission_of(thread).await else { return fail("this thread has no mission") };
             let Some(cur) = m.milestones.get(m.at).filter(|x| !x.validator.is_empty() && x.validator == thread).map(|x| x.id.clone()) else { return fail("only the validator of the milestone at work gives its verdict, and only once") };
             let failed: Vec<String> = a.get("failed").and_then(Value::as_array).map(|v| v.iter().filter_map(|x| x.as_str().map(|t| t.trim().to_string())).filter(|t| !t.is_empty()).collect()).unwrap_or_default();
             if a.get("failed").and_then(Value::as_array).is_none() { return fail("failed is required: the list of check names and assertion ids that do not hold (empty when all hold)") }
             if let Err(e) = m.validated(&cur, failed) { return fail(&e) }
+            // what failed is owed to the orchestrator as one note, from this validator: it is in the outbox in the commit that records the verdict
+            m.note_fix(&cur, thread, s(a, "notes"));
+            // it passed and the milestone after it begins with nothing planned: the note that asks for its first round is owed from this commit too
+            self.mission_note_plan(&mut m, None).await;
             self.commit_events(vec![save(&m, now_s())]).await;
-            let told = self.mission_judged(&m, &cur, "Validator's notes", s(a, "notes")).await;
-            (m, told)
+            self.mission_judged(&m, &cur, "Validator's notes", s(a, "notes")).await;
+            self.mission_notes(&mut m, &mut HashSet::new()).await;
+            m
         };
-        if let Some((tag, text)) = told { self.mission_tell(&m, thread, &tag, &text).await }
         let (me, id) = (self.clone(), m.id.clone()); tokio::spawn(async move { me.mission_pump(&id).await });
         (true, json!({"missionId": m.id, "recorded": true, "note": "Verdict recorded. End your turn."}))
     }
-    /// A validation of `cur` was recorded: say that it passed or why the mission paused; else the fix note for the orchestrator (its tag and text).
-    async fn mission_judged(&self, m: &Mission, cur: &str, by: &str, notes: &str) -> Option<(String, String)> {
-        let x = m.milestones.iter().find(|x| x.id == cur).cloned().unwrap_or_default();
-        if x.passed { self.mission_say(&m.thread, "info", format!("Milestone {cur} passed its validation.")).await; None }
-        else if m.state == State::Paused { self.mission_say(&m.thread, "warn", format!("Mission paused: {}. {by}: {}", m.why, notes.trim())).await; None }
-        else { Some((format!("{cur}-r{}", x.round), brief::fix_note(m, &x, notes))) }
+    /// The tool mission_report {summary, checks?, values?, issues?, files?}: a task's thread sends its result up while its task is at work. A
+    /// second report replaces the first. It is kept beside the mission and is the worker's word: it is what the next task and the validator
+    /// are handed, and it passes or fails nothing.
+    pub async fn tool_mission_report(self: &Arc<Self>, thread: &str, a: &Value) -> (bool, Value) {
+        const NOT_ONE: &str = "mission_report is for a mission's task thread: this thread is not one";
+        let _g = GATE.lock().await;
+        let Some(mut m) = self.mission_of(thread).await else { return fail(NOT_ONE) };
+        if m.thread == thread { return fail(NOT_ONE) }
+        if m.milestones.iter().any(|x| !x.validator.is_empty() && x.validator == thread) { return fail("a validator answers with mission_verdict, not mission_report") }
+        let Some(t) = m.task_of(thread).cloned() else { return fail(NOT_ONE) };
+        let r = Report::from_args(a);
+        // first whether the task can still report (`m` is this call's own copy: nothing is kept unless the report is taken below), so that a
+        // task that has ended is told so at once and not asked to mend a report that cannot be taken
+        if let Err(e) = m.reported(&t.id, r.issues.clone()) { return fail(&e) }
+        // a task whose role may change files has something it must have checked; a read-only one may have only read
+        let writer = !m.roles.get(&t.role).is_some_and(|x| x.read_only);
+        if let Err(e) = r.check(writer) { return fail(&e) }
+        // what is taken is handed on whole: a report whose text would be cut in the next brief (a long task id on each open line) is refused
+        let n = brief::report_text(&r, &t.id).chars().count();
+        if n > brief::HANDOFF { return fail(&format!("the report is too long ({n} characters as the next task reads it, at most {}): shorten it", brief::HANDOFF)) }
+        let now = now_s();
+        self.commit_events(vec![set(report_key(&m.id, &t.id), serde_json::to_string(&r).unwrap_or_default(), now), save(&m, now)]).await;
+        let issues: Vec<String> = (1..=r.issues.len()).map(|n| issue_id(&t.id, n)).collect();
+        (true, json!({"ok": true, "task": t.id, "issues": issues, "note": "Reported. End your turn unless something is left to do."}))
+    }
+    /// A validation of `cur` was recorded: say that it passed or why the mission paused. (One that failed with a fix round left says nothing
+    /// here: its note to the orchestrator is in the outbox, `Mission::note_fix`.)
+    async fn mission_judged(&self, m: &Mission, cur: &str, by: &str, notes: &str) {
+        let passed = m.milestones.iter().any(|x| x.id == cur && x.passed);
+        if passed { self.mission_say(&m.thread, "info", format!("Milestone {cur} passed its validation.")).await }
+        else if m.state == State::Paused { self.mission_say(&m.thread, "warn", format!("Mission paused: {}. {by}: {}", m.why, notes.trim())).await }
     }
     /// KiCad's report of the mission's saved schematic ("erc") or board ("drc"), or why there is none.
     async fn mission_report(&self, m: &Mission, kind: &str) -> Result<Value, String> {
@@ -238,16 +379,19 @@ impl Agents {
     }
     /// The milestone's tasks are done and its own checks were run. A failed check sends it back for fixes with no validator started (none is
     /// spent on a board KiCad already faults). Else its validator starts, told what passed. A milestone of Backplane's own checks only passes
-    /// here, or, a check that could not be run, pauses: nothing passes unchecked. True: there may be more to do now.
+    /// here, or, a check that could not be run, pauses: nothing passes unchecked. True: there may be more to do now. Either way the caller
+    /// sends what this left in the outbox.
     async fn mission_judge(self: &Arc<Self>, m: &mut Mission, milestone: &str, c: Checked) -> bool {
         let Some(ms) = m.milestones.get(m.at).filter(|x| x.id == milestone).cloned() else { return false };
         if !c.failed.is_empty() {
             let notes = c.failed.iter().map(|(g, f)| gates::note(g, f)).collect::<Vec<_>>().join("\n\n");
             if m.validated(milestone, c.failed.iter().map(|(g, _)| g.clone()).collect()).is_err() { return false }
-            self.commit_events(vec![save(m, now_s())]).await;
-            // the note comes from the milestone's last task: the orchestrator is told as it is of a validator's verdict
+            // the note comes from the milestone's last task: the orchestrator is told as it is of a validator's verdict. It is in the outbox in
+            // the commit that records the failed check; the caller sends it (`mission_notes`)
             let from = ms.tasks.iter().rev().find(|t| !t.thread.is_empty()).map(|t| t.thread.clone()).unwrap_or_default();
-            if let Some((tag, text)) = self.mission_judged(m, milestone, "Backplane's own checks", &notes).await { self.mission_tell(m, &from, &tag, &text).await }
+            m.note_fix(milestone, &from, &notes);
+            self.commit_events(vec![save(m, now_s())]).await;
+            self.mission_judged(m, milestone, "Backplane's own checks", &notes).await;
             return false
         }
         if ms.gates.iter().any(|g| g == VALIDATOR) { return self.mission_validate(m, milestone, &c.passed).await }
@@ -258,6 +402,8 @@ impl Agents {
             return false
         }
         if m.validated(milestone, vec![]).is_err() { return false }
+        // the milestone after it may begin with nothing planned: the note that asks for its first round is in this commit, and the caller sends it
+        self.mission_note_plan(m, None).await;
         self.commit_events(vec![save(m, now_s())]).await;
         self.mission_say(&m.thread, "info", format!("Milestone {milestone} passed Backplane's own checks: {}.", c.passed.join(", "))).await;
         true
@@ -277,22 +423,26 @@ impl Agents {
         (true, status_json(&m))
     }
 
-    /// Act on what the mission needs next, until it waits. Tasks at work when it paused still end; nothing new starts.
+    /// Act on what the mission needs next, until it waits. Tasks at work when it paused still end; nothing new starts. What it owes its
+    /// threads is sent first, whatever its state.
     pub async fn mission_pump(self: &Arc<Self>, id: &str) {
+        let mut tried = HashSet::new();
         for _ in 0..64 {
             let g = GATE.lock().await;
             let Some(mut m) = self.mission_get(id).await else { return };
+            self.mission_notes(&mut m, &mut tried).await;
             match m.next() {
                 Next::Dispatch(ids) => { for tid in ids { self.mission_start(&mut m, &tid).await } }
                 Next::Validate(x) => {
                     let Some(ms) = m.milestones.get(m.at).cloned() else { return };
-                    if !ms.gates.iter().any(|g| gates::report_of(g).is_some()) { if !self.mission_judge(&mut m, &x, Checked::default()).await { return } continue }
+                    if !ms.gates.iter().any(|g| gates::report_of(g).is_some()) { let more = self.mission_judge(&mut m, &x, Checked::default()).await; self.mission_notes(&mut m, &mut tried).await; if !more { return } continue }
                     // KiCad's check takes its time: it runs with the lock open, and what it found counts only if the mission still waits for it
                     drop(g);
                     let checked = self.mission_checks(&m, &ms).await;
                     let _g = GATE.lock().await;
                     let Some(mut m) = self.mission_get(id).await.filter(|now| now.next() == Next::Validate(x.clone())) else { continue };
-                    if !self.mission_judge(&mut m, &x, checked).await { return }
+                    // a failed check left its fix note in the outbox: it is sent here, the pump ends with the judgement
+                    let more = self.mission_judge(&mut m, &x, checked).await; self.mission_notes(&mut m, &mut tried).await; if !more { return }
                 }
                 Next::Ask(why) => {
                     if m.pause(&why).is_ok() { self.commit_events(vec![save(&m, now_s())]).await; self.mission_say(&m.thread, "warn", format!("Mission paused: {why}. The agent in this thread can retry a failed task or resume it (mission_control); a spent budget is raised by starting a new mission.")).await }
@@ -302,6 +452,13 @@ impl Agents {
                     let told = !self.world().await.setting(&format!("mission.done.{id}")).is_empty();
                     if !told { let now = now_s(); self.commit_events(vec![set(format!("mission.done.{id}"), "1".into(), now)]).await;
                         self.mission_say(&m.thread, "info", format!("Mission complete: every milestone passed its validation. Spent {}.", crate::present::tokstats::money(m.spent_nano()))).await }
+                    return
+                }
+                // a round has ended, or a milestone begins with nothing planned: the orchestrator plans. Its note was queued by the change that
+                // made it so and was sent above. Where that change could not queue it (a mission resumed at a round's end) it is queued and
+                // sent here. Either way the mission now waits for its orchestrator: the pump does not come round to this a second time
+                Next::Plan(_) => {
+                    if self.mission_note_plan(&mut m, None).await { self.commit_events(vec![save(&m, now_s())]).await; self.mission_notes(&mut m, &mut tried).await }
                     return
                 }
                 Next::Fix(..) | Next::Wait => return,
@@ -317,12 +474,13 @@ impl Agents {
         let mut args = json!({"prompt": brief::task_prompt(m, &contract, &t, &handoffs), "title": format!("{}: {}", t.id, if t.title.trim().is_empty() { t.role.as_str() } else { t.title.trim() }),
             "provider": role.provider, "model": role.model, "effort": role.effort, "speed": role.speed, "read_only": role.read_only});
         if !role.account.is_empty() { args["account"] = json!(role.account) }
-        let (ok, v) = self.tool_delegate(&m.thread, &args).await;
+        // the thread is the mission's from the commit that creates it: its end is the hub's to take even if it comes at once
+        let (ok, v) = self.delegate_bound(&m.thread, &args, Some((m.id.as_str(), false))).await;
         let now = now_s();
         if ok {
             let child = s(&v, "childThreadId").to_string();
             let _ = m.started(tid, &child);
-            self.commit_events(vec![save(m, now), set(of_key(&child), m.id.clone(), now)]).await;
+            self.commit_events(vec![save(m, now)]).await;
         } else {
             let _ = m.started(tid, ""); let _ = m.ended(tid, false, 0);
             self.commit_events(vec![save(m, now)]).await;
@@ -335,17 +493,18 @@ impl Agents {
         let Some(x) = m.milestones.get(m.at).filter(|x| x.id == milestone).cloned() else { return false };
         let role = m.roles.get(VALIDATOR).cloned().unwrap_or_default();
         let contract = self.world().await.setting(&contract_key(&m.id)).to_string();
-        let ids: Vec<String> = x.tasks.iter().filter(|t| t.round == x.round).map(|t| t.id.clone()).collect();
+        // the handoffs are of the last tasks: the last round of a milestone planned in rounds (its brief names the earlier ones), or the last fix round
+        let ids: Vec<String> = x.tasks.iter().filter(|t| t.round == x.round && t.wave == x.wave).map(|t| t.id.clone()).collect();
         let handoffs = self.mission_handoffs(m, &ids).await;
         let mut args = json!({"prompt": brief::validator_prompt(m, &contract, &x, &handoffs, checked), "title": format!("Validate {}{}", x.id, if x.round > 0 { format!(" (round {})", x.round + 1) } else { String::new() }),
             "provider": role.provider, "model": role.model, "effort": role.effort, "speed": role.speed, "read_only": true});
         if !role.account.is_empty() { args["account"] = json!(role.account) }
-        let (ok, v) = self.tool_delegate(&m.thread, &args).await;
+        let (ok, v) = self.delegate_bound(&m.thread, &args, Some((m.id.as_str(), false))).await;
         let now = now_s();
         if ok {
             let child = s(&v, "childThreadId").to_string();
             if m.validating(milestone, &child).is_err() { return false }
-            self.commit_events(vec![save(m, now), set(of_key(&child), m.id.clone(), now)]).await;
+            self.commit_events(vec![save(m, now)]).await;
             true
         } else {
             let why = format!("the validator of milestone {milestone} could not start: {}", s(&v, "error"));
@@ -368,12 +527,17 @@ impl Agents {
             let mut ev = vec![json!({"$":"TaskStateSet","task":f.id,"state":f.want,"summary":f.summary,"at":now}), json!({"$":"TaskDelivered","task":f.id,"at":now})];
             let mut say = None;
             if let Some(tid) = m.task_of(&f.child).map(|t| t.id.clone()) {
-                if m.ended(&tid, f.want == "done", spent).is_ok() { ev.push(save(&m, now)) }
+                if m.ended(&tid, f.want == "done", spent).is_ok() {
+                    // the end that completes a round of a milestone planned in rounds: the orchestrator's note is owed from this same commit
+                    self.mission_note_plan(&mut m, Some((tid.as_str(), f.summary.as_str()))).await;
+                    ev.push(save(&m, now))
+                }
             } else if m.unjudged(&f.child) {
                 // the validator's thread ended and gave no verdict: nothing is assumed passed
                 let why = format!("the validator of milestone {} ended without a verdict", m.milestones.get(m.at).map(|x| x.id.as_str()).unwrap_or(""));
-                if m.state == State::Running { let _ = m.pause(&why); }
-                ev.push(save(&m, now)); say = Some(format!("Mission paused: {why}. Resume it (mission_control) to validate again."));
+                // said only when this end paused it: a mission that was paused already (by its orchestrator, or for another reason) keeps its own why
+                let paused = m.state == State::Running && m.pause(&why).is_ok();
+                ev.push(save(&m, now)); if paused { say = Some(format!("Mission paused: {why}. Resume it (mission_control) to validate again.")) }
             }
             self.commit_events(ev).await;
             if let Some(t) = say { self.mission_say(&m.thread, "warn", t).await }
@@ -391,10 +555,23 @@ impl Agents {
         let want = match state.as_str() { "done" => "done", "cancelled" => "cancelled", _ => "failed" };
         self.mission_task_end(&super::tasks::Finish { id: r.id.clone(), parent: r.parent.clone(), child: r.child.clone(), want, summary, deliver: None }).await
     }
-    /// At start: every mission that is running is pumped once, so what a restart interrupted between two steps goes on.
+    /// At start: every mission that is running, or that still owes a thread a note, is pumped once, so what a restart interrupted between two
+    /// steps goes on and a note that was not delivered is sent. One that waits for its gap goes now: the hub that made its last try is gone,
+    /// so that try is not still on its way, and nothing else would pump a mission that waits for its orchestrator.
     pub async fn mission_repair(self: &Arc<Self>) {
-        let ids: Vec<String> = { let w = self.world().await; w.st.iter().filter(|(k, _)| is_mission_key(k)).filter_map(|(_, v)| serde_json::from_str::<Mission>(v).ok()).filter(|m| m.state == State::Running).map(|m| m.id).collect() };
-        for id in ids { self.mission_pump(&id).await }
+        let ids: Vec<String> = { let w = self.world().await; w.st.iter().filter(|(k, _)| is_mission_key(k)).filter_map(|(_, v)| serde_json::from_str::<Mission>(v).ok()).filter(|m| m.state == State::Running || !m.outbox.is_empty()).map(|m| m.id).collect() };
+        for id in ids {
+            {
+                let _g = GATE.lock().await;
+                if let Some(mut m) = self.mission_get(&id).await {
+                    // a note that was posted is caught by its marker before it is sent (mission_notes); one out of tries keeps its gap, then pauses the mission
+                    let mut any = false;
+                    for n in m.outbox.iter_mut().filter(|n| n.tries > 0 && n.tries < NOTE_TRIES && n.at > 0) { n.at = 0; any = true }
+                    if any { self.commit_events(vec![save(&m, now_s())]).await }
+                }
+            }
+            self.mission_pump(&id).await
+        }
     }
 }
 
@@ -402,15 +579,22 @@ impl Agents {
 mod tests {
     use super::*;
     #[test] fn a_mission_key_is_told_from_its_side_keys() {
-        assert!(is_mission_key("mission.mi1-2")); for k in ["mission.of.t1", "mission.contract.mi1", "mission.done.mi1", "mission.", "missions.x", "task.budget.t1"] { assert!(!is_mission_key(k), "{k}") }
+        assert!(is_mission_key("mission.mi1-2")); for k in ["mission.of.t1", "mission.contract.mi1", "mission.done.mi1", "mission.told.mi1.M1-r1", "mission.", "missions.x", "task.budget.t1"] { assert!(!is_mission_key(k), "{k}") }
         assert_eq!((key("a"), of_key("t"), contract_key("a")), ("mission.a".to_string(), "mission.of.t".to_string(), "mission.contract.a".to_string()));
+        assert_eq!(told_key("mi1-2", "M1-r1"), "mission.told.mi1-2.M1-r1"); assert!(!is_mission_key(&told_key("mi1-2", "M1-r1")), "a note's marker is never read as a mission");
+        assert_eq!(report_key("mi1-2", "s1"), "mission.report.mi1-2.s1"); assert!(!is_mission_key(&report_key("mi1-2", "s1")), "nor is a task's report");
+        assert!(TOOLS.contains(&"mission_report") && TOOLS.iter().all(|t| super::super::mcp::IMPLEMENTED.contains(t)), "every mission tool is one the hub serves");
+        assert!(TOOLS.contains(&"mission_round") && TOOLS.contains(&"mission_close"));
     }
     #[test] fn a_plan_an_agent_gives_has_not_started() {
         let ms: Vec<Milestone> = serde_json::from_value(json!([{"id":"M1","gates":["validator"],"passed":true,"round":2,"fixing":true,"validator":"t9","failed":["x"],
-            "tasks":[{"id":"a","role":"r","prompt":"p","state":"done","thread":"t1","spent_nano":5,"round":3}]}])).unwrap();
+            "rounds":true,"covers":["VAL-A-001"],"wave":4,"closing":true,"dismissed":[{"issue":"a#1","why":"w"}],
+            "tasks":[{"id":"a","role":"r","prompt":"p","state":"done","thread":"t1","spent_nano":5,"round":3,"reported":true,"issues":["x"],"wave":2,"answers":["a#1"]}]}])).unwrap();
         let f = fresh_plan(ms); let (m, t) = (&f[0], &f[0].tasks[0]);
         assert!(!m.passed && !m.fixing && m.round == 0 && m.failed.is_empty() && m.validator.is_empty());
-        assert_eq!((t.state, t.thread.as_str(), t.spent_nano, t.round), (TaskState::Pending, "", 0, 0));
+        assert_eq!((t.state, t.thread.as_str(), t.spent_nano, t.round), (TaskState::Pending, "", 0, 0)); assert!(!t.reported && t.issues.is_empty(), "and has reported nothing");
+        // a milestone the agent plans in rounds (`rounds`) keeps that and what it answers for; it has had no round, is not closed and has dismissed nothing
+        assert!(m.open && m.covers == ["VAL-A-001"] && m.wave == 0 && !m.closing && m.dismissed.is_empty() && t.wave == 0 && t.answers == ["a#1"]);
     }
     #[test] fn every_milestone_is_judged_by_the_validator_or_by_backplanes_own_checks() {
         let ms = |id: &str, g: &[&str]| Milestone { id: id.into(), gates: g.iter().map(|x| x.to_string()).collect(), ..Default::default() };
@@ -428,5 +612,12 @@ mod tests {
         assert_eq!(status_json(&m)["next"], "being scoped: mission_contract, then mission_plan");
         m.state = State::Awaiting; assert_eq!(status_json(&m)["next"], "waiting for the person's approval");
         m.state = State::Paused; m.why = "task a failed".into(); let v = status_json(&m); assert_eq!(v["next"], "paused: task a failed"); assert_eq!((v["state"].as_str(), v["spentNano"].as_u64()), (Some("paused"), Some(0)));
+        // between the rounds of a milestone planned in rounds the orchestrator is told what it may call; closed, the milestone is validated
+        let done = Task { id: "a".into(), role: "r".into(), state: TaskState::Done, ..Default::default() };
+        m.state = State::Running; m.why.clear(); m.milestones = vec![Milestone { id: "M1".into(), open: true, tasks: vec![done], ..Default::default() }, Milestone { id: "M2".into(), open: true, ..Default::default() }];
+        assert_eq!(status_json(&m)["next"], "plan the next round of milestone M1 (mission_round) or close it (mission_close)");
+        m.max_waves = 1; assert_eq!(status_json(&m)["next"], "close milestone M1 (mission_close): it has had all its rounds", "a round that would be refused is not offered"); m.max_waves = 0;
+        m.milestones[0].closing = true; assert_eq!(status_json(&m)["next"], "validating milestone M1");
+        m.at = 1; assert_eq!(status_json(&m)["next"], "plan the first round of milestone M2 (mission_round)");
     }
 }
