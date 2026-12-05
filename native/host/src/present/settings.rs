@@ -131,6 +131,25 @@ fn settle_note(minutes: &str) -> String {
 fn files_mb(st: &State) -> u64 { set(st, "files.max.mb", "").trim().parse::<u64>().ok().map_or(512, |n| n.clamp(1, 4000)) }
 fn url_ok(u: &str) -> bool { (u.starts_with("http://") || u.starts_with("https://")) && u.len() <= 2000 && !u.chars().any(|c| c.is_whitespace() || c.is_control()) }
 
+/// Shared one-click Plan guardrails preset row (Settings > Usage and Settings > Threads and git).
+fn plan_guardrails_row(st: &State, include_customize: bool) -> Value {
+    use crate::agents::{budget, quota};
+    let q5 = set(st, quota::FIVE_HOUR_KEY, "");
+    let qw = set(st, quota::WEEKLY_KEY, "");
+    let bdg = set(st, budget::DEFAULT_KEY, "");
+    let eff = set(st, quota::TASK_EFFORT_KEY, "");
+    let active = quota::active_preset(q5, qw, bdg, eff);
+    let mut btns = vec![
+        btn("Small plan (80% · $2 · med)", quota::PRESET_ACTION, "small", active == "small"),
+        btn("Balanced (90% · $5 · med)", quota::PRESET_ACTION, "balanced", active == "balanced"),
+        btn("Off", quota::PRESET_ACTION, "off", active == "off"),
+    ];
+    if include_customize {
+        btns.push(btn("Customize", "settings-page", "threads", false));
+    }
+    row("Plan guardrails", &quota::guardrails_summary(q5, qw, bdg, eff), btns)
+}
+
 /// Settings > Threads and git, its threads half: when threads settle, what a restart does, where a new thread works, optional per-task budgets, and how large an attachment may be.
 fn threads(st: &State, session: &Value) -> Vec<Value> {
     use crate::agents::{budget, quota};
@@ -157,6 +176,17 @@ fn threads(st: &State, session: &Value) -> Vec<Value> {
         ],
     );
     if !budget_err.is_empty() { budget_row["tone"] = json!("bad"); }
+    let cur_task_effort = quota::stored_task_effort(set(st, quota::TASK_EFFORT_KEY, ""));
+    let task_effort_row = row(
+        "Default subagent effort",
+        "Thinking effort applied to delegated tasks when no effort is passed explicitly. Use medium or low on smaller plans so subagents do not inherit xhigh and drain quota.",
+        vec![
+            btn("Inherit", "setting", &format!("{}=", quota::TASK_EFFORT_KEY), cur_task_effort.is_empty()),
+            btn("Low", "setting", &format!("{}=low", quota::TASK_EFFORT_KEY), cur_task_effort == "low"),
+            btn("Medium", "setting", &format!("{}=medium", quota::TASK_EFFORT_KEY), cur_task_effort == "medium"),
+            btn("High", "setting", &format!("{}=high", quota::TASK_EFFORT_KEY), cur_task_effort == "high"),
+        ],
+    );
     let quota_row = |label: &str, note: &str, key: &str, fld: &str, err_k: &str, act: &str| {
         let cur = quota::parse_pct_stored(set(st, key, "")).map(|n| n.to_string()).unwrap_or_default();
         let fk = format!("@f.{fld}");
@@ -202,7 +232,9 @@ fn threads(st: &State, session: &Value) -> Vec<Value> {
         // thread.env (commands/plan.rs): what the + and a phone's new thread get; a thread asked for with its own env keeps it
         row("New threads work in", "Auto: a thread in a git project gets its own worktree and branch, so threads do not edit the same files; elsewhere the project folder. Local: always the project folder.",
             chips(&["auto", "local"], if set(st, "thread.env", "auto") == "local" { "local" } else { "auto" }, "thread.env")),
+        plan_guardrails_row(st, false),
         budget_row,
+        task_effort_row,
         q5h_row,
         qwk_row,
         row("Largest attachment (MB)", &format!("A file sent with a message, or shown from this hub, may be up to {} MB. Files stream from disk, so a large one costs disk space, not memory.", files_mb(st)),
@@ -1036,10 +1068,12 @@ fn usage(st: &State) -> Vec<Value> {
         if mix.is_empty() { add(&t.provider, v) } else { for (pv, _, tv, _, _) in &mix { add(pv, tv) } }
     }
     let line = |a: &[u64; 7]| format!("{} turn{} · input {} · cache read {} · cache write {} · output {} · {}", num(a[0]), if a[0] == 1 { "" } else { "s" }, num(a[1]), num(a[2]), num(a[3]), num(a[4]), if a[6] == 0 { "cost not reported".to_string() } else { usd(a[5]) });
-    if per.is_empty() { return vec![row("Tokens and cost", "No turns counted yet.", vec![])] }
+    if per.is_empty() { return vec![row("Tokens and cost", "No turns counted yet.", vec![]), plan_guardrails_row(st, true)] }
     let mut all = [0u64; 7]; for a in per.values() { for i in 0..7 { all[i] += a[i]; } }
     let mut v: Vec<Value> = per.iter().map(|(p, a)| row(if p.is_empty() { "Unknown provider" } else { p }, &line(a), vec![])).collect();
-    v.push(row("All threads", &line(&all), vec![])); v
+    v.push(row("All threads", &line(&all), vec![]));
+    v.push(plan_guardrails_row(st, true));
+    v
 }
 
 /// Settings > Ring (docs/ring.md): the rows the phones get too (voice/ringpage.rs), from the hub's `ring.setup` and `ring.notes`, the search field as typed here.
@@ -1510,6 +1544,18 @@ pub fn act(hub: &str, session: &Value, action: &str, value: &str) -> Option<Out>
                 Ok(v) => { send(session, hub, "setting.set", json!({"key": key, "value": v}), &mut cmds, &mut rid); json!({"drafts": {err_k: "", fld: Value::Null}}) }
                 Err(e) => json!({"drafts": {err_k: e}}),
             }
+        }
+        // Settings › Usage & Threads › One-click plan guardrail presets (agents/quota.rs)
+        a if a == crate::agents::quota::PRESET_ACTION => {
+            let Some(entries) = crate::agents::quota::preset_entries(value) else { return None };
+            for (k, v) in entries {
+                send(session, hub, "setting.set", json!({"key": k, "value": v}), &mut cmds, &mut rid);
+            }
+            json!({"drafts": {
+                "@tbudget.err": "", "@f.tbudget": Value::Null,
+                "@q5h.err": "", "@f.q5h": Value::Null,
+                "@qwk.err": "", "@f.qwk": Value::Null,
+            }})
         }
         "tz-set" => {
             let z = if !value.trim().is_empty() { value.trim().to_string() } else { draft(session, "@f.tzname").trim().to_string() };
@@ -2084,12 +2130,64 @@ mod tests {
         for (id, p) in [("a", "claude"), ("b", "claude"), ("c", "codex"), ("d", "codex")] { s.apply(&json!({"$":"ThreadCreated","id":id,"project":"p","title":id,"at":1,"env":"local","branch":"","worktree":"","provider":p,"model":"m"})); }
         let v = view(&s, &json!({"drafts": {"@settings.page": "usage"}}), &json!({}));
         let rows = v["rows"].as_array().unwrap();
-        assert_eq!(rows[1..].iter().map(|r| r["label"].as_str().unwrap()).collect::<Vec<_>>(), ["claude", "codex", "All threads"]);
+        assert_eq!(rows[1..].iter().map(|r| r["label"].as_str().unwrap()).collect::<Vec<_>>(), ["claude", "codex", "All threads", "Plan guardrails"]);
         let note = |l: &str| rows.iter().find(|r| r["label"] == l).unwrap()["note"].as_str().unwrap().to_string();
         assert_eq!(note("claude"), "3 turns · input 110 · cache read 50 · cache write 0 · output 35 · $2.00");
         assert!(note("codex").starts_with("3 turns") && note("codex").ends_with("cost not reported"));
         assert!(note("All threads").starts_with("6 turns · input 111"), "{}", note("All threads"));
         assert_eq!(note_of_empty(), "No turns counted yet.");
+    }
+    #[test] fn plan_guardrail_presets_set_all_four_keys_and_light_active_chip() {
+        let sent = |o: &Out| -> Vec<(String, String)> {
+            o.cmds.iter().map(|c| {
+                let m: Value = serde_json::from_str(c["text"].as_str().unwrap()).unwrap();
+                (m["p"]["key"].as_str().unwrap().to_string(), m["p"]["value"].as_str().unwrap().to_string())
+            }).collect()
+        };
+        let sm = act("h", &json!({"rid": 1, "drafts": {"@q5h.err": "bad"}}), crate::agents::quota::PRESET_ACTION, "small").unwrap();
+        assert_eq!(sent(&sm), vec![
+            ("quota.stop.five_hour_pct".into(), "80".into()),
+            ("quota.stop.weekly_pct".into(), "85".into()),
+            ("task.budget.default_usd".into(), "2".into()),
+            ("task.effort.default".into(), "medium".into()),
+        ]);
+        assert_eq!(sm.patch["drafts"]["@q5h.err"], "");
+
+        let bal = act("h", &json!({"rid": 1}), crate::agents::quota::PRESET_ACTION, "balanced").unwrap();
+        assert_eq!(sent(&bal), vec![
+            ("quota.stop.five_hour_pct".into(), "90".into()),
+            ("quota.stop.weekly_pct".into(), "90".into()),
+            ("task.budget.default_usd".into(), "5".into()),
+            ("task.effort.default".into(), "medium".into()),
+        ]);
+
+        let off = act("h", &json!({"rid": 1}), crate::agents::quota::PRESET_ACTION, "off").unwrap();
+        assert_eq!(sent(&off), vec![
+            ("quota.stop.five_hour_pct".into(), "".into()),
+            ("quota.stop.weekly_pct".into(), "".into()),
+            ("task.budget.default_usd".into(), "".into()),
+            ("task.effort.default".into(), "".into()),
+        ]);
+        assert!(act("h", &json!({"rid": 1}), crate::agents::quota::PRESET_ACTION, "nope").is_none());
+
+        // Active preset chip lights up on both Settings > Usage and Settings > Threads and git
+        let s = st(&[
+            ("quota.stop.five_hour_pct", "80"),
+            ("quota.stop.weekly_pct", "85"),
+            ("task.budget.default_usd", "2"),
+            ("task.effort.default", "medium"),
+        ]);
+        for page in ["usage", "threads"] {
+            let v = view(&s, &json!({"drafts": {"@settings.page": page}}), &json!({}));
+            let g = v["rows"].as_array().unwrap().iter().find(|r| r["label"] == "Plan guardrails").expect(page);
+            let on: Vec<&str> = g["buttons"].as_array().unwrap().iter().filter(|b| b["on"] == true).map(|b| b["value"].as_str().unwrap()).collect();
+            assert_eq!(on, ["small"], "{page}");
+            assert!(g["note"].as_str().unwrap().contains("Subagent effort: medium"), "{}", g["note"]);
+        }
+        let tv = view(&s, &json!({"drafts": {"@settings.page": "threads"}}), &json!({}));
+        let eff_row = tv["rows"].as_array().unwrap().iter().find(|r| r["label"] == "Default subagent effort").unwrap();
+        let eff_on: Vec<&str> = eff_row["buttons"].as_array().unwrap().iter().filter(|b| b["on"] == true).map(|b| b["label"].as_str().unwrap()).collect();
+        assert_eq!(eff_on, ["Medium"]);
     }
     fn note_of_empty() -> String { view(&st(&[]), &json!({"drafts": {"@settings.page": "usage"}}), &json!({}))["rows"][1]["note"].as_str().unwrap().to_string() }
     #[test] fn a_page_leads_with_the_way_back_and_marks_the_current_chip() {
