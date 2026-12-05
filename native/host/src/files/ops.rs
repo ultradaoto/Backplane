@@ -12,6 +12,34 @@ pub const MAX_WRITE: usize = 24 << 20;
 /// A name that is one visible component.
 pub fn plain_name(n: &str) -> bool { !n.is_empty() && n != "." && n != ".." && !n.starts_with('.') && !n.contains(['/', '\\', '\0', '\n', '\t', '\r']) && n.len() <= 255 }
 
+/// Returns the Windows reserved device name (e.g. `"AUX"`, `"CON"`, `"COM1"`, `"LPT9"`)
+/// if `name` would be invalid on Windows, even with an extension or trailing dots/spaces (#2005).
+/// Validated on all operating systems so repositories remain checkable out with Git for Windows.
+pub fn windows_reserved_device_name(name: &str) -> Option<String> {
+    let trimmed = name.trim_end_matches([' ', '.']);
+    let stem = trimmed.split('.').next().unwrap_or("");
+    let upper = stem.to_ascii_uppercase();
+    let is_port = |rest: &str| matches!(rest, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "\u{00B9}" | "\u{00B2}" | "\u{00B3}");
+    let reserved = matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || upper.strip_prefix("COM").is_some_and(is_port)
+        || upper.strip_prefix("LPT").is_some_and(is_port);
+    reserved.then_some(upper)
+}
+
+/// Refuses any path component that uses a Windows reserved device name, naming the offending
+/// component and explaining why it is invalid so the user can pick another name (#2005).
+pub fn check_windows_reserved(path_or_name: &str) -> Result<(), String> {
+    for part in path_or_name.split(['/', '\\']) {
+        if part.is_empty() { continue }
+        if let Some(dev) = windows_reserved_device_name(part) {
+            return Err(format!(
+                "\"{part}\" uses the Windows reserved device name \"{dev}\", which is invalid on Windows (even with an extension) and prevents Git for Windows from checking out the project; choose another name"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// The folder and the final name of `rel`, the folder resolved inside `root`.
 fn split(root: &Path, rel: &str) -> Result<(PathBuf, String), String> {
     if !fm::files_safe(rel) || rel.is_empty() { return Err("that path is not in this project".into()) }
@@ -25,12 +53,14 @@ fn split(root: &Path, rel: &str) -> Result<(PathBuf, String), String> {
 
 pub fn mkdir(root: &Path, rel: &str) -> Result<String, String> {
     let (d, n) = split(root, rel)?;
+    check_windows_reserved(&n)?;
     std::fs::create_dir(d.join(&n)).map_err(|e| if e.kind() == std::io::ErrorKind::AlreadyExists { format!("\"{n}\" already exists") } else { e.to_string() })?;
     Ok(rel.to_string())
 }
 pub fn rename(root: &Path, rel: &str, to: &str) -> Result<String, String> {
     let (d, n) = split(root, rel)?;
     if !plain_name(to) { return Err(format!("\"{to}\" is not a name a file may have here")) }
+    check_windows_reserved(to)?;
     let from = d.join(&n);
     let lm = std::fs::symlink_metadata(&from).map_err(|_| "no such file".to_string())?;
     if lm.file_type().is_symlink() { return Err("a link is not renamed here".into()) }
@@ -49,6 +79,7 @@ pub fn delete(root: &Path, rel: &str) -> Result<String, String> {
 pub fn write(root: &Path, rel: &str, bytes: &[u8]) -> Result<String, String> {
     if bytes.len() > MAX_WRITE { return Err(format!("a file over {} MB is not uploaded here", MAX_WRITE >> 20)) }
     let (d, n) = split(root, rel)?;
+    check_windows_reserved(&n)?;
     use std::io::Write;
     let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(d.join(&n)).map_err(|e| if e.kind() == std::io::ErrorKind::AlreadyExists { format!("\"{n}\" already exists") } else { e.to_string() })?;
     f.write_all(bytes).map_err(|e| e.to_string())?;
@@ -119,7 +150,7 @@ fn collect(dir: &Path, base: &str, prefix: &str, out: &mut Vec<(String, PathBuf)
         let Ok(lm) = std::fs::symlink_metadata(e.path()) else { continue };
         let rel = format!("{prefix}{n}");
         if zip_skip(&fm::join(base, &rel)) { continue }
-        if lm.is_dir() { collect(&e.path(), base, &format!("{rel}/"), out, total)? }
+        if lm.is_dir() { let child = e.path(); if !crate::plat::tcc_skip_walk(&child) { collect(&child, base, &format!("{rel}/"), out, total)? } }
         else if lm.is_file() { *total += lm.len(); if *total > MAX_ZIP { return Err("too large to zip here".into()) } out.push((rel, e.path())) }
     }
     Ok(())
@@ -211,6 +242,25 @@ mod tests {
         assert!(read(&b, ".backplane/worktrees/wt1/settings.local.json").is_err());
         assert!(read(&b, ".backplane/worktrees/wt1/.pypirc").is_err());
         assert!(zip_within(".backplane/worktrees/wt1/docs/POWER_TEST.md"));
+        let _ = std::fs::remove_dir_all(&b);
+    }
+    #[test] fn windows_reserved_device_names_refused_on_all_platforms() {
+        for bad in ["CON", "con", "Prn", "aux", "AUX.kicad_sch", "aux.kicad_pcb", "nul.tar.gz", "COM1", "com9.txt", "LPT1.kicad_pro", "lpt9", "COM\u{00B9}.sch", "LPT\u{00B3}", "aux. "] {
+            assert!(windows_reserved_device_name(bad).is_some(), "expected reserved: {bad}");
+            let e = check_windows_reserved(bad).unwrap_err();
+            assert!(e.contains("Windows reserved device name") && e.contains("choose another name"), "{bad}: {e}");
+        }
+        for ok in ["aux_sheet.kicad_sch", "console.txt", "null.kicad_sch", "COM0", "COM10", "LPT0", "LPT10", "my_aux.kicad_sch", "power.kicad_sch"] {
+            assert!(windows_reserved_device_name(ok).is_none(), "expected allowed: {ok}");
+            assert!(check_windows_reserved(ok).is_ok(), "{ok}");
+        }
+        let b = tmp("winres");
+        let e = write(&b, "aux.kicad_sch", b"(kicad_sch)").unwrap_err();
+        assert!(e.contains("aux.kicad_sch") && e.contains("AUX"), "{e}");
+        assert!(mkdir(&b, "CON").is_err());
+        write(&b, "aux_sheet.kicad_sch", b"(kicad_sch)").unwrap();
+        let re = rename(&b, "aux_sheet.kicad_sch", "prn.kicad_sch").unwrap_err();
+        assert!(re.contains("prn.kicad_sch") && re.contains("PRN"), "{re}");
         let _ = std::fs::remove_dir_all(&b);
     }
 }

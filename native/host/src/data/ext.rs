@@ -422,7 +422,7 @@ pub async fn call(hub: &Arc<Hub>, c: &mut Conn, m: &str, p: &Value, is_browser: 
         }
         // feature "mgmt": the management panels (docs/MANAGEMENT.md) and the design checks, the same calls the desktop makes; a BOM edit from the
         // phone is the person's, as the desktop's (kicad/bomedit.rs)
-        "mgmt.watch" | "mgmt.panel" | "mgmt.bom.edit" | "mgmt.bom.alts" | "mgmt.life.part" | "kicad.checks.watch" | "kicad.checks.list" | "kicad.checks.run" | "kicad.checks.focus" | "kicad.checks.fix" => {
+        "mgmt.watch" | "mgmt.panel" | "mgmt.bom.edit" | "mgmt.bom.alts" | "mgmt.bom.search" | "mgmt.bom.recheck" | "mgmt.life.part" | "kicad.checks.watch" | "kicad.checks.list" | "kicad.checks.run" | "kicad.checks.focus" | "kicad.checks.fix" => {
             rpc(hub, c, m, p.clone()).await.map(|r| if r["result"].is_null() { let mut r = r; if let Some(o) = r.as_object_mut() { for k in ["t", "id", "ok"] { o.remove(k); } } r } else { r["result"].clone() })
         }
         "fab.profile" => { let (th, pr) = (s(p, "thread"), s(p, "project")); if th.is_empty() && pr.is_empty() { return Some(Err(err("thread or project"))) }
@@ -922,6 +922,8 @@ async fn composer_run(hub: &Arc<Hub>, c: &mut Conn, p: &Value) -> Result<Value, 
         Some(Word::Give) => rpc(hub, c, "bots.give", json!({"thread":th,"text":text.trim()})).await.map(|_| json!({"kind":"give"})),
         Some(Word::Secret(name)) => Ok(json!({"kind":"secret","name":name})),
         Some(Word::Settle) => rpc(hub, c, "thread.settle", json!({"thread":th})).await.map(|_| json!({"kind":"settle"})),
+        Some(Word::Goal(g)) if g.is_empty() => Err(err(crate::session::composer::GOAL_EMPTY)),
+        Some(Word::Goal(g)) => rpc(hub, c, "thread.goal", json!({"thread":th,"text":if g.eq_ignore_ascii_case("clear") || g.eq_ignore_ascii_case("off") { "" } else { g.as_str() }})).await.map(|_| json!({"kind":"goal"})),
         Some(Word::Intent(b)) if b.is_empty() => { let card = crate::settings::fab::look(hub, th).await; Ok(json!({"kind":"edit","text":intent_edit(card["intent"].as_str().unwrap_or(""))})) }
         Some(Word::Intent(b)) => rpc(hub, c, "fab.intent", json!({"thread":th,"text":b})).await.map(|_| json!({"kind":"intent"})),
         // a repository's address: the app opens its Clone from git on it (`clone.dest` says where it goes), the rest kept as the first message

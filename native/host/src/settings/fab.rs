@@ -35,7 +35,7 @@ pub fn find_fab(root: &Path) -> Vec<String> {
             let Ok(ft) = e.file_type() else { continue };
             let p = if rel.is_empty() { name.clone() } else { format!("{rel}/{name}") };
             if name.starts_with('.') { continue } // -not -path '*/.*': a hidden file or folder anywhere in the path
-            if ft.is_dir() { if depth < 5 && name != "node_modules" && p != "extra" && p != "mfg" { walk(&e.path(), &p, depth + 1, out) } }
+            if ft.is_dir() { let child = e.path(); if depth < 5 && name != "node_modules" && p != "extra" && p != "mfg" && !crate::plat::tcc_skip_walk(&child) { walk(&child, &p, depth + 1, out) } }
             else if name.ends_with(".fab.json") && !p.starts_with("extra/") && !p.starts_with("mfg/") { out.push(p) }
         }
     }

@@ -21,7 +21,9 @@ pub mod knew;
 pub mod ksim_parts;
 pub mod ksim_tool;
 pub mod kroute;
+pub mod tscircuit;
 pub mod boards;
+pub mod board_from_sch;
 pub mod pcb3d;
 pub mod plotgen;
 pub mod plotread;
@@ -29,10 +31,11 @@ pub mod plotread;
 pub mod altium_hook {
     use crate::files::altium::{pcb, prj, sch};
     pub fn is_cfb(b: &[u8]) -> bool { crate::files::altium::is_cfb(b) }
-    /// a board (kind 0) or sheet's items and its board thickness (um; 0 for a sheet); `path` "" unknown
+    /// a board (kind 0 or NETCOLOR) or sheet's items and its board thickness (um; 0 for a sheet); `path` "" unknown
     pub fn items(kind: u32, b: &[u8], path: &str) -> Option<(Vec<super::board::Item>, u32)> {
-        let its = if kind == 0 { pcb::items(b) } else if path.is_empty() { sch::items(b) } else { sch::items_in(b, sch::Ctx::of_path(path)) }?;
-        Some((its, if kind == 0 { pcb::thickness_um(b) } else { 0 }))
+        let is_board = kind == 0 || kind == super::plotgen::NETCOLOR;
+        let its = if is_board { pcb::items(b) } else if path.is_empty() { sch::items(b) } else { sch::items_in(b, sch::Ctx::of_path(path)) }?;
+        Some((its, if is_board { pcb::thickness_um(b) } else { 0 }))
     }
     pub fn sheets(b: &[u8]) -> Vec<(String, String)> { sch::sheets(b) }
     pub fn sheet_file(p: &str) -> String { crate::files::altium::sheet_file(p) }
@@ -49,8 +52,13 @@ pub mod reload;
 pub mod comment;
 pub mod findings;
 pub mod checkrun;
+pub mod boardpng;
 pub mod savegate;
 pub mod edchecks;
+pub mod checkpoint;
+pub mod outline_report;
+pub mod copy_items;
+pub mod drc_diff;
 pub mod geomguard;
 pub mod coedit;
 pub mod follow;
@@ -147,6 +155,9 @@ pub async fn known_root(hub: &Arc<Hub>, root: &str, path: &str) -> bool {
     if let Some(mirror) = far_kicad_mirror_root(&hub.cfg.home, root) {
         roots.push(mirror);
     }
+    // a board the agent wrote this session, including one outside the project (a sibling rigid-flex copy): the root is still a
+    // project the hub knows, and the path is one that write recorded, never an arbitrary file
+    if !path.is_empty() && (follow::is_written_board(path) || follow::is_written_sibling(path)) && allowed(&roots, root, "") { return true }
     // (a design file in no project the person opened by a link is drawn from the thread on show: present/filelink.rs `allow`)
     allowed(&roots, root, path) || (allowed(&roots, root, "") && crate::present::filelink::allowed(path))
 }

@@ -55,9 +55,18 @@ pub fn shown(c: &Cmp) -> String {
 /// edits on the step before, not as the file it left); `asked`: the thread and viewer key the track was asked for; `sig`: the thread's step rows
 /// last seen in a picture (a new one asks again).
 #[derive(Default, Clone)]
-pub struct Hist { pub steps: Option<Steps>, pub refs: Option<super::plot::Refs>, pub at: Option<usize>, pub play: u64, pub playing: bool, pub diff: bool, pub asked: String, pub thread: String, pub sig: u64,
+pub struct Hist { pub steps: Option<Steps>, pub refs: Option<super::plot::Refs>, pub at: Option<usize>, pub play: u64, pub playing: bool, pub speed: u8, pub diff: bool, pub asked: String, pub thread: String, pub sig: u64,
     /** a step row pressed in the thread: its act id and the kinds still to look in, shown once its track comes */ pub pending: Option<(String, Vec<String>)>,
     /** the compare menu's field for a commit, branch or tag, and what the hub said of the last one typed */ pub ref_input: Option<Entity<super::composer::Composer>>, pub ref_err: String, /** the side the menu picks: 0 old, 1 new */ pub side: u8 }
+
+pub const SPEEDS: &[u8] = &[1, 2, 3, 4, 8];
+pub fn speed_of(h: &Hist) -> u8 { if SPEEDS.contains(&h.speed) { h.speed } else { 1 } }
+pub fn step_delay_ms(speed: u8) -> u64 { 1200 / (speed.max(1) as u64) }
+pub fn cycle_speed(app: &mut Backplane) {
+    let cur = speed_of(&app.screens.plots[0].hist);
+    let idx = SPEEDS.iter().position(|&s| s == cur).unwrap_or(0);
+    app.screens.plots[0].hist.speed = SPEEDS[(idx + 1) % SPEEDS.len()];
+}
 
 fn open_file(app: &Backplane) -> Option<(String, String, String, String)> { // (kind, key, root, the file shown)
     let v = &app.data["thread"]["viewer"];
@@ -74,10 +83,18 @@ pub fn ask_steps(app: &mut Backplane) {
     let (kind, own) = open_file(app).map(|(k, _, _, own)| (k, own)).unwrap_or_default();
     let _ = app.tx.try_send(Command::Rpc("history.steps".into(), super::settings::Secret(json!({"thread": t, "kind": kind, "file": own})), "steps"));
 }
+/// Normalize board vs Net-Color (`5|`) keys to the same file identity so toggling Neon keeps the loaded timeline and current step.
+fn canon_key(key: &str) -> String {
+    if let Some(rest) = key.strip_prefix("5|") { format!("0|{rest}") } else { key.to_string() }
+}
+/// Wire `kind` for `kicad.watch` / `kicad.warm`: a board in Net-Color mode (`5|...`) watches `"board-net"` so historical steps and diffs stay in Neon mode.
+pub fn watch_kind<'a>(kind: &'a str, key: &str) -> &'a str {
+    if kind == "board" && crate::viewers::layers::is_net_color(key) { "board-net" } else { kind }
+}
 /// The track is the one for this thread's file on show: asked again when the viewer shows another file.
 fn ensure(app: &mut Backplane) {
     let Some((_, key, _, _)) = open_file(app) else { return };
-    let want = format!("{}\n{key}", app.selected);
+    let want = format!("{}\n{}", app.selected, canon_key(&key));
     if app.screens.plots[0].hist.asked == want { return }
     let h = &mut app.screens.plots[0].hist; h.asked = want; h.steps = None; h.at = None; h.playing = false; h.play += 1;
     ask_steps(app);
@@ -94,6 +111,12 @@ pub fn picture(app: &mut Backplane) {
     let open = app.data["thread"]["viewer"]["open"].as_str().unwrap_or("");
     if !matches!(open, "board" | "schematic") && (app.screens.plots[0].compare.is_some() || app.screens.plots[0].hist.at.is_some()) {
         let pv = &mut app.screens.plots[0]; pv.compare = None; pv.menu = 0; pv.hist.at = None; pv.hist.playing = false; pv.hist.play += 1;
+    } else if let Some((_, key, _, _)) = open_file(app) {
+        // Toggling Net-Color (`0|...` <-> `5|...`) on the same board re-watches the active step/comparison in the new mode instead of dropping to live.
+        let rewatch = app.screens.plots[0].compare.as_mut().and_then(|cmp| {
+            if cmp.base != key && canon_key(&cmp.base) == canon_key(&key) { cmp.base = key.clone(); Some(shown(cmp)) } else { None }
+        });
+        if let Some(path) = rewatch { watch(app, &path); }
     }
     let hist = &mut app.screens.plots[0].hist;
     if hist.thread != th { *hist = Hist { thread: th, sig, play: hist.play + 1, ..Hist::default() }; return }
@@ -104,8 +127,10 @@ pub fn picture(app: &mut Backplane) {
 
 /// Watch `path` for the open file ("" the file itself, or its sheet): the hub draws it as a plot with this key suffix.
 fn watch(app: &mut Backplane, path: &str) {
-    let Some((kind, _, root, _)) = open_file(app) else { return };
-    let _ = app.tx.try_send(Command::Rpc("kicad.watch".into(), super::settings::Secret(json!({"kind": kind, "root": root, "path": path, "tree": ""})), "cmp"));
+    let Some((kind, key, root, _)) = open_file(app) else { return };
+    let kind = watch_kind(&kind, &key);
+    let kept = super::plot::kept_chunk_hashes();
+    let _ = app.tx.try_send(Command::Rpc("kicad.watch".into(), super::settings::Secret(json!({"kind": kind, "root": root, "path": path, "tree": "", "keptChunks": kept})), "cmp"));
 }
 /// Forced watch payload for retrying a historical version or comparison currently owned by the history bar.
 pub fn retry_watch_payload(kind: &str, root: &str, cmp: &Cmp) -> serde_json::Value {
@@ -116,7 +141,7 @@ pub fn retry_watch_payload(kind: &str, root: &str, cmp: &Cmp) -> serde_json::Val
 pub fn retry_watch(app: &mut Backplane) -> Option<bool> {
     let (kind, key, root, _) = open_file(app)?;
     let cmp = app.screens.plots[0].compare.as_ref().filter(|c| c.base == key)?;
-    let p = retry_watch_payload(&kind, &root, cmp);
+    let p = retry_watch_payload(watch_kind(&kind, &key), &root, cmp);
     Some(app.tx.try_send(Command::Rpc("kicad.watch".into(), super::settings::Secret(p), "cmp")).is_ok())
 }
 /// Show the comparison (None: put it away and watch the file itself again).
@@ -187,7 +212,8 @@ pub fn select(app: &mut Backplane, i: Option<usize>) {
 /// Hs.warm: the steps either side of the one on show are plotted ahead into the hub's kept versions (kicad.warm), so the next ‹ or › finds its
 /// board ready (0.14 measured 1.1 s for a new step's board on neurband, 0.4 s for a kept one).
 fn warm(app: &mut Backplane, h: &Steps, i: usize, mode: u8) {
-    let Some((kind, _, root, _)) = open_file(app) else { return };
+    let Some((kind, key, root, _)) = open_file(app) else { return };
+    let kind = watch_kind(&kind, &key);
     let bits = crate::viewers::layers::bits(&app.data["thread"]["viewer"]);
     let (before, after) = near(h, i, mode, bits);
     if before.is_empty() && after.is_empty() { return }
@@ -219,22 +245,49 @@ pub fn jump(app: &mut Backplane) {
     for id in [s.row.as_str(), s.entry.as_str()] { if held(app, id) { return app.timeline_goto(id) } }
 }
 
-/// Step playback: from the step after the one on show (the first from live) every 1.2 s to the newest, then back to live. A press while it plays stops it.
+/// Step playback: from the step after the one on show (the first from live) to the newest, then back to live.
+/// Honours the selected playback speed (`1x / 2x / 3x / 4x / 8x`) and waits for each step's plot frame
+/// to arrive (up to 6 s) before advancing so playback never outruns the plotter.
 pub fn play(app: &mut Backplane, cx: &mut Context<Backplane>) {
     if app.screens.plots[0].hist.playing { return stop(app) }
     let n = app.screens.plots[0].hist.steps.as_ref().map_or(0, |h| h.steps.len()); if n == 0 { return }
     app.screens.plots[0].hist.playing = true; app.screens.plots[0].hist.play += 1; let token = app.screens.plots[0].hist.play;
     let first = match app.screens.plots[0].hist.at { Some(i) if i + 1 < n => i + 1, _ => 0 };
     select(app, Some(first)); app.screens.plots[0].hist.playing = true;
-    cx.spawn(async move |weak, cx| loop {
-        cx.background_executor().timer(std::time::Duration::from_millis(1200)).await;
-        let go = weak.update(cx, |app, cx| {
-            if app.screens.plots[0].hist.play != token || !app.screens.plots[0].hist.playing { return false }
-            let n = app.screens.plots[0].hist.steps.as_ref().map_or(0, |h| h.steps.len());
-            match app.screens.plots[0].hist.at { Some(i) if i + 1 < n => { select(app, Some(i + 1)); app.screens.plots[0].hist.playing = true; } _ => { app.screens.plots[0].hist.playing = false; select(app, None); } }
-            cx.notify(); app.screens.plots[0].hist.playing
-        }).unwrap_or(false);
-        if !go { break }
+    cx.spawn(async move |weak, cx| {
+        let mut waited_ms: u64 = 0;
+        loop {
+            cx.background_executor().timer(std::time::Duration::from_millis(100)).await;
+            waited_ms += 100;
+            let state = weak.update(cx, |app, cx| {
+                if app.screens.plots[0].hist.play != token || !app.screens.plots[0].hist.playing { return (false, false) }
+                let delay = step_delay_ms(speed_of(&app.screens.plots[0].hist));
+                let want = app.screens.plots[0].compare.as_ref().map(|c| format!("{}{}", c.base, shown(c)));
+                let ready = want.as_ref().map_or(true, |w| app.screens.plot.frame.as_ref().is_some_and(|f| &f.key == w));
+                if (!ready && waited_ms < 6000) || (ready && waited_ms < delay) {
+                    return (true, false);
+                }
+                let n = app.screens.plots[0].hist.steps.as_ref().map_or(0, |h| h.steps.len());
+                match app.screens.plots[0].hist.at {
+                    Some(i) if i + 1 < n => {
+                        select(app, Some(i + 1));
+                        app.screens.plots[0].hist.playing = true;
+                        // Pre-warm an extra step ahead at >= 2x speed so fast playback stays smooth.
+                        if speed_of(&app.screens.plots[0].hist) >= 2 {
+                            if let Some(h) = app.screens.plots[0].hist.steps.clone() {
+                                let mode = if app.screens.plots[0].hist.diff { 1 } else { 2 };
+                                warm(app, &h, i + 2, mode);
+                            }
+                        }
+                    }
+                    _ => { app.screens.plots[0].hist.playing = false; select(app, None); }
+                }
+                cx.notify();
+                (app.screens.plots[0].hist.playing, true)
+            }).unwrap_or((false, false));
+            if !state.0 { break }
+            if state.1 { waited_ms = 0; }
+        }
     }).detach();
 }
 
@@ -312,7 +365,11 @@ pub fn resolved(app: &mut Backplane, r: &Value, cx: &mut Context<Backplane>) {
 /// Whether the frame on hand and the one asked for are both the viewer's file (`key`) or a version or comparison of it, so the one on hand
 /// may stay on the canvas while the other loads (never another file's or another project's).
 pub fn same_file(key: &str, have: &str, want: &str) -> bool {
-    let of = |k: &str| k.strip_prefix(key).is_some_and(|r| r.is_empty() || r.starts_with("git\t") || r.starts_with("diff\n"));
+    let k0 = canon_key(key);
+    let of = |k: &str| {
+        let ck = canon_key(k);
+        ck.strip_prefix(&k0).is_some_and(|r| r.is_empty() || r.starts_with("git\t") || r.starts_with("diff\n"))
+    };
     !key.is_empty() && of(have) && of(want)
 }
 /// Escape shuts the compare menu first (0.14's scrim took it).
@@ -417,6 +474,7 @@ pub fn bar_el(cx: &mut Context<Backplane>, light: bool, pv: &PlotView, key: &str
             .child(icon_btn(cx, light, "hist-play", if hist.playing { "pause" } else { "play" }, &if hist.playing { trs("Pause") } else { trs("Play the steps") }, "accent", n > 0, |app, cx| play(app, cx)))
             .child(icon_btn(cx, light, "hist-next", "chevron-right", &trs("The step after"), "dim", n > 0, move |app, _| { stop(app); let n = on(app); let a = app.screens.plots[0].hist.at; select(app, fwd(a, n)) }))
             .child(icon_btn(cx, light, "hist-last", "skip-forward", &trs("The last step"), "dim", n > 0, move |app, _| { stop(app); let n = on(app); if n > 0 { select(app, Some(n - 1)) } }))
+            .child({ let sp = speed_of(hist); btn(cx, light, "hist-speed", &format!("{sp}x"), sp > 1, n > 0, &trs("Playback speed (click to cycle 1x / 2x / 3x / 4x / 8x)"), |app, _| cycle_speed(app)) })
             .child({ let tip = if step.is_none() { hist.steps.as_ref().map_or(String::new(), |h| h.live_tip.clone()) } else { String::new() };
                 let t = div().id("hist-title").mx(px(8.)).min_w_0().flex_shrink().child(div().overflow_hidden().text_ellipsis().whitespace_nowrap().text_color(c("text")).child(title));
                 if tip.is_empty() { t } else { t.tooltip(crate::keys::tip_raw(&hub_words(&tip), "", light)) } })
@@ -551,5 +609,13 @@ mod tests {
         let diff = Cmp { mode: 1, bits: 8, ..ver };
         let p_diff = retry_watch_payload("board", "/p", &diff);
         assert_eq!(p_diff, json!({"kind": "board", "root": "/p", "path": "diff\ngit\t/p/.git\tabc\t2\t/p/b.kicad_pcb\n/p/b.kicad_pcb\n8", "tree": "", "force": true}));
+    }
+    #[test] fn neon_board_watches_board_net_and_shares_file_identity_with_standard_board() {
+        assert_eq!(watch_kind("board", "5|/p|"), "board-net");
+        assert_eq!(watch_kind("board", "0|/p|"), "board");
+        assert_eq!(watch_kind("schematic", "1|/p|"), "schematic");
+        assert!(same_file("5|/p|", "0|/p|git\t/p/.git\tc1\t2\t/p/b.kicad_pcb", "5|/p|git\t/p/.git\tc1\t2\t/p/b.kicad_pcb"));
+        assert!(same_file("5|/p|", "5|/p|diff\nA\nB", "5|/p|"));
+        assert!(!same_file("5|/p|", "5|/q|", "5|/p|"));
     }
 }

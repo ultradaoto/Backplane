@@ -88,7 +88,7 @@ pub fn is_retryable_err(why: &str) -> bool {
 pub fn key(kind: u32, root: &str, path: &str) -> String { format!("{kind}|{root}|{path}") }
 /// An Altium board file (.PcbDoc, any case): read by altium/pcb.rs
 pub fn is_altium_board(p: &str) -> bool { p.to_ascii_lowercase().ends_with(".pcbdoc") }
-pub fn kind_of(name: &str) -> Option<u32> { Some(match name { "board" => 0, "schematic" => 1, "3d" => 2, "3d-bare" => 3, "3d-full" => 4, _ => return None }) }
+pub fn kind_of(name: &str) -> Option<u32> { Some(match name { "board" => 0, "schematic" => 1, "3d" => 2, "3d-bare" => 3, "3d-full" => 4, "board-net" => plotgen::NETCOLOR, _ => return None }) }
 /// FNV-1a of a key (Key.hash), the info file's name.
 pub fn fnv(s: &str) -> u32 { s.chars().fold(2166136261u32, |h, c| (h ^ c as u32).wrapping_mul(16777619)) }
 
@@ -161,7 +161,7 @@ impl Plots {
         let keys: Vec<String> = views.iter().map(|v| v.1.clone()).collect();
         let mut todo = vec![];
         { let mut st = self.st.lock().unwrap();
-          let carry = if force { Default::default() } else { st.subs.get(&client).and_then(|v| v.iter().find(|s| s.key.starts_with("0|") || s.key.starts_with("1|"))).map(|s| (s.held.clone(), s.base.clone())).unwrap_or_default() };
+          let carry = if force { Default::default() } else { st.subs.get(&client).and_then(|v| v.iter().find(|s| s.key.starts_with("0|") || s.key.starts_with("1|") || s.key.starts_with("5|"))).map(|s| (s.held.clone(), s.base.clone())).unwrap_or_default() };
           // a model this client was already sent for the same source stays sent: a second watch of it (the Mech page's own beside the
           // view's) does not send its frames again; a forced watch (Retry) drops held state and re-reads even with an unchanged stamp
           let mut had: Vec<(String, Vec<u8>, usize)> = if fold { vec![] } else if force { st.subs.remove(&client); vec![] } else { st.subs.remove(&client).unwrap_or_default().into_iter().filter(|s| !s.mesh.is_empty()).map(|s| (s.key, s.mesh, s.parts_at)).collect() };
@@ -357,7 +357,7 @@ impl Plots {
     }
     /// kicad.warm / PWarm: a saved version plotted ahead and kept, no view watching it (scrubbing the history comes back to it at once).
     pub fn warm(self: &Arc<Self>, hub: &Arc<Hub>, kind: u32, root: &str, path: &str) {
-        if path.is_empty() || kind > 1 { return }
+        if path.is_empty() || !(kind <= 1 || kind == plotgen::NETCOLOR) { return }
         let ky = key(kind, root, path);
         let need = { let mut st = self.st.lock().unwrap();
             let s = st.srcs.entry(ky.clone()).or_insert_with(|| Src { kind, root: root.to_string(), file: path.to_string(), ..Default::default() });
@@ -550,7 +550,8 @@ impl Plots {
                 // the board's own model too, kept by content, so its first 3D view reads it back instead of meshing it (Thunderscope: 1.5 s)
                 let rev = stamp(&pcb).rev;
                 let stopped = || stop.load(std::sync::atomic::Ordering::Relaxed);
-                let _ = std::panic::catch_unwind(|| if stopped() {} else if let Ok(made) = pcb3d::stream::board_model_kept(&bytes, &std::path::Path::new(&stepglb::cache_dir()).join("boards"), !stepglb::have(&pcb3d::stream::glb_path(&pcb, &rev).to_string_lossy())) {
+                let meta = pcb3d::stream::companion_bytes(std::path::Path::new(&pcb));
+                let _ = std::panic::catch_unwind(|| if stopped() {} else if let Ok(made) = pcb3d::stream::board_model_kept_with_meta(&bytes, meta.as_deref(), &std::path::Path::new(&stepglb::cache_dir()).join("boards"), !stepglb::have(&pcb3d::stream::glb_path(&pcb, &rev).to_string_lossy())) {
                     if !made.layers.is_empty() { let name = std::path::Path::new(&pcb).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(); pcb3d::stream::keep_glb(&made.layers, &name, &pcb, &rev) }
                 });
                 #[cfg(all(target_os = "linux", target_env = "gnu"))] unsafe { libc::malloc_trim(0); } // the meshing's memory goes back
@@ -592,7 +593,8 @@ impl Plots {
                 // kept by content: a reopened board (after a restart, in another worktree, an old version) is read back, not meshed again;
                 // a file whose own GLB is not kept yet is meshed (its layers make that GLB)
                 let glb_kept = is_version(&f) || stepglb::have(&pcb3d::stream::glb_path(&abs, &stamp(&f).rev).to_string_lossy());
-                let made = pcb3d::stream::board_model_kept(&bytes, &std::path::Path::new(&stepglb::cache_dir()).join("boards"), !glb_kept)?;
+                let meta = if is_version(&f) { None } else { pcb3d::stream::companion_bytes(std::path::Path::new(&abs)) };
+                let made = pcb3d::stream::board_model_kept_with_meta(&bytes, meta.as_deref(), &std::path::Path::new(&stepglb::cache_dir()).join("boards"), !glb_kept)?;
                 let tris = made.plot.solid.as_ref().map_or(0, |s| s.n as u64);
                 eprintln!("pcb3d: {abs} board {:.0} ms (parse {:.0}, mesh {:.0}), {tris} triangles", t.elapsed().as_secs_f64() * 1000.0, made.ms.0, made.ms.1);
                 let plan = if kind == 3 { None } else {
@@ -666,7 +668,8 @@ impl Plots {
                     if solid3 && !asked && solid::is_big(&why) { frame["big"] = json!(true) }
                     let mut st = me.st.lock().unwrap(); let mut gone = vec![];
                     for (c, subs) in st.subs.iter_mut() { for s in subs.iter_mut().filter(|s| s.key == ky) { s.held.clear(); if !hub.push(*c, frame.clone()) { gone.push(*c) } } }
-                    drop(st); for c in gone { me.stop(c) } }
+                    drop(st); for c in gone { me.stop(c) }
+                    if kind == 0 && file.ends_with(".kicad_pcb") && super::follow::watch_failed(&file, &why) { hub.bump_views(); } }
             }
             if matches!(code, 0 | 2) && (ky.starts_with("2|") || ky.starts_with("3|")) { me.note(&hub, &ky, None) } // Pv.handle PGot
             if solid3 { say("") }
@@ -873,8 +876,10 @@ fn resolve_tree_file(root: &str, own_sch: &str, path: &str, tree: &str) -> Strin
     tree_root(own_sch, path, &inferred)
 }
 /// Hist.key.family for a live source: "kind|root|path" with the path's family (the live file a version is of).
+/// Net-Color board plots (`5|`) share the normal board family (`0|`) so toggling Net-Color preserves the viewer's camera pan & zoom.
 pub fn family(ky: &str) -> String {
     let mut it = ky.splitn(3, '|'); let (k, r, p) = (it.next().unwrap_or(""), it.next().unwrap_or(""), it.next().unwrap_or(""));
+    let k = if k == "5" { "0" } else { k };
     format!("{k}|{r}|{}", live_path(p))
 }
 
@@ -929,7 +934,7 @@ impl RpcHandler for KicadRpc {
                     // kept: "<key>\t<id>" (an older phone sends the id alone)
                     let k = s("kept");
                     // (a board picked in the Boards menu must be a file of this folder)
-                    let board = s("board"); if !board.is_empty() && !((board.ends_with(".kicad_pcb") || is_altium_board(&board)) && !board.contains("..") && board.starts_with(&format!("{root}/"))) { return vec![json!({"t":"reply","id":id,"ok":false,"error":"that board is not in this project"})] }
+                    let board = s("board"); if !board.is_empty() && !((board.ends_with(".kicad_pcb") || is_altium_board(&board)) && !board.contains("..") && (board.starts_with(&format!("{root}/")) || super::follow::is_written_board(&board))) { return vec![json!({"t":"reply","id":id,"ok":false,"error":"that board is not in this project"})] }
                     let force = p.get("force").and_then(Value::as_bool) == Some(true);
                     if p.get("fresh").and_then(Value::as_bool) == Some(true) { self.0.forget(who.client) }
                     // a connection's set is let go by the presenter's leave to one tile, or when the connection shows another thread; any other plain watch is folded into it
@@ -957,7 +962,7 @@ impl RpcHandler for KicadRpc {
                     let mut views = vec![]; let mut tiles: serde_json::Map<String, Value> = serde_json::Map::new();
                     for src in list {
                         let (tile, kind, path) = (src["tile"].as_str().unwrap_or(""), src["kind"].as_str().unwrap_or(""), src["path"].as_str().unwrap_or("").to_string());
-                        let Some(k) = kind_of(kind).filter(|k| *k <= 2) else { return vec![json!({"t":"reply","id":id,"ok":false,"error":"a tile watches a board, a schematic or a 3D model"})] };
+                        let Some(k) = kind_of(kind).filter(|k| *k <= 2 || *k == plotgen::NETCOLOR) else { return vec![json!({"t":"reply","id":id,"ok":false,"error":"a tile watches a board, a schematic or a 3D model"})] };
                         if tile.is_empty() || tile.len() > 32 { return vec![json!({"t":"reply","id":id,"ok":false,"error":"a tile has an id"})] }
                         let tree = src["tree"].as_str().unwrap_or("");
                         if !tree.is_empty() && !super::known_root(hub, &root, tree).await { return vec![json!({"t":"reply","id":id,"ok":false,"error":"that folder is not in this project"})] }
@@ -993,9 +998,10 @@ impl RpcHandler for KicadRpc {
                 },
                 "kicad.warm" => { // the saved versions before and after a step, plotted ahead
                     let (kind, root) = (s("kind"), s("root"));
+                    let k = kind_of(&kind).filter(|k| *k <= 1 || *k == plotgen::NETCOLOR).unwrap_or(0);
                     for path in [s("before"), s("after")] {
                         if path.is_empty() || !super::known_root(hub, &root, &path).await { continue }
-                        self.0.warm(hub, if kind == "schematic" { 1 } else { 0 }, &root, &path);
+                        self.0.warm(hub, k, &root, &path);
                     }
                     vec![json!({"t":"reply","id":id,"ok":true})]
                 }

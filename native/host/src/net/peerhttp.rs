@@ -19,8 +19,22 @@ impl HttpHandler for PeerRoutes {
     }
 }
 
-/// The machines list, kept fresh: tailscale's view of the owner's machines plus BACKPLANE_PEERS, each asked /hello.
-async fn find_once(hub: &Arc<Hub>, peering: &Peering, table: &PeerTable) { find_with(hub, peering, table, tailnet::status_json().await, std::env::var("BACKPLANE_PEERS").unwrap_or_default()).await }
+/// Fetch Tailscale status only when Tailscale is enabled (`--no-tailscale` sets `tailnet = false`
+/// and must never shell out to the Tailscale CLI, which on macOS can open a sign-in browser tab).
+async fn tailnet_status<F, Fut>(tailnet_on: bool, probe: F) -> String
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = String>,
+{
+    if tailnet_on { probe().await } else { String::new() }
+}
+
+/// The machines list, kept fresh: tailscale's view of the owner's machines (unless `--no-tailscale`) plus BACKPLANE_PEERS, each asked /hello.
+async fn find_once(hub: &Arc<Hub>, peering: &Peering, table: &PeerTable) {
+    let status = tailnet_status(peering.tailnet, tailnet::status_json).await;
+    let extra = std::env::var("BACKPLANE_PEERS").unwrap_or_default();
+    find_with(hub, peering, table, status, extra).await;
+}
 /// (`status`: `tailscale status --json`, "" when there is none; a test passes its own so it never depends on the host)
 async fn find_with(hub: &Arc<Hub>, peering: &Peering, table: &PeerTable, status: String, extra: String) {
     // (this machine first, at once, but only while nothing has been published: a later pass would take every peer off the list for the
@@ -134,6 +148,26 @@ mod tests {
         let mut r = Req::new("POST", "/bots/link", vec![("Host".into(), "h".into())]); r.body = b"{}".to_vec(); r.trusted = true; // (loopback-style trust)
         let p = PeerRoutes::preq(&r);
         assert_eq!((p.method.as_str(), p.route(), p.body.as_slice(), p.trusted, p.own_device), ("POST", "/bots/link", &b"{}"[..], true, false), "trusted is not owner trust");
+    }
+    /// #1921: `--no-tailscale` (`peering.tailnet == false`) skips the Tailscale CLI probe completely.
+    #[tokio::test] async fn no_tailscale_skips_tailscale_status_probe() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let called = Arc::new(AtomicBool::new(false));
+        let c1 = called.clone();
+        let off = tailnet_status(false, move || async move {
+            c1.store(true, Ordering::SeqCst);
+            "{\"Self\":{}}".into()
+        }).await;
+        assert_eq!(off, "");
+        assert!(!called.load(Ordering::SeqCst), "tailnet probe must not run when --no-tailscale is set");
+
+        let c2 = called.clone();
+        let on = tailnet_status(true, move || async move {
+            c2.store(true, Ordering::SeqCst);
+            "{\"Self\":{}}".into()
+        }).await;
+        assert_eq!(on, "{\"Self\":{}}");
+        assert!(called.load(Ordering::SeqCst), "tailnet probe runs when tailnet is enabled");
     }
 }
 

@@ -25,6 +25,7 @@ pub const GROUPS: &[(&str, &[&str])] = &[("General", &["appearance", "notificati
 const AKA: &[(&str, &[&str])] = &[("notifications", &["Time zone", "Webhook", "Quiet hours", "Do not disturb", "DND", "Sleep", "Mute", "Alerts"]),
     ("threads", &["Threads", "Projects and git", "Git", "Worktrees", "Attachments", "Budget", "Spend limit", "Cost cap", "Quota", "Usage reserve"]),
     ("agents", &["Writing", "Model", "Provider", "Failover", "Thinking", "Titles and commit messages"]),
+    ("usage", &["Usage", "Budget", "Spend", "Cost", "Tokens", "Credits", "OpenRouter", "Bot monitor", "Billing", "Top up"]),
     ("keys", &["API keys", "API key", "Token", "Secret", "Secrets", "Credentials", "Environment variable"]),
     ("skills", &["Custom skills", "SKILL.md", "Bundled skills", "Workflows"]),
     ("about", &["About", "Network and updates", "Network", "Updates", "Version", "Tailscale", "Licences", "Proxy", "VPN", "Offline", "Firewall"]),
@@ -131,6 +132,25 @@ fn settle_note(minutes: &str) -> String {
 fn files_mb(st: &State) -> u64 { set(st, "files.max.mb", "").trim().parse::<u64>().ok().map_or(512, |n| n.clamp(1, 4000)) }
 fn url_ok(u: &str) -> bool { (u.starts_with("http://") || u.starts_with("https://")) && u.len() <= 2000 && !u.chars().any(|c| c.is_whitespace() || c.is_control()) }
 
+/// Shared one-click Plan guardrails preset row (Settings > Usage and Settings > Threads and git).
+fn plan_guardrails_row(st: &State, include_customize: bool) -> Value {
+    use crate::agents::{budget, quota};
+    let q5 = set(st, quota::FIVE_HOUR_KEY, "");
+    let qw = set(st, quota::WEEKLY_KEY, "");
+    let bdg = set(st, budget::DEFAULT_KEY, "");
+    let eff = set(st, quota::TASK_EFFORT_KEY, "");
+    let active = quota::active_preset(q5, qw, bdg, eff);
+    let mut btns = vec![
+        btn("Small plan (80% · $2 · med)", quota::PRESET_ACTION, "small", active == "small"),
+        btn("Balanced (90% · $5 · med)", quota::PRESET_ACTION, "balanced", active == "balanced"),
+        btn("Off", quota::PRESET_ACTION, "off", active == "off"),
+    ];
+    if include_customize {
+        btns.push(btn("Customize", "settings-page", "threads", false));
+    }
+    row("Plan guardrails", &quota::guardrails_summary(q5, qw, bdg, eff), btns)
+}
+
 /// Settings > Threads and git, its threads half: when threads settle, what a restart does, where a new thread works, optional per-task budgets, and how large an attachment may be.
 fn threads(st: &State, session: &Value) -> Vec<Value> {
     use crate::agents::{budget, quota};
@@ -157,6 +177,17 @@ fn threads(st: &State, session: &Value) -> Vec<Value> {
         ],
     );
     if !budget_err.is_empty() { budget_row["tone"] = json!("bad"); }
+    let cur_task_effort = quota::stored_task_effort(set(st, quota::TASK_EFFORT_KEY, ""));
+    let task_effort_row = row(
+        "Default subagent effort",
+        "Thinking effort applied to delegated tasks when no effort is passed explicitly. Use medium or low on smaller plans so subagents do not inherit xhigh and drain quota.",
+        vec![
+            btn("Inherit", "setting", &format!("{}=", quota::TASK_EFFORT_KEY), cur_task_effort.is_empty()),
+            btn("Low", "setting", &format!("{}=low", quota::TASK_EFFORT_KEY), cur_task_effort == "low"),
+            btn("Medium", "setting", &format!("{}=medium", quota::TASK_EFFORT_KEY), cur_task_effort == "medium"),
+            btn("High", "setting", &format!("{}=high", quota::TASK_EFFORT_KEY), cur_task_effort == "high"),
+        ],
+    );
     let quota_row = |label: &str, note: &str, key: &str, fld: &str, err_k: &str, act: &str| {
         let cur = quota::parse_pct_stored(set(st, key, "")).map(|n| n.to_string()).unwrap_or_default();
         let fk = format!("@f.{fld}");
@@ -202,7 +233,9 @@ fn threads(st: &State, session: &Value) -> Vec<Value> {
         // thread.env (commands/plan.rs): what the + and a phone's new thread get; a thread asked for with its own env keeps it
         row("New threads work in", "Auto: a thread in a git project gets its own worktree and branch, so threads do not edit the same files; elsewhere the project folder. Local: always the project folder.",
             chips(&["auto", "local"], if set(st, "thread.env", "auto") == "local" { "local" } else { "auto" }, "thread.env")),
+        plan_guardrails_row(st, false),
         budget_row,
+        task_effort_row,
         q5h_row,
         qwk_row,
         row("Largest attachment (MB)", &format!("A file sent with a message, or shown from this hub, may be up to {} MB. Files stream from disk, so a large one costs disk space, not memory.", files_mb(st)),
@@ -717,8 +750,21 @@ fn privacy(st: &State, info: &Value) -> Vec<Value> {
     let mut note = "All telemetry: installs, updates, daily activity, daily counts of threads, messages, model tokens, bot traffic, boards created and completed board orders; random install id, version, package channel, OS, architecture and UTC day. Used for product and aggregate investor metrics. Board/order data is integer counts only: no design paths, hashes, dimensions, layers, part numbers, BOMs, netlists or prices. No content, files, names or credentials. On unless you turn it off; Off disables every category. Nothing is sent before setup or the one-time notice has shown this. Local diagnostics stay on this device unless you choose to export them. Privacy policy: https://backplane.works/privacy".to_string();
     if !id.is_empty() { note.push_str(&format!(" Install id: {id}")); }
     let n = set(st, "telemetry.reset", "").parse::<u64>().unwrap_or(0) + 1;
-    vec![row("Share anonymous usage", &note, vec![btn("On", "telemetry-on", &tm_token(st), on), btn("Off", "setting", "telemetry.share=off", !on), btn("Reset id", "setting", &format!("telemetry.reset={n}"), false),
-        btn("Privacy", "open-url", "https://backplane.works/privacy", false), btn("Report an issue", "open-url", &bug_url(info), false)])]
+    let ft_on = set(st, "fine-tune.capture", "") == "on";
+    let ft_redact = set(st, "fine-tune.capture.redact", "") != "off";
+    let ft_auto = set(st, "fine-tune.capture.auto_build", "") != "off";
+    let ft_dir = set(st, "fine-tune.capture.dir", "");
+    let ft_where = if ft_dir.is_empty() { "<home>/fine-tune/".to_string() } else { ft_dir.to_string() };
+    vec![
+        row("Share anonymous usage", &note, vec![btn("On", "telemetry-on", &tm_token(st), on), btn("Off", "setting", "telemetry.share=off", !on), btn("Reset id", "setting", &format!("telemetry.reset={n}"), false),
+            btn("Privacy", "open-url", "https://backplane.works/privacy", false), btn("Report an issue", "open-url", &bug_url(info), false)]),
+        row("Fine-tune session capture", &format!("Opt-in local capture of verbatim agent turns (thinking, tool calls/outputs, DRC/ERC & design commits) as episode.jsonl bundles in {ft_where} for post-training. Stays on this machine only; off by default."),
+            vec![btn("On", "setting", "fine-tune.capture=on", ft_on), btn("Off", "setting", "fine-tune.capture=off", !ft_on)]),
+        row("Auto-build training datasets", &format!("Automatically rebuild trainer-ready SFT, thinking-SFT, clean-turn RFT, DPO preference pairs, tool-use, and reward JSONL files under {ft_where}datasets/latest/ after every completed turn."),
+            vec![btn("On", "setting", "fine-tune.capture.auto_build=on", ft_auto), btn("Off", "setting", "fine-tune.capture.auto_build=off", !ft_auto)]),
+        row("Redact secrets in capture", "Scrub API key patterns (sk-, gh_, AKIA, AIza, Bearer, x-api-key) before writing captured episode.jsonl records.",
+            vec![btn("On", "setting", "fine-tune.capture.redact=on", ft_redact), btn("Off", "setting", "fine-tune.capture.redact=off", !ft_redact)]),
+    ]
 }
 
 /// Settings > Mouse and trackpad: the bindings of the built-in viewers (mouse.rs), a section for the flat views and one for the 3D views.
@@ -920,6 +966,7 @@ fn cad_with(st: &State, session: &Value, info: &Value, pkg: Option<&crate::files
     v.extend([
         row("KiCad over its API", "Lets agents edit a board in a running KiCad. Off uses the files only.", chips(&["on", "off"], set(st, "kicad.ipc", "on"), "kicad.ipc")),
         row("Plan before routing", "On: before routing a board with 4 or more copper layers or more than 60 nets, the agent proposes a routing plan and routes only what you approve in the Plan panel beside the board. Off: agents route as you ask.", chips(&["on", "off"], onoff(crate::plan::is_on(set(st, crate::plan::SETTING, ""))), crate::plan::SETTING)),
+        row("PCB autorouter", "Built-in uses Backplane's own router (agents may opt into tscircuit when installed). tscircuit defaults multi-net routes to external @tscircuit/capacity-autorouter. Off disables external autorouters.", { let cur = set(st, "kicad.autorouter", "builtin"); vec![btn("Built-in", "setting", "kicad.autorouter=builtin", cur == "builtin"), btn("tscircuit", "setting", "kicad.autorouter=tscircuit", cur == "tscircuit"), btn("Off", "setting", "kicad.autorouter=off", cur == "off")] }),
         row("Mech tab", "Where a mechanical part opens on the desktop: in SolidCraft, to view and edit it, or in Backplane's own 3D viewer, view only and quick. The Mech tab's header switches between them for a while.", { let cur = super::thread::mech_view(st); vec![btn("SolidCraft", "setting", "viewer.mech=solidcraft", cur == "solidcraft"), btn("Backplane's viewer", "setting", "viewer.mech=backplane", cur == "backplane")] }),
         row("Board 3D", "How a board's 3D model is made: natively, the board at once and its parts as they convert, or by kicad-cli, all at the end.", chips(&["native", "kicad-cli"], set(st, "viewer.board3d", "native"), "viewer.board3d")),
     ]);
@@ -1013,29 +1060,281 @@ fn voice(st: &State, session: &Value, info: &Value) -> Vec<Value> {
     rows
 }
 
-/// Settings > Usage: the thread totals the agents lane counts (`tok.<epoch>.t.<thread>`: "turns/in/cread/cwrite/out/reasoning/cost/costTurns/knownTurns"), added up per provider:
-/// a thread several agents ran counts each one's turns under that agent (`tok.<epoch>.tm.<thread>`), not all of them under the agent it has now.
+/// Billing / credit top-up URL for each provider, shown as a quick `open-url` button on Settings > Usage.
+fn billing_link(provider: &str) -> Option<(&'static str, &'static str)> {
+    match provider {
+        "opencode" => Some(("OpenRouter credits", "https://openrouter.ai/settings/credits")),
+        "claude" => Some(("Anthropic billing", "https://console.anthropic.com/settings/billing")),
+        "codex" => Some(("OpenAI billing", "https://platform.openai.com/settings/organization/billing/overview")),
+        "grok" => Some(("xAI billing", "https://console.x.ai/")),
+        "antigravity" => Some(("Google AI", "https://aistudio.google.com/")),
+        _ => None,
+    }
+}
+
+/// Settings > Usage: one-page Usage, Spend Insights & Bot Budget Monitor.
+/// Compiles Today / Month spend, the Bot Fleet budget & loop-guard table (with 1-click Pause/Resume/Raise),
+/// per-provider totals + billing top-up links, top threads/models by spend, plan guardrails, and the top models of the current month.
 fn usage(st: &State) -> Vec<Value> {
-    use super::tokstats::{num, usd};
+    usage_at(st, crate::hub::now_ms() / 1000)
+}
+fn usage_at(st: &State, now: u64) -> Vec<Value> {
+    use super::tokstats::{human, model_nice, money, num, short, totals, usd};
+    use crate::agents::budget;
     let ep = format!("{}{}", set(st, "tok.epoch", ""), set(st, "tok.recount", ""));
     let pre = if ep.is_empty() { "tok.".to_string() } else { format!("tok.{ep}.") };
+    let day = crate::state::fam::day_of(now);
+    let month: String = day.chars().take(7).collect();
+
+    // 1. Per-provider totals across all non-deleted threads (preserving exact existing format & test contract)
     let mut per: std::collections::BTreeMap<String, [u64; 7]> = Default::default();
+    let mut by_model: std::collections::BTreeMap<String, (u64, u64, u64, u64)> = Default::default(); // (turns, tokens, cost_nano, cost_turns)
+    let mut threads_rank: Vec<(String, String, u64, u64, u64, u64)> = vec![]; // (title, meta, turns, tokens, cost_nano, cost_turns)
+    let mut today_tot = [0u64; 4]; // (turns, tokens, cost_nano, cost_turns)
+    let parse_n = |v: &str| -> Vec<u64> { v.split('/').map(|x| x.parse().unwrap_or(0)).collect() };
     let mut add = |pv: &str, v: &str| {
-        let n: Vec<u64> = v.split('/').map(|x| x.parse().unwrap_or(0)).collect();
+        let n = parse_n(v);
         if n.first().copied().unwrap_or(0) == 0 { return }
         let a = per.entry(pv.to_string()).or_default();
         for (i, k) in [0usize, 1, 2, 3, 4, 6, 7].into_iter().enumerate() { a[i] += n.get(k).copied().unwrap_or(0); }
     };
     for (id, t) in st.threads.iter().filter(|(_, t)| !t.deleted) {
         let Some(v) = st.settings.get(&format!("{pre}t.{id}")) else { continue };
+        let n = parse_n(v);
+        let turns = n.first().copied().unwrap_or(0);
+        if turns == 0 { continue }
+        let tok: u64 = [1usize, 2, 3, 4].iter().map(|k| n.get(*k).copied().unwrap_or(0)).sum();
+        let cost = n.get(6).copied().unwrap_or(0);
+        let ct = n.get(7).copied().unwrap_or(0);
         let mix = super::tokstats::mix_lines(st.settings.get(&format!("{pre}tm.{id}")).map(String::as_str).unwrap_or(""));
-        if mix.is_empty() { add(&t.provider, v) } else { for (pv, _, tv, _, _) in &mix { add(pv, tv) } }
+        if mix.is_empty() {
+            add(&t.provider, v);
+            let mname = if t.model.is_empty() { if t.provider.is_empty() { "Unknown".into() } else { t.provider.clone() } } else { model_nice(&t.model).0 };
+            let e = by_model.entry(mname).or_default();
+            e.0 += turns; e.1 += tok; e.2 += cost; e.3 += ct;
+        } else {
+            for (pv, mo, tv, _, _) in &mix {
+                add(pv, tv);
+                let mn = parse_n(tv);
+                let mturns = mn.first().copied().unwrap_or(0);
+                let mtok: u64 = [1usize, 2, 3, 4].iter().map(|k| mn.get(*k).copied().unwrap_or(0)).sum();
+                let mcost = mn.get(6).copied().unwrap_or(0);
+                let mct = mn.get(7).copied().unwrap_or(0);
+                let mname = if mo.is_empty() || mo == "default" { super::tokstats::agent_name(pv) } else { model_nice(mo).0 };
+                let e = by_model.entry(mname).or_default();
+                e.0 += mturns; e.1 += mtok; e.2 += mcost; e.3 += mct;
+            }
+        }
+        if let Some(td) = st.settings.get(&format!("{pre}td.{id}")) {
+            let mut it = td.splitn(3, '|');
+            if it.next() == Some(day.as_str()) {
+                let dn = parse_n(it.next().unwrap_or(""));
+                let dt = dn.first().copied().unwrap_or(0);
+                if dt > 0 {
+                    today_tot[0] += dt;
+                    today_tot[1] += [1usize, 2, 3, 4].iter().map(|k| dn.get(*k).copied().unwrap_or(0)).sum::<u64>();
+                    today_tot[2] += dn.get(6).copied().unwrap_or(0);
+                    today_tot[3] += dn.get(7).copied().unwrap_or(0);
+                }
+            }
+        }
+        let mut tags = vec![];
+        if !t.model.is_empty() { tags.push(model_nice(&t.model).0); } else if !t.provider.is_empty() { tags.push(t.provider.clone()); }
+        let eff = set(st, &format!("effort.{id}"), "");
+        if !eff.is_empty() { tags.push(eff.to_string()); }
+        let spd = set(st, &format!("speed.{id}"), "");
+        if !spd.is_empty() { tags.push(crate::agents::speed::label(spd).to_string()); }
+        let title = if t.title.trim().is_empty() { id.clone() } else { t.title.trim().chars().take(42).collect() };
+        threads_rank.push((title, tags.join("/"), turns, tok, cost, ct));
     }
-    let line = |a: &[u64; 7]| format!("{} turn{} · input {} · cache read {} · cache write {} · output {} · {}", num(a[0]), if a[0] == 1 { "" } else { "s" }, num(a[1]), num(a[2]), num(a[3]), num(a[4]), if a[6] == 0 { "cost not reported".to_string() } else { usd(a[5]) });
-    if per.is_empty() { return vec![row("Tokens and cost", "No turns counted yet.", vec![])] }
-    let mut all = [0u64; 7]; for a in per.values() { for i in 0..7 { all[i] += a[i]; } }
-    let mut v: Vec<Value> = per.iter().map(|(p, a)| row(if p.is_empty() { "Unknown provider" } else { p }, &line(a), vec![])).collect();
-    v.push(row("All threads", &line(&all), vec![])); v
+    // 2. Local bots with whole-bot rollups + live budget/loop guardrails
+    let mut bots: Vec<(&String, &crate::state::BotNav)> = st.bots_nav.iter()
+        .filter(|(id, b)| !id.contains('~') && !b.thread.is_empty())
+        .collect();
+    bots.sort_by(|(ia, a), (ib, b)| a.created.cmp(&b.created).then(ia.cmp(ib)));
+
+    let day_tot = set(st, &format!("{pre}d.{day}"), "");
+    let month_tot = set(st, &format!("{pre}m.{month}"), "");
+    let month_models = set(st, &format!("{pre}ml.{month}"), "");
+    let has_rich = !bots.is_empty() || !day_tot.is_empty() || !month_tot.is_empty() || !month_models.is_empty();
+
+    let line = |a: &[u64; 7]| format!(
+        "{} turn{} · input {} · cache read {} · cache write {} · output {} · {}",
+        num(a[0]), if a[0] == 1 { "" } else { "s" },
+        num(a[1]), num(a[2]), num(a[3]), num(a[4]),
+        if a[6] == 0 { "cost not reported".to_string() } else { usd(a[5]) }
+    );
+
+    if per.is_empty() && !has_rich {
+        return vec![row("Tokens and cost", "No turns counted yet.", vec![]), plan_guardrails_row(st, true)];
+    }
+
+    let mut out: Vec<Value> = vec![];
+
+    // Section A: Today & This Month overview (when daily/monthly rollups or bots exist)
+    if has_rich {
+        let fmt_period = |v: &str| -> String {
+            if v.is_empty() { return "0 turns".into() }
+            let (toks, cost) = totals(v);
+            let turns = v.split('/').next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+            let ck = v.split('/').nth(7).and_then(|s| s.parse::<u64>().ok()).unwrap_or(0) > 0;
+            if ck { format!("{} · {} tok · {} turn{}", money(cost), short(toks), num(turns), if turns == 1 { "" } else { "s" }) }
+            else { format!("{} tok · {} turn{} (cost unpriced)", short(toks), num(turns), if turns == 1 { "" } else { "s" }) }
+        };
+        let paused_n = bots.iter().filter(|(id, _)| !set(st, &budget::bot_paused_key(id), "").is_empty()).count();
+        let fleet_note = if bots.is_empty() {
+            String::new()
+        } else if paused_n > 0 {
+            format!(" · {} bot{} ({} paused)", bots.len(), if bots.len() == 1 { "" } else { "s" }, paused_n)
+        } else {
+            format!(" · {} bot{} active", bots.len(), if bots.len() == 1 { "" } else { "s" })
+        };
+        let mut overview_btns = vec![];
+        if per.contains_key("opencode") || bots.iter().any(|(_, b)| st.threads.get(&b.thread).is_some_and(|t| t.provider == "opencode")) {
+            overview_btns.push(btn("OpenRouter credits", "open-url", "https://openrouter.ai/settings/credits", false));
+        }
+        let mut ov = row(
+            "Spend & activity overview",
+            &format!("Today ({day}): {} · This month ({month}): {}{fleet_note}", fmt_period(day_tot), fmt_period(month_tot)),
+            overview_btns,
+        );
+        if paused_n > 0 { ov["tone"] = json!("warn"); }
+        out.push(ov);
+    }
+
+    // Section B: Bot Fleet & Budget Monitor (paused / alert bots sorted to top, then highest daily spend/tokens)
+    if !bots.is_empty() {
+        out.push(head("Bot fleet & budgets"));
+        let mut entries: Vec<(bool, u64, u64, Value)> = Vec::with_capacity(bots.len());
+        for (id, b) in &bots {
+            let (brain, bdg) = crate::bots::api::bot_runtime_json(st, id, &b.thread, now);
+            let paused = bdg["paused"] == true;
+            let today_cost = bdg["todayCostNano"].as_u64().unwrap_or(0);
+            let today_tok = bdg["todayTokens"].as_u64().unwrap_or(0);
+            let today_turns = bdg["todayTurns"].as_u64().unwrap_or(0);
+            let recent_10m = bdg["recentTurns10m"].as_u64().unwrap_or(0);
+            let usd_frac = bdg["dailyUsdFrac"].as_f64().unwrap_or(0.0);
+            let tok_frac = bdg["dailyTokFrac"].as_f64().unwrap_or(0.0);
+            let label = format!(
+                "{} · {} / {} ({})",
+                b.name,
+                brain["providerLabel"].as_str().unwrap_or(""),
+                brain["modelLabel"].as_str().unwrap_or("Default"),
+                brain["effortLabel"].as_str().unwrap_or("auto"),
+            );
+            let today_cost_s = bdg["todayCostText"].as_str().unwrap_or("");
+            let tot_cost_s = bdg["totalCostText"].as_str().unwrap_or("");
+            let today_part = if today_cost_s.is_empty() {
+                format!("{} tok ({today_turns}t)", bdg["todayTokensText"].as_str().unwrap_or("0"))
+            } else {
+                format!("{today_cost_s} · {} tok ({today_turns}t)", bdg["todayTokensText"].as_str().unwrap_or("0"))
+            };
+            let tot_part = if tot_cost_s.is_empty() {
+                format!("{} tok", bdg["totalTokensText"].as_str().unwrap_or("0"))
+            } else {
+                format!("{tot_cost_s} · {} tok", bdg["totalTokensText"].as_str().unwrap_or("0"))
+            };
+            let cap_part = format!(
+                "Caps: {} / {} · loop {}",
+                bdg["dailyUsdLabel"].as_str().unwrap_or("Off"),
+                bdg["dailyTokensLabel"].as_str().unwrap_or("Off"),
+                bdg["maxTurns10mLabel"].as_str().unwrap_or("Off"),
+            );
+            let mut note = format!("Today: {today_part} · 10m: {recent_10m}t · Total: {tot_part} · {cap_part}");
+            if paused {
+                let why = bdg["pausedDetail"].as_str().unwrap_or("Paused");
+                note = format!("PAUSED ({why}) · {note}");
+            }
+            let mut btns = vec![
+                if paused {
+                    btn("Resume", "usage-bot-pause", &format!("{id}|0"), true)
+                } else {
+                    btn("Pause", "usage-bot-pause", &format!("{id}|1"), false)
+                }
+            ];
+            let cur_lim = budget::parse_usd_nano(bdg["dailyUsd"].as_str().unwrap_or(""));
+            if let Some(lim) = cur_lim {
+                let next = budget::next_raise_usd(today_cost, lim);
+                btns.push(btn(&format!("Raise cap to ${next}"), "usage-bot-raise", &format!("{id}|{next}"), false));
+            }
+            let mut r = row(&label, &note, btns);
+            if paused {
+                r["tone"] = json!("bad");
+            } else if usd_frac >= 0.75 || tok_frac >= 0.75 {
+                r["tone"] = json!("warn");
+            }
+            entries.push((paused, today_cost, today_tok, r));
+        }
+        entries.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)).then(b.2.cmp(&a.2)));
+        for (_, _, _, r) in entries { out.push(r); }
+    }
+
+    // Section C: Per-provider thread totals + billing top-up links
+    if !per.is_empty() {
+        if has_rich { out.push(head("Providers & billing")); }
+        let mut all = [0u64; 7];
+        for a in per.values() { for i in 0..7 { all[i] += a[i]; } }
+        for (p, a) in &per {
+            let btns = billing_link(p).map(|(lbl, url)| vec![btn(lbl, "open-url", url, false)]).unwrap_or_default();
+            out.push(row(if p.is_empty() { "Unknown provider" } else { p }, &line(a), btns));
+        }
+        out.push(row("All threads", &line(&all), vec![]));
+        let total_tok = all[1] + all[2] + all[3] + all[4];
+        if today_tot[0] > 0 {
+            let c = if today_tot[3] == 0 { "cost not reported".to_string() } else { money(today_tot[2]) };
+            out.push(row("Today", &format!("{} turn{} · {} tokens · {c}", num(today_tot[0]), if today_tot[0] == 1 { "" } else { "s" }, human(today_tot[1])), vec![]));
+        }
+        if !by_model.is_empty() {
+            let mut ms: Vec<(String, u64, u64, u64, u64)> = by_model.into_iter().map(|(m, (tr, tk, c, ct))| (m, tr, tk, c, ct)).collect();
+            ms.sort_by(|a, b| b.3.cmp(&a.3).then(b.2.cmp(&a.2)).then(a.0.cmp(&b.0)));
+            let summary: Vec<String> = ms.into_iter().take(5).map(|(m, tr, tk, c, ct)| {
+                let pct = if total_tok > 0 { format!(" ({}%)", tk * 100 / total_tok) } else { String::new() };
+                let cs = if ct == 0 { String::new() } else { format!(" · {}", money(c)) };
+                format!("{m}{pct}: {} turn{} · {} tok{cs}", num(tr), if tr == 1 { "" } else { "s" }, human(tk))
+            }).collect();
+            out.push(row("By model", &summary.join(" | "), vec![]));
+        }
+        if !threads_rank.is_empty() {
+            threads_rank.sort_by(|a, b| b.4.cmp(&a.4).then(b.3.cmp(&a.3)).then(a.0.cmp(&b.0)));
+            let top: Vec<String> = threads_rank.into_iter().take(5).map(|(title, meta, tr, tk, c, ct)| {
+                let pct = if total_tok > 0 { format!(" ({}%)", tk * 100 / total_tok) } else { String::new() };
+                let m = if meta.is_empty() { String::new() } else { format!(" [{meta}]") };
+                let cs = if ct == 0 { String::new() } else { format!(" · {}", money(c)) };
+                format!("{title}{m}{pct}: {} turn{} · {} tok{cs}", num(tr), if tr == 1 { "" } else { "s" }, human(tk))
+            }).collect();
+            out.push(row("Top threads by spend", &top.join(" | "), vec![]));
+        }
+        out.push(plan_guardrails_row(st, true));
+    }
+
+    // Section D: Top models this month (from tok.ml.<month> & tok.mm.<month>|<provider>|<model>)
+    if !month_models.is_empty() {
+        let mut models: Vec<(u64, u64, String, String)> = vec![];
+        for pm in month_models.lines().filter(|l| !l.is_empty()) {
+            let mv = set(st, &format!("{pre}mm.{month}|{pm}"), "");
+            if mv.is_empty() { continue }
+            let (toks, cost) = totals(mv);
+            let turns = mv.split('/').next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+            let ck = mv.split('/').nth(7).and_then(|s| s.parse::<u64>().ok()).unwrap_or(0) > 0;
+            let (pv, mo) = pm.split_once('|').unwrap_or((pm, "default"));
+            let label = format!("{pv} · {mo}");
+            let note = if ck {
+                format!("{} · {} tok · {} turn{}", money(cost), short(toks), num(turns), if turns == 1 { "" } else { "s" })
+            } else {
+                format!("{} tok · {} turn{} · cost not reported", short(toks), num(turns), if turns == 1 { "" } else { "s" })
+            };
+            models.push((cost, toks, label, note));
+        }
+        if !models.is_empty() {
+            models.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
+            out.push(head("Top models this month"));
+            for (_, _, label, note) in models.into_iter().take(12) {
+                out.push(row(&label, &note, vec![]));
+            }
+        }
+    }
+
+    out
 }
 
 /// Settings > Ring (docs/ring.md): the rows the phones get too (voice/ringpage.rs), from the hub's `ring.setup` and `ring.notes`, the search field as typed here.
@@ -1492,6 +1791,21 @@ pub fn act(hub: &str, session: &Value, action: &str, value: &str) -> Option<Out>
                 Err(e) => json!({"drafts": {"@tbudget.err": e}}),
             }
         }
+        // Settings > Usage > Bot Fleet quick controls: Pause/Resume a bot or raise its daily USD cap
+        "usage-bot-pause" => {
+            let (bot, flag) = value.split_once('|')?;
+            if bot.is_empty() { return None }
+            let pause = flag == "1" || flag == "true";
+            send(session, hub, "bots.edit", json!({"bot": bot, "pause": pause}), &mut cmds, &mut rid);
+            json!({})
+        }
+        "usage-bot-raise" => {
+            let (bot, usd_raw) = value.split_once('|')?;
+            if bot.is_empty() { return None }
+            let Ok(v) = crate::agents::budget::validate_input(usd_raw) else { return Some(Out { patch: json!({}), cmds }) };
+            send(session, hub, "bots.edit", json!({"bot": bot, "daily_usd": v}), &mut cmds, &mut rid);
+            json!({})
+        }
         // Settings › Threads and git › Unattended usage-window stop (agents/quota.rs): optional 5h / weekly % stop, off by default
         a if a == crate::agents::quota::FIVE_HOUR_ACTION || a == crate::agents::quota::WEEKLY_ACTION => {
             use crate::agents::quota;
@@ -1505,6 +1819,18 @@ pub fn act(hub: &str, session: &Value, action: &str, value: &str) -> Option<Out>
                 Ok(v) => { send(session, hub, "setting.set", json!({"key": key, "value": v}), &mut cmds, &mut rid); json!({"drafts": {err_k: "", fld: Value::Null}}) }
                 Err(e) => json!({"drafts": {err_k: e}}),
             }
+        }
+        // Settings › Usage & Threads › One-click plan guardrail presets (agents/quota.rs)
+        a if a == crate::agents::quota::PRESET_ACTION => {
+            let Some(entries) = crate::agents::quota::preset_entries(value) else { return None };
+            for (k, v) in entries {
+                send(session, hub, "setting.set", json!({"key": k, "value": v}), &mut cmds, &mut rid);
+            }
+            json!({"drafts": {
+                "@tbudget.err": "", "@f.tbudget": Value::Null,
+                "@q5h.err": "", "@f.q5h": Value::Null,
+                "@qwk.err": "", "@f.qwk": Value::Null,
+            }})
         }
         "tz-set" => {
             let z = if !value.trim().is_empty() { value.trim().to_string() } else { draft(session, "@f.tzname").trim().to_string() };
@@ -1534,7 +1860,8 @@ mod tests {
     #[test] fn the_palette_gets_every_page_with_its_other_names() {
         let v = palette_pages(); let a = v.as_array().unwrap(); assert_eq!(a.len(), PAGES.len());
         let dev = a.iter().find(|p| p["id"] == "devices").unwrap(); assert_eq!(dev["title"], "Devices"); assert!(dev["aka"].as_array().unwrap().iter().any(|w| w == "Phone"));
-        assert_eq!(a.iter().find(|p| p["id"] == "usage").unwrap()["aka"], json!([]), "a page with no other name has an empty list");
+        assert!(a.iter().find(|p| p["id"] == "usage").unwrap()["aka"].as_array().unwrap().iter().any(|w| w == "OpenRouter"));
+        assert_eq!(a.iter().find(|p| p["id"] == "mcp").unwrap()["aka"], json!([]), "a page with no other name has an empty list");
     }
     fn st(kv: &[(&str, &str)]) -> State { let mut s = State::new(); for (k, v) in kv { s.settings.insert(k.to_string(), v.to_string()); } s }
     #[test]
@@ -2079,12 +2406,135 @@ mod tests {
         for (id, p) in [("a", "claude"), ("b", "claude"), ("c", "codex"), ("d", "codex")] { s.apply(&json!({"$":"ThreadCreated","id":id,"project":"p","title":id,"at":1,"env":"local","branch":"","worktree":"","provider":p,"model":"m"})); }
         let v = view(&s, &json!({"drafts": {"@settings.page": "usage"}}), &json!({}));
         let rows = v["rows"].as_array().unwrap();
-        assert_eq!(rows[1..].iter().map(|r| r["label"].as_str().unwrap()).collect::<Vec<_>>(), ["claude", "codex", "All threads"]);
+        assert_eq!(rows[1..].iter().map(|r| r["label"].as_str().unwrap()).collect::<Vec<_>>(), ["claude", "codex", "All threads", "By model", "Top threads by spend", "Plan guardrails"]);
         let note = |l: &str| rows.iter().find(|r| r["label"] == l).unwrap()["note"].as_str().unwrap().to_string();
         assert_eq!(note("claude"), "3 turns · input 110 · cache read 50 · cache write 0 · output 35 · $2.00");
         assert!(note("codex").starts_with("3 turns") && note("codex").ends_with("cost not reported"));
         assert!(note("All threads").starts_with("6 turns · input 111"), "{}", note("All threads"));
+        assert!(note("Top threads by spend").starts_with("a [m] (90%): 2 turns · 180 tok · $2.00"), "{}", note("Top threads by spend"));
+        assert!(note("By model").contains("m (100%): 6 turns"), "{}", note("By model"));
+        assert!(note("Plan guardrails").contains("Quota stop: off"), "{}", note("Plan guardrails"));
         assert_eq!(note_of_empty(), "No turns counted yet.");
+    }
+    #[test] fn usage_monitor_surfaces_bot_fleet_paused_first_top_models_and_billing_actions() {
+        let now = 1_793_900_200u64; // 2026-11-05
+        let paused_json = crate::agents::budget::bot_paused_value("loop", "Loop guard tripped: 15 turns in 10 minutes", now);
+        let mut s = st(&[
+            ("tok.t.t1", "4/1000/0/0/500/0/1500000000/4/4"),
+            ("tok.t.t2", "15/20000/0/0/5000/0/0/0/15"),
+            ("tok.bot.b1", "4/1000/0/0/500/0/1500000000/4/4"),
+            ("tok.bd.b1", "2026-11-05|4/1000/0/0/500/0/1500000000/4/4|"),
+            ("tok.bot.b2", "15/20000/0/0/5000/0/0/0/15"),
+            ("tok.bd.b2", "2026-11-05|15/20000/0/0/5000/0/0/0/15|"),
+            ("tok.d.2026-11-05", "19/21000/0/0/5500/0/1500000000/4/19"),
+            ("tok.m.2026-11", "19/21000/0/0/5500/0/1500000000/4/19"),
+            ("tok.ml.2026-11", "opencode|openrouter/deepseek/deepseek-r1\nantigravity|gemini-4-neon"),
+            ("tok.mm.2026-11|opencode|openrouter/deepseek/deepseek-r1", "15/20000/0/0/5000/0/0/0/15"),
+            ("tok.mm.2026-11|antigravity|gemini-4-neon", "4/1000/0/0/500/0/1500000000/4/4"),
+            ("effort.t1", "xhigh"),
+            ("bot.budget.daily_usd.b1", "5"),
+            ("bot.budget.daily_usd.b2", "5"),
+            ("bot.budget.daily_tokens.b2", "2M"),
+            ("bot.budget.max_turns_10m.b2", "15"),
+            ("bot.budget.paused.b2", &paused_json),
+        ]);
+        s.apply(&json!({"$":"ThreadCreated","id":"t1","project":"","title":"SchBot","at":1,"env":"local","branch":"","worktree":"","provider":"antigravity","model":"gemini-4-neon"}));
+        s.apply(&json!({"$":"BotSet","id":"b1","name":"SchBot","thread":"t1","look":1,"persona":"","at":1}));
+        s.apply(&json!({"$":"ThreadCreated","id":"t2","project":"","title":"LoopBot","at":2,"env":"local","branch":"","worktree":"","provider":"opencode","model":"openrouter/deepseek/deepseek-r1"}));
+        s.apply(&json!({"$":"BotSet","id":"b2","name":"LoopBot","thread":"t2","look":2,"persona":"","at":2}));
+
+        let rows = usage_at(&s, now);
+        assert_eq!(rows[0]["label"], "Spend & activity overview");
+        assert_eq!(rows[0]["tone"], "warn", "paused bot flags overview");
+        assert!(rows[0]["buttons"].as_array().unwrap().iter().any(|b| b["value"] == "https://openrouter.ai/settings/credits"));
+
+        let fleet_idx = rows.iter().position(|r| r["label"] == "Bot fleet & budgets").expect("bot fleet section");
+        let first_bot = &rows[fleet_idx + 1];
+        assert!(first_bot["label"].as_str().unwrap().starts_with("LoopBot"), "paused bot bubbles to top: {}", first_bot["label"]);
+        assert_eq!(first_bot["tone"], "bad");
+        assert!(first_bot["buttons"].as_array().unwrap().iter().any(|b| b["action"] == "usage-bot-pause" && b["value"] == "b2|0"));
+        assert!(first_bot["buttons"].as_array().unwrap().iter().any(|b| b["action"] == "usage-bot-raise" && b["value"] == "b2|10"));
+
+        let opencode_row = rows.iter().find(|r| r["label"] == "opencode").expect("opencode provider row");
+        assert_eq!(opencode_row["buttons"][0]["action"], "open-url");
+        assert_eq!(opencode_row["buttons"][0]["value"], "https://openrouter.ai/settings/credits");
+
+        let models_idx = rows.iter().position(|r| r["label"] == "Top models this month").expect("top models section");
+        assert_eq!(rows[models_idx + 1]["label"], "antigravity · gemini-4-neon", "highest spend model first");
+
+        // Quick actions emit bots.edit RPCs
+        let p = act("h", &json!({"rid": 7}), "usage-bot-pause", "b2|0").unwrap();
+        assert!(p.cmds[0]["text"].as_str().unwrap().contains(r#""m":"bots.edit""#) && p.cmds[0]["text"].as_str().unwrap().contains(r#""pause":false"#));
+        let r = act("h", &json!({"rid": 8}), "usage-bot-raise", "b2|10").unwrap();
+        assert!(r.cmds[0]["text"].as_str().unwrap().contains(r#""daily_usd":"10""#));
+    }
+    #[test] fn usage_insights_reflect_active_quota_and_budget_guardrails_and_effort_tags() {
+        let mut s = st(&[
+            ("tok.t.a", "10/50000/100000/0/10000/0/5000000000/10/10"),
+            ("effort.a", "xhigh"),
+            ("speed.a", "fast"),
+            ("quota.stop.five_hour_pct", "80"),
+            ("task.budget.default_usd", "5"),
+        ]);
+        s.apply(&json!({"$":"ThreadCreated","id":"a","project":"p","title":"DDR3 routing","at":1,"env":"local","branch":"","worktree":"","provider":"claude","model":"claude-opus-5-5"}));
+        let v = view(&s, &json!({"drafts": {"@settings.page": "usage"}}), &json!({}));
+        let rows = v["rows"].as_array().unwrap();
+        let note = |l: &str| rows.iter().find(|r| r["label"] == l).unwrap()["note"].as_str().unwrap().to_string();
+        assert!(note("Top threads by spend").contains("DDR3 routing [Opus 5.5/xhigh/Fast] (100%)"), "{}", note("Top threads by spend"));
+        assert!(note("By model").contains("Opus 5.5 (100%): 10 turns · 160k tok · $5.00"), "{}", note("By model"));
+        assert_eq!(note("Plan guardrails"), "Quota stop: 5-hour 80% · Default task budget: $5 · Subagent effort: inherit.");
+    }
+    #[test] fn plan_guardrail_presets_set_all_four_keys_and_light_active_chip() {
+        let sent = |o: &Out| -> Vec<(String, String)> {
+            o.cmds.iter().map(|c| {
+                let m: Value = serde_json::from_str(c["text"].as_str().unwrap()).unwrap();
+                (m["p"]["key"].as_str().unwrap().to_string(), m["p"]["value"].as_str().unwrap().to_string())
+            }).collect()
+        };
+        let sm = act("h", &json!({"rid": 1, "drafts": {"@q5h.err": "bad"}}), crate::agents::quota::PRESET_ACTION, "small").unwrap();
+        assert_eq!(sent(&sm), vec![
+            ("quota.stop.five_hour_pct".into(), "80".into()),
+            ("quota.stop.weekly_pct".into(), "85".into()),
+            ("task.budget.default_usd".into(), "2".into()),
+            ("task.effort.default".into(), "medium".into()),
+        ]);
+        assert_eq!(sm.patch["drafts"]["@q5h.err"], "");
+
+        let bal = act("h", &json!({"rid": 1}), crate::agents::quota::PRESET_ACTION, "balanced").unwrap();
+        assert_eq!(sent(&bal), vec![
+            ("quota.stop.five_hour_pct".into(), "90".into()),
+            ("quota.stop.weekly_pct".into(), "90".into()),
+            ("task.budget.default_usd".into(), "5".into()),
+            ("task.effort.default".into(), "medium".into()),
+        ]);
+
+        let off = act("h", &json!({"rid": 1}), crate::agents::quota::PRESET_ACTION, "off").unwrap();
+        assert_eq!(sent(&off), vec![
+            ("quota.stop.five_hour_pct".into(), "".into()),
+            ("quota.stop.weekly_pct".into(), "".into()),
+            ("task.budget.default_usd".into(), "".into()),
+            ("task.effort.default".into(), "".into()),
+        ]);
+        assert!(act("h", &json!({"rid": 1}), crate::agents::quota::PRESET_ACTION, "nope").is_none());
+
+        // Active preset chip lights up on both Settings > Usage and Settings > Threads and git
+        let s = st(&[
+            ("quota.stop.five_hour_pct", "80"),
+            ("quota.stop.weekly_pct", "85"),
+            ("task.budget.default_usd", "2"),
+            ("task.effort.default", "medium"),
+        ]);
+        for page in ["usage", "threads"] {
+            let v = view(&s, &json!({"drafts": {"@settings.page": page}}), &json!({}));
+            let g = v["rows"].as_array().unwrap().iter().find(|r| r["label"] == "Plan guardrails").expect(page);
+            let on: Vec<&str> = g["buttons"].as_array().unwrap().iter().filter(|b| b["on"] == true).map(|b| b["value"].as_str().unwrap()).collect();
+            assert_eq!(on, ["small"], "{page}");
+            assert!(g["note"].as_str().unwrap().contains("Subagent effort: medium"), "{}", g["note"]);
+        }
+        let tv = view(&s, &json!({"drafts": {"@settings.page": "threads"}}), &json!({}));
+        let eff_row = tv["rows"].as_array().unwrap().iter().find(|r| r["label"] == "Default subagent effort").unwrap();
+        let eff_on: Vec<&str> = eff_row["buttons"].as_array().unwrap().iter().filter(|b| b["on"] == true).map(|b| b["label"].as_str().unwrap()).collect();
+        assert_eq!(eff_on, ["Medium"]);
     }
     fn note_of_empty() -> String { view(&st(&[]), &json!({"drafts": {"@settings.page": "usage"}}), &json!({}))["rows"][1]["note"].as_str().unwrap().to_string() }
     #[test] fn a_page_leads_with_the_way_back_and_marks_the_current_chip() {
@@ -2414,7 +2864,8 @@ mod tests {
         let aka = |page: &str| v["rows"].as_array().unwrap().iter().find(|r| r["buttons"][0]["value"] == page).unwrap()["aka"].as_str().unwrap().to_string();
         assert!(aka("about").lines().any(|l| l == "Network and updates"), "{}", aka("about"));
         assert!(aka("notifications").lines().any(|l| l == "Time zone")); assert!(aka("agents").lines().any(|l| l == "Writing"));
-        assert_eq!(aka("usage"), "", "a page with no other name says none");
+        assert!(aka("usage").lines().any(|l| l == "Bot monitor"), "{}", aka("usage"));
+        assert_eq!(aka("mcp"), "", "a page with no other name says none");
         assert!(AKA.iter().all(|(id, _)| PAGES.iter().any(|(p, _)| p == id)), "every aka names a page");
     }
     #[test] fn a_changed_choice_is_marked_with_the_press_that_puts_it_back() {

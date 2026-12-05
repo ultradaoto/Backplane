@@ -4,7 +4,19 @@
 use super::plot::{Chunk, Frame, View};
 use crate::{hub::Command, theme, Backplane};
 use gpui::{prelude::*, *};
+use lyon::tessellation::{LineCap, LineJoin};
 use crate::mouse::{Action, Scroll};
+
+/// Deferred right-click context menu waiting on the hub's `kicad.info` card (~10 ms) for an unselected board/schematic piece.
+#[derive(Clone, Debug)]
+pub struct PendingCtx {
+    pub at: Point<Pixels>,
+    pub is_schematic: bool,
+    pub file: String,
+    pub click_mm: (f32, f32),
+    pub view_mm: [f32; 4],
+    pub pick: super::plot::Pick,
+}
 
 #[derive(Default)]
 pub struct PlotView {
@@ -35,7 +47,8 @@ pub struct PlotView {
     pub menu: u8, pub compare: Option<super::histbar::Cmp>, pub hist: super::histbar::Hist,
     /// Pieces a cross-probe lights (chunk index, piece info index), and the canvas's focus for the keys.
     pub lit: Vec<(usize, usize)>, pub focus: Option<FocusHandle>,
-    pub down: Option<(f32, f32)>, pub picked: Option<super::plot::Pick>, pub card: Option<super::plot::Card>,
+    pub down: Option<(f32, f32)>, pub rdown: Option<(f32, f32)>, pub picked: Option<super::plot::Pick>, pub card: Option<super::plot::Card>,
+    pub pending_ctx: Option<PendingCtx>,
     /// The plot as last tessellated, per chunk, and what it was made from: a paint of the same chunks at the same zoom and canvas size
     /// composites these again in the layers' order (a layer toggle) instead of tessellating every chunk (tens of ms on a real board) for a
     /// frame that only turned layers on or off, moved the plot (a drag) or dimmed one. `tess_ahead`: the plot is being tessellated around
@@ -197,31 +210,57 @@ fn chunk_paths(c: &Chunk, v: &View, o: Point<Pixels>, w: f32, h: f32, pad: f32, 
     if !c.caps.is_empty() {
         let width = (c.caps[4] * 2. * v.scale).max(1.0);
         let rpx = width / 2.;
-        // a dot (a round pad, a via, a hole) is a zero-length capsule: a butt-capped stroke of no length draws nothing, so it is a filled circle;
-        // a stroke wide enough to see gets round ends the same way
-        let round_ends = width >= 3.0;
+        // Real round line caps & joins via Lyon StrokeOptions: avoids both flat-cap tearing at trace corners
+        // (when duplicate end-cap circles caused `dots.build()` to fail) and double-alpha polka-dots on translucent layers.
+        let tol = (width * 0.015).clamp(0.05, 0.25);
+        let mut pb = PathBuilder::stroke(px(width)).with_style(PathStyle::Stroke(
+            gpui::StrokeOptions::default()
+                .with_line_width(width)
+                .with_line_cap(LineCap::Round)
+                .with_line_join(LineJoin::Round)
+                .with_tolerance(tol),
+        ));
+        let mut any = false;
+        // Zero-length capsules (round pads, vias, drill holes) have no stroke length, so they are drawn as filled circles.
+        // Deduplicate identical centers so coincident pads/vias never hand Lyon overlapping edges in a fill path.
         let n = ((6. + rpx * 2.) as usize).clamp(8, 32);
         let circle = |pb: &mut PathBuilder, x: f32, y: f32| {
             for k in 0..n { let t = std::f32::consts::TAU * k as f32 / n as f32; let q = point(o.x + px(x + rpx * t.cos()), o.y + px(y + rpx * t.sin())); if k == 0 { pb.move_to(q) } else { pb.line_to(q) } }
             pb.close();
         };
-        let mut pb = PathBuilder::stroke(px(width)); let mut any = false;
         let mut dots = PathBuilder::fill(); let mut any_dot = false;
+        let mut seen_dots: std::collections::HashSet<(u32, u32)> = std::collections::HashSet::new();
         let margin = 50. + rpx + pad;
         let near = |x: f32, y: f32| x >= -margin && x <= w + margin && y >= -margin && y <= h + margin;
         // where the last piece ended (plot units) and the pixel last drawn to: a polyline's pieces follow one another (plot.rs `path`)
         let mut last: Option<((f32, f32), (f32, f32))> = None;
+        // exact pixel endpoint of the last emitted stroke segment, so contiguous segments chain with `line_to` (LineJoin::Round)
+        let mut drawn_end: Option<(f32, f32)> = None;
         for s in c.caps.chunks_exact(5) {
             let (a, b) = (v.to_px(s[0], s[1], w, h), v.to_px(s[2], s[3], w, h));
-            if s[0] == s[2] && s[1] == s[3] { last = None; if near(a.0, a.1) { circle(&mut dots, a.0, a.1); any_dot = true; } else { culled = true; } continue; }
+            if s[0] == s[2] && s[1] == s[3] {
+                last = None;
+                drawn_end = None;
+                if near(a.0, a.1) {
+                    if seen_dots.insert((s[0].to_bits(), s[1].to_bits())) {
+                        circle(&mut dots, a.0, a.1);
+                        any_dot = true;
+                    }
+                } else {
+                    culled = true;
+                }
+                continue;
+            }
             // (a piece of a polyline that ends within `FINE` of the pixel last drawn to adds nothing at this zoom: an arc's or a letter's many short pieces)
             let Some(a) = step(last, (s[0], s[1]), a, b) else { last = last.map(|l| ((s[2], s[3]), l.1)); continue };
             last = Some(((s[2], s[3]), b));
-            if !crosses(a, b, w, h, margin) { culled = true; continue; }
-            pb.move_to(point(o.x + px(a.0), o.y + px(a.1)));
+            if !crosses(a, b, w, h, margin) { drawn_end = None; culled = true; continue; }
+            if drawn_end != Some(a) {
+                pb.move_to(point(o.x + px(a.0), o.y + px(a.1)));
+            }
             pb.line_to(point(o.x + px(b.0), o.y + px(b.1)));
+            drawn_end = Some(b);
             any = true;
-            if round_ends { circle(&mut dots, a.0, a.1); circle(&mut dots, b.0, b.1); any_dot = true; }
         }
         lap(0, &mut sp);
         if any { if let Ok(path) = pb.build() { lap(1, &mut sp); out.push(path); } }
@@ -274,20 +313,225 @@ pub fn outline(poly: &[f32], v: &View, w: f32, h: f32, out: &mut Vec<(f32, f32)>
     while out.len() > 1 { let (f, l) = (out[0], out[out.len() - 1]); if (f.0 - l.0).abs() < FINE && (f.1 - l.1).abs() < FINE { out.pop(); } else { break } }
 }
 
-/// A tap at window position `at` on canvas `slot`: the piece under it is lit and its info asked of the hub (the answer is the card), or, on nothing, the card goes.
+/// Resolve what a tap should select given the currently picked piece, whether a probe is active, and the hit under the cursor.
+/// Re-clicking the exact same piece (matching geometry, not just shared net/layer info index) toggles it off, clicking a different
+/// segment of the same trace switches selection to that segment, and clicking open copper-pour space while something is already
+/// selected clears the selection instead of trapping the user on a full-board GND/power plane.
+pub fn resolve_tap(prev_picked: Option<&super::plot::Pick>, prev_has_probe: bool, found: Option<super::plot::Pick>) -> Option<super::plot::Pick> {
+    let p = found?;
+    if prev_picked == Some(&p) { return None }
+    if (prev_picked.is_some() || prev_has_probe) && p.is_zone() { return None }
+    Some(p)
+}
+
+/// Best human/agent-readable board or schematic file label from a viewer key (`<kind>|<root>|<file>`) and viewer metadata.
+pub fn plot_file_label(key: &str, viewer: &serde_json::Value) -> String {
+    let mut parts = key.splitn(3, '|');
+    let (_, root, file) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+    let clean = |s: &str| {
+        let s = s.trim();
+        let r = root.trim_end_matches(['/', '\\']);
+        if !r.is_empty() {
+            if let Some(rel) = s.strip_prefix(r).and_then(|rest| rest.strip_prefix(['/', '\\'])) {
+                return rel.to_string();
+            }
+        }
+        s.to_string()
+    };
+    if !file.is_empty() && !file.contains('\n') {
+        return clean(file);
+    }
+    for k in ["board", "file", "title", "name"] {
+        if let Some(v) = viewer[k].as_str().filter(|s| !s.trim().is_empty()) {
+            return clean(v);
+        }
+    }
+    String::new()
+}
+
+/// Format structured PCB / Schematic selection or visible-region context for the chat composer ("Send to chat…").
+pub fn format_plot_chat_context(
+    is_schematic: bool,
+    file: &str,
+    card: Option<&super::plot::Card>,
+    pick: Option<&super::plot::Pick>,
+    click_mm: (f32, f32),
+    view_mm: [f32; 4],
+    region_only: bool,
+) -> String {
+    let kind_name = if is_schematic { "Schematic" } else { "PCB" };
+    let subject = if region_only || card.is_none() { "Region" } else { "Selection" };
+    let head = if file.is_empty() {
+        format!("{kind_name} {subject}:")
+    } else {
+        format!("{kind_name} {subject} ({file}):")
+    };
+    let mut lines = vec![head];
+    if !region_only {
+        if let Some(c) = card {
+            if !c.title.trim().is_empty() {
+                lines.push(format!("- Item: {}", c.title.trim()));
+            }
+            for (k, v) in &c.rows {
+                let (k, v) = (k.trim(), v.trim());
+                if k.is_empty() || v.is_empty() { continue }
+                let label = match k {
+                    "net" => "Net",
+                    "layer" => "Layer",
+                    "width" => "Width",
+                    "size" => "Size",
+                    "drill" => "Drill",
+                    "ref" => "Ref",
+                    "symbol" => "Symbol",
+                    "pin" => "Pin",
+                    "value" => "Value",
+                    "footprint" => "Footprint",
+                    "type" => "Type",
+                    _ => k,
+                };
+                let needs_mm = matches!(k, "width" | "size" | "drill") && v.parse::<f64>().is_ok();
+                lines.push(if needs_mm { format!("- {label}: {v} mm") } else { format!("- {label}: {v}") });
+            }
+        }
+        if let Some(p) = pick {
+            if p.kind == 1 && p.pts.len() >= 4 {
+                let (x0, y0) = (p.pts[0] / 1000.0, p.pts[1] / 1000.0);
+                let (x1, y1) = (p.pts[p.pts.len() - 2] / 1000.0, p.pts[p.pts.len() - 1] / 1000.0);
+                lines.push(format!("- Segment: ({x0:.2}, {y0:.2}) -> ({x1:.2}, {y1:.2}) mm (clicked {:.2}, {:.2} mm)", click_mm.0, click_mm.1));
+            } else if p.kind == 2 && p.pts.len() >= 2 {
+                lines.push(format!("- Position: ({:.2}, {:.2}) mm", p.pts[0] / 1000.0, p.pts[1] / 1000.0));
+            } else {
+                lines.push(format!("- Clicked: ({:.2}, {:.2}) mm", click_mm.0, click_mm.1));
+            }
+        } else {
+            lines.push(format!("- Clicked: ({:.2}, {:.2}) mm", click_mm.0, click_mm.1));
+        }
+    } else {
+        if let Some(c) = card {
+            if let Some(net) = c.rows.iter().find(|r| r.0 == "net").map(|r| r.1.as_str()).filter(|s| !s.is_empty()) {
+                lines.push(format!("- Selected net: {net}"));
+            }
+            if let Some(r) = c.rows.iter().find(|r| r.0 == "ref" || r.0 == "symbol").map(|r| r.1.as_str()).filter(|s| !s.is_empty()) {
+                lines.push(format!("- Selected ref: {r}"));
+            }
+        }
+        lines.push(format!("- Clicked: ({:.2}, {:.2}) mm", click_mm.0, click_mm.1));
+    }
+    let (vx0, vx1) = (view_mm[0].min(view_mm[2]), view_mm[0].max(view_mm[2]));
+    let (vy0, vy1) = (view_mm[1].min(view_mm[3]), view_mm[1].max(view_mm[3]));
+    lines.push(format!("- View region: x=[{vx0:.2}, {vx1:.2}] mm, y=[{vy0:.2}, {vy1:.2}] mm"));
+    lines.join("\n")
+}
+
+/// Right-click context menu items on the PCB / Schematic canvas: send the clicked trace/pad/via or visible region into the chat composer.
+pub fn plot_ctx_menu_items(
+    is_schematic: bool,
+    file: &str,
+    card: Option<&super::plot::Card>,
+    pick: Option<&super::plot::Pick>,
+    click_mm: (f32, f32),
+    view_mm: [f32; 4],
+) -> Vec<super::ctxmenu::Item> {
+    let mut items = Vec::new();
+    let full_ctx = format_plot_chat_context(is_schematic, file, card, pick, click_mm, view_mm, false);
+    if let Some(c) = card {
+        let net = c.rows.iter().find(|r| r.0 == "net").map(|r| r.1.trim()).filter(|s| !s.is_empty());
+        let rref = c.rows.iter().find(|r| r.0 == "ref" || r.0 == "symbol").map(|r| r.1.trim()).filter(|s| !s.is_empty());
+        let target = match (c.title.trim(), net, rref) {
+            (t, Some(n), Some(r)) if !t.is_empty() => format!("{t} ({r} · {n})"),
+            (t, Some(n), None) if !t.is_empty() => format!("{t} ({n})"),
+            (t, None, Some(r)) if !t.is_empty() => format!("{t} ({r})"),
+            (t, _, _) if !t.is_empty() => t.to_string(),
+            _ => "selection".into(),
+        };
+        items.push(super::ctxmenu::item(&format!("Send {target} to chat\u{2026}"), super::ctxmenu::LOCAL_ASK_AI, &full_ctx, false));
+        if !is_schematic {
+            if let Some(n) = net {
+                let prompt = format!("{full_ctx}\nPlease rip up and cleanly reroute net {n} around this area:");
+                items.push(super::ctxmenu::item(&format!("Ask AI to reroute {n}\u{2026}"), super::ctxmenu::LOCAL_ASK_AI, &prompt, false));
+            }
+        }
+    }
+    let region_ctx = format_plot_chat_context(is_schematic, file, card, pick, click_mm, view_mm, true);
+    items.push(super::ctxmenu::item("Send visible area to chat\u{2026}", super::ctxmenu::LOCAL_ASK_AI, &region_ctx, false));
+    items.push(super::ctxmenu::item("Copy location & info", super::ctxmenu::LOCAL_COPY, &full_ctx, false));
+    items
+}
+
+/// Open a deferred right-click context menu once the hub's `kicad.info` card arrives for the right-clicked piece.
+pub fn flush_pending_ctx(app: &mut Backplane, slot: usize, cx: &mut Context<Backplane>) {
+    let pending = app.screens.pv(slot).pending_ctx.take();
+    let Some(p) = pending else { return };
+    let card = app.screens.pv(slot).card.clone();
+    let items = plot_ctx_menu_items(p.is_schematic, &p.file, card.as_ref(), Some(&p.pick), p.click_mm, p.view_mm);
+    if !items.is_empty() {
+        app.ctx_open(p.at, items, cx);
+    }
+}
+
+/// Open the PCB / Schematic right-click menu at `pos` on canvas `slot`, fetching `kicad.info` first if right-clicking an unselected piece.
+fn right_click_at(app: &mut Backplane, slot: usize, key: &str, off: u32, pos: Point<Pixels>, view: Option<View>, bounds: Option<Bounds<Pixels>>, cx: &mut Context<Backplane>) {
+    let (Some(v), Some(b)) = (view, bounds) else { return };
+    let (w, h) = (f32::from(b.size.width), f32::from(b.size.height));
+    let (x, y) = v.to_plot(f32::from(pos.x) - f32::from(b.origin.x), f32::from(pos.y) - f32::from(b.origin.y), w, h);
+    let (vx0, vy0) = v.to_plot(0.0, 0.0, w, h);
+    let (vx1, vy1) = v.to_plot(w, h, w, h);
+    let click_mm = (x / 1000.0, y / 1000.0);
+    let view_mm = [vx0 / 1000.0, vy0 / 1000.0, vx1 / 1000.0, vy1 / 1000.0];
+    let is_schematic = key.starts_with("1|");
+    let file = plot_file_label(key, &app.data["thread"]["viewer"]);
+    let found = app.screens.plot.frame_for(key).and_then(|f| super::plot::hit(f, x, y, 14. / v.scale, off));
+    match found {
+        Some(p) => {
+            let already = app.screens.pv(slot).picked.as_ref() == Some(&p);
+            let existing_card = if already { app.screens.pv(slot).card.clone() } else { None };
+            if let Some(card) = existing_card {
+                let items = plot_ctx_menu_items(is_schematic, &file, Some(&card), Some(&p), click_mm, view_mm);
+                app.ctx_open(pos, items, cx);
+                return;
+            }
+            // Select the right-clicked piece so it lights up, then open the menu as soon as `kicad.info` replies (~10 ms).
+            for pv in app.screens.plots.mounted() { pv.lit.clear(); }
+            let pv = app.screens.pv(slot);
+            pv.card = None;
+            pv.picked = Some(p.clone());
+            pv.pending_ctx = Some(PendingCtx { at: pos, is_schematic, file, click_mm, view_mm, pick: p.clone() });
+            app.screens.pick_slot = Some(slot);
+            let req = serde_json::json!({"key": key, "at": p.chunk, "idx": p.info});
+            if slot >= 3 { dock_request(app, slot, "pick", req); }
+            else { let _ = app.tx.try_send(Command::Rpc("kicad.info".into(), crate::screens::settings::Secret(req), "pick")); }
+        }
+        None => {
+            let card = app.screens.pv(slot).card.clone();
+            let items = plot_ctx_menu_items(is_schematic, &file, card.as_ref(), None, click_mm, view_mm);
+            app.ctx_open(pos, items, cx);
+        }
+    }
+}
+
+/// A tap at window position `at` on canvas `slot`: the piece under it is lit and its info asked of the hub (the answer is the card), or, on nothing
+/// (or a toggle-off / empty-plane click while selected), the selection and probe clear.
 pub fn tap_at(app: &mut Backplane, slot: usize, key: &str, off: u32, at: (f32, f32), view: Option<View>, bounds: Option<Bounds<Pixels>>) {
     let (Some(v), Some(b)) = (view, bounds) else { return };
     let (w, h) = (f32::from(b.size.width), f32::from(b.size.height));
     let (x, y) = v.to_plot(at.0 - f32::from(b.origin.x), at.1 - f32::from(b.origin.y), w, h);
     let found = app.screens.plot.frame_for(key).and_then(|f| super::plot::hit(f, x, y, 14. / v.scale, off));
+    let prev_picked = app.screens.pv(slot).picked.clone();
+    let has_hub_probe = app.data["thread"]["viewer"]["probe"].as_str().map_or(false, |p| !p.is_empty());
+    let prev_has_probe = has_hub_probe || !app.screens.pv(slot).lit.is_empty();
+    let next = resolve_tap(prev_picked.as_ref(), prev_has_probe, found);
     let pv = app.screens.pv(slot); pv.card = None;
     for pv in app.screens.plots.mounted() { pv.lit.clear(); }
     let pv = app.screens.pv(slot);
-    match found {
+    match next {
         Some(p) => { let req = serde_json::json!({"key": key, "at": p.chunk, "idx": p.info}); pv.picked = Some(p); app.screens.pick_slot = Some(slot);
             if slot >= 3 { dock_request(app, slot, "pick", req); }
             else { let _ = app.tx.try_send(Command::Rpc("kicad.info".into(), crate::screens::settings::Secret(req), "pick")); } }
-        None => { pv.picked = None; if app.data["thread"]["viewer"]["probe"].as_str().map_or(false, |p| !p.is_empty()) { keep_probe(app, None); } }
+        None => {
+            pv.picked = None;
+            for p in app.screens.plots.mounted() { p.probe_at = format!("{key}\u{1}"); }
+            if prev_has_probe || prev_picked.is_some() { keep_probe(app, None); }
+        }
     }
 }
 
@@ -404,7 +648,8 @@ fn paint_plan(window: &mut Window, d: &serde_json::Value, v: &View, o: Point<Pix
     }
 }
 
-/// The tapped piece over everything: a stroke in a bright colour, a fill or a dot outlined in it.
+/// The tapped piece over everything: a stroke in a bright colour, a small fill or dot outlined in it, or a large copper pour / zone as a clean
+/// translucent fill (stroking a keyhole-bridged copper pour outline would illuminate every internal anti-pad slit edge across the board).
 fn paint_lit(window: &mut Window, p: &super::plot::Pick, v: &View, o: Point<Pixels>, w: f32, h: f32) {
     let pts: Vec<(f32, f32)> = p.pts.chunks_exact(2).map(|q| v.to_px(q[0], q[1], w, h)).collect();
     if pts.is_empty() { return }
@@ -423,6 +668,17 @@ fn paint_lit(window: &mut Window, p: &super::plot::Pick, v: &View, o: Point<Pixe
         for path in ps { window.paint_path(path, col); }
         return
     }
+    if p.is_zone() {
+        let mut simp = Vec::new();
+        outline(&p.pts, v, w, h, &mut simp);
+        if simp.len() >= 3 {
+            let mut pb = PathBuilder::fill();
+            for (i, q) in simp.iter().enumerate() { let q = point(o.x + px(q.0), o.y + px(q.1)); if i == 0 { pb.move_to(q) } else { pb.line_to(q) } }
+            pb.close();
+            if let Ok(path) = pb.build() { let zcol: Hsla = rgba(0xffe06644).into(); window.paint_path(path, zcol); }
+        }
+        return
+    }
     let mut pb = PathBuilder::stroke(px(2.5));
     for (i, q) in pts.iter().enumerate() { let q = point(o.x + px(q.0), o.y + px(q.1)); if i == 0 { pb.move_to(q) } else { pb.line_to(q) } }
     if p.kind == 0 { if let Some(f) = pts.first() { pb.line_to(point(o.x + px(f.0), o.y + px(f.1))); } }
@@ -431,15 +687,20 @@ fn paint_lit(window: &mut Window, p: &super::plot::Pick, v: &View, o: Point<Pixe
 
 /// The canvas for a frame; its size comes from the layout, the camera from `Screens.plotview`.
 /// `slot` is the camera this canvas drives: 0 the Board/Schematic page, 1 and 2 a Split's schematic and board panes (`Screens::pv`).
-pub fn canvas_el(cx: &mut Context<Backplane>, slot: usize, focus: Option<FocusHandle>, light: bool, frame: &Frame, view: Option<View>, masks: crate::viewers::layers::Masks) -> AnyElement {
+pub fn canvas_el(cx: &mut Context<Backplane>, slot: usize, focus: Option<FocusHandle>, light: bool, gerbers: bool, frame: &Frame, view: Option<View>, masks: crate::viewers::layers::Masks) -> AnyElement {
     let c = |n: &str| theme::color(light, n);
     let chunks = frame.chunks.clone(); let fkey = frame.key.clone();
+    let net_color = crate::viewers::layers::is_net_color(&fkey);
     // the hub's masks decide which chunks are drawn, dimmed, and which one is painted last
     let order = crate::viewers::layers::plan(&chunks.iter().map(|c| c.layer).collect::<Vec<_>>(), &masks);
     let this = cx.entity();
-    let (key, off) = (frame.key.clone(), masks.off); let (key2, key3) = (key.clone(), key.clone());
+    let (key, off) = (frame.key.clone(), masks.off); let (key2, key3, key_kbd) = (key.clone(), key.clone(), key.clone());
     // a probe: the rest dims towards the canvas's ground, and what it lights gets an edge in the text's colour (light on the dark ground, dark on the light)
-    let (dim, edge): (Hsla, Hsla) = ({ let mut d = c("view"); d.a = PROBE_DIM; d.into() }, { let mut e = c("text"); e.a = 0.77; e.into() });
+    let (dim, edge): (Hsla, Hsla) = if net_color {
+        ({ let mut d = rgb(0x000000); d.a = PROBE_DIM; d.into() }, { let mut e = rgb(0x00ffff); e.a = 0.92; e.into() })
+    } else {
+        ({ let mut d = c("view"); d.a = PROBE_DIM; d.into() }, { let mut e = c("text"); e.a = 0.77; e.into() })
+    };
     let el = canvas(|b, _, _| b, move |_, b, window, cx| {
         let (w, h) = (f32::from(b.size.width), f32::from(b.size.height));
         this.update(cx, |app, _| { app.screens.pv(slot).bounds = Some(b); });
@@ -503,7 +764,7 @@ pub fn canvas_el(cx: &mut Context<Backplane>, slot: usize, focus: Option<FocusHa
             if let Some(p) = &lit { paint_lit(window, p, &v, b.origin, w, h); }
             // the routing plan's bands and regions over the board, read-only (the hub's mgmt.plan data; steering is in KiCad), only while the Plan panel is
             // open: drawn always, a proposed plan's grey corridors covered the board with nothing saying what they were or how to hide them (Nov 16)
-            if fkey.starts_with("0|") { let draw = this.update(cx, |app, _| if plan_shown(&app.screens.mgmt.peek()) { app.screens.mgmt.data("plan")["draw"].clone() } else { serde_json::Value::Null }); if !draw.is_null() { paint_plan(window, &draw, &v, b.origin, w, h); } }
+            if fkey.starts_with("0|") || fkey.starts_with("5|") { let draw = this.update(cx, |app, _| if plan_shown(&app.screens.mgmt.peek()) { app.screens.mgmt.data("plan")["draw"].clone() } else { serde_json::Value::Null }); if !draw.is_null() { paint_plan(window, &draw, &v, b.origin, w, h); } }
         });
         if let Some(t0) = t0 {
             let ms = t0.elapsed().as_secs_f32() * 1000.0;
@@ -513,9 +774,14 @@ pub fn canvas_el(cx: &mut Context<Backplane>, slot: usize, focus: Option<FocusHa
         // (a paint of the plot that was on show at the press is not it: the press asked for another)
         this.update(cx, |app, _| { if app.screens.plot_click.as_ref().map_or(false, |c| c.1 != fkey) { let (t, _) = app.screens.plot_click.take().unwrap(); app.m("plot_painted", serde_json::json!({"ms": (t.elapsed().as_secs_f64() * 1e6).round() / 1e3, "key": fkey.clone(), "chunks": chunks.len()})); } });
     }).size_full();
-    div().id(SharedString::from(format!("plot-{slot}"))).flex_1().min_h_0().bg(c("view")).child(el)
+    div().id(SharedString::from(format!("plot-{slot}"))).flex_1().min_h_0().bg(if net_color { rgb(0x000000) } else { c("view") }).child(el)
         .when_some(focus, |d, f| d.track_focus(&f).key_context("Viewer Plot").on_key_down(cx.listener(move |this, e: &KeyDownEvent, _, cx| {
-            // keys on the plot: arrows move the view, + and - zoom at the centre, 0 or Home fits again, Escape puts the tapped piece away
+            // keys on the plot: arrows move the view, + and - zoom at the centre, 0 or Home fits again, N toggles Net-Color / PDN on Boards, Escape puts the tapped piece away
+            let km = crate::mousecfg::mods(&e.keystroke.modifiers);
+            if e.keystroke.key.as_str() == "n" && !km.ctrl && !km.alt && !e.keystroke.modifiers.platform && crate::viewers::layers::supports_net_color(&key_kbd, gerbers) {
+                let _ = this.tx.try_send(Command::Action("view-net-color".into(), String::new()));
+                cx.notify(); return
+            }
             let pv = this.screens.pv(slot);
             let (Some(v), Some(b)) = (pv.view, pv.bounds) else { return };
             let (w, h) = (f32::from(b.size.width), f32::from(b.size.height));
@@ -541,9 +807,9 @@ pub fn canvas_el(cx: &mut Context<Backplane>, slot: usize, focus: Option<FocusHa
         .on_mouse_up(MouseButton::Left, cx.listener(move |this, e: &MouseUpEvent, _, cx| { plot_up(this, slot, &key, off, e, cx) }))
         .on_mouse_up(crate::mousecfg::BUTTONS[1], cx.listener({ let key = key2; move |this, e: &MouseUpEvent, _, cx| { plot_up(this, slot, &key, off, e, cx) } }))
         .on_mouse_up(crate::mousecfg::BUTTONS[2], cx.listener({ let key = key3; move |this, e: &MouseUpEvent, _, cx| { plot_up(this, slot, &key, off, e, cx) } }))
-        .on_mouse_up_out(MouseButton::Left, cx.listener(move |this, _, _, cx| { let pv = this.screens.pv(slot); pv.drag = None; pv.drag_act = None; cx.notify(); }))
-        .on_mouse_up_out(crate::mousecfg::BUTTONS[1], cx.listener(move |this, _, _, cx| { let pv = this.screens.pv(slot); pv.drag = None; pv.drag_act = None; cx.notify(); }))
-        .on_mouse_up_out(crate::mousecfg::BUTTONS[2], cx.listener(move |this, _, _, cx| { let pv = this.screens.pv(slot); pv.drag = None; pv.drag_act = None; cx.notify(); }))
+        .on_mouse_up_out(MouseButton::Left, cx.listener(move |this, _, _, cx| { let pv = this.screens.pv(slot); pv.drag = None; pv.drag_act = None; pv.rdown = None; cx.notify(); }))
+        .on_mouse_up_out(crate::mousecfg::BUTTONS[1], cx.listener(move |this, _, _, cx| { let pv = this.screens.pv(slot); pv.drag = None; pv.drag_act = None; pv.rdown = None; cx.notify(); }))
+        .on_mouse_up_out(crate::mousecfg::BUTTONS[2], cx.listener(move |this, _, _, cx| { let pv = this.screens.pv(slot); pv.drag = None; pv.drag_act = None; pv.rdown = None; cx.notify(); }))
         .on_scroll_wheel(cx.listener(move |this, e: &ScrollWheelEvent, _, cx| {
             let pv = this.screens.pv(slot);
             let (Some(v), Some(b)) = (pv.view, pv.bounds) else { return };
@@ -610,16 +876,49 @@ fn plot_down(this: &mut Backplane, slot: usize, e: &MouseDownEvent, window: &mut
     let act = scheme.drag(b, m);
     pv.drag = Some(at); pv.drag_act = Some(act); pv.drag_btn = Some(e.button);
     pv.down = scheme.selects(b, m).then_some(at);
+    pv.rdown = (b == crate::mouse::Button::Right).then_some(at);
+    pv.pending_ctx = None;
     super::follow::person_input(this, slot); cx.notify();
 }
-/// A button came up: a press and release within 4 px of a selecting button is a tap, a double-click of it fits the plot again.
+/// Only double-clicking empty off-board background resets the camera to fit; double-clicking a trace, pad, via, or zone on the board
+/// must never yank the zoom all the way out.
+pub fn should_double_click_fit(selecting: bool, click_count: usize, is_tap: bool, hit_anything: bool) -> bool {
+    selecting && click_count >= 2 && is_tap && !hit_anything
+}
+
+/// A button came up: a press and release within 4 px of a selecting button is a tap (double-clicking empty off-board background fits the plot again);
+/// a press and release within 4 px of the secondary button opens the PCB/Schematic right-click menu ("Send to chat…").
 fn plot_up(this: &mut Backplane, slot: usize, key: &str, off: u32, e: &MouseUpEvent, cx: &mut Context<Backplane>) {
     if this.screens.pv(slot).drag_btn != Some(e.button) { return }
     let up = (f32::from(e.position.x), f32::from(e.position.y));
     let selecting = crate::mousecfg::plot().selects(crate::mousecfg::button(e.button).unwrap_or(crate::mouse::Button::Left), crate::mouse::Mods::NONE);
-    if selecting && e.click_count >= 2 { let pv = this.screens.pv(slot); pv.down = None; pv.drag = None; pv.drag_act = None; pv.view = None; cx.notify(); return }
-    let (tap, view, bounds) = { let pv = this.screens.pv(slot); pv.drag = None; pv.drag_act = None; pv.drag_btn = None; (pv.down.take().filter(|d| (d.0 - up.0).abs() < 4. && (d.1 - up.1).abs() < 4.), pv.view, pv.bounds) };
-    if tap.is_some() { tap_at(this, slot, key, off, up, view, bounds); }
+    let (tap, rtap, view, bounds) = {
+        let pv = this.screens.pv(slot);
+        pv.drag = None; pv.drag_act = None; pv.drag_btn = None;
+        let tap = pv.down.take().filter(|d| (d.0 - up.0).abs() < 4. && (d.1 - up.1).abs() < 4.);
+        let rtap = pv.rdown.take().filter(|d| (d.0 - up.0).abs() < 4. && (d.1 - up.1).abs() < 4.);
+        (tap, rtap, pv.view, pv.bounds)
+    };
+    if rtap.is_some() {
+        right_click_at(this, slot, key, off, e.position, view, bounds, cx);
+    } else if tap.is_some() {
+        let hit_anything = if selecting && e.click_count >= 2 {
+            match (view, bounds) {
+                (Some(v), Some(b)) => {
+                    let (w, h) = (f32::from(b.size.width), f32::from(b.size.height));
+                    let (x, y) = v.to_plot(up.0 - f32::from(b.origin.x), up.1 - f32::from(b.origin.y), w, h);
+                    this.screens.plot.frame_for(key).and_then(|f| super::plot::hit(f, x, y, 14. / v.scale, off)).is_some()
+                }
+                _ => false,
+            }
+        } else { false };
+        if should_double_click_fit(selecting, e.click_count, true, hit_anything) {
+            this.screens.pv(slot).view = None;
+            cx.notify();
+            return;
+        }
+        tap_at(this, slot, key, off, up, view, bounds);
+    }
     cx.notify();
 }
 
@@ -718,7 +1017,7 @@ mod dock_probe_tests {
     }
 }
 
-pub fn dock_probe_reply(app: &mut Backplane, reply: &serde_json::Value) {
+pub fn dock_probe_reply(app: &mut Backplane, reply: &serde_json::Value, cx: &mut Context<Backplane>) {
     let Some(tile) = reply["tile"].as_str() else { return };
     let Some(slot) = app.screens.plots.tile_slot(tile) else { return };
     if !probe_target_matches(reply, &app.screens.plots.owner, slot, slot_key(app, slot).as_deref()) { return; }
@@ -730,6 +1029,7 @@ pub fn dock_probe_reply(app: &mut Backplane, reply: &serde_json::Value) {
         let Some(card) = reply["result"]["info"].as_str().and_then(super::plot::card) else { return };
         pv.card = Some(card.clone());
         cross_probe(app, slot, &card);
+        flush_pending_ctx(app, slot, cx);
         report_state(app);
     } else if reply["probe"].as_str() == Some(pv.probe_at.as_str()) {
         let pieces = reply["result"]["matches"].as_array().into_iter().flatten().filter_map(|p|
@@ -751,7 +1051,7 @@ pub fn probe_one(app: &mut Backplane, slot: usize, key: &str, card: &super::plot
     if key.is_empty() { return }
     let get = |k: &str| card.rows.iter().find(|r| r.0 == k).map(|r| r.1.clone()).filter(|v| !v.is_empty());
 
-    let board = |k: &str| k.starts_with("0|");
+    let board = |k: &str| k.starts_with("0|") || k.starts_with("5|");
     // (a schematic pin names its part as `symbol`: the part is probed)
     let net = get("net").and_then(|n| if board(key) { Some(n) } else if board(&card.src) { Some(format!("{}\u{1}{n}", card.src)) } else { None });
     // (a pin or a symbol is its part; a wire, label or junction is its connection)
@@ -1233,5 +1533,92 @@ mod tests {
         assert_eq!((s["open"].as_str(), s["gerbers"].as_bool(), s["empty"].as_str()), (Some("board"), Some(true), Some("No Gerber files in this project yet")));
         let plain = state_json(&serde_json::json!({"open": "board", "key": "0|/p|"}), None, 0);
         assert!(plain.get("gerbers").is_none() && plain.get("empty").is_none());
+    }
+    #[test] fn wide_bent_traces_use_single_round_stroke_path_without_dot_overlays() {
+        // Multi-segment bent trace at high zoom (width = 2 * 100 * 0.08 = 16 px):
+        // must tessellate into 1 single round-capped/round-joined stroke path (no separate fill dots path),
+        // and duplicate zero-length pads/vias must deduplicate cleanly.
+        let v = View { cx: 500., cy: 500., scale: 0.08 };
+        let o = point(px(0.), px(0.));
+        let trace = Chunk {
+            layer: 5, color: 0x00f0ff, alpha: 0.85, r: 100.,
+            caps: vec![
+                0., 0., 400., 0., 100.,
+                400., 0., 700., 300., 100.,
+                700., 300., 700., 800., 100.,
+            ],
+            ..Default::default()
+        };
+        let (paths, culled) = chunk_paths(&trace, &v, o, 400., 400., 50., None);
+        assert!(!culled);
+        assert_eq!(paths.len(), 1, "strokes emit one single round-cap/join path, never a second overlapping dot fill");
+
+        let dup_vias = Chunk {
+            layer: 23, color: 0x1e78ff, alpha: 1.0, r: 150.,
+            caps: vec![
+                500., 500., 500., 500., 150.,
+                500., 500., 500., 500., 150.,
+                600., 500., 600., 500., 150.,
+            ],
+            ..Default::default()
+        };
+        let (dot_paths, _) = chunk_paths(&dup_vias, &v, o, 400., 400., 50., None);
+        assert_eq!(dot_paths.len(), 1, "duplicate zero-length dots deduplicate and tessellate cleanly");
+    }
+    #[test] fn resolve_tap_toggles_off_same_piece_and_clears_on_background_zone() {
+        let trace = super::super::plot::Pick { chunk: 1, info: 7, layer: 12, area: 1_200, kind: 1, pts: vec![0., 0., 1000., 0.], r: 75. };
+        let gnd_zone = super::super::plot::Pick { chunk: 0, info: 1, layer: 5, area: 4_000_000, kind: 0, pts: vec![0., 0., 20000., 0., 20000., 20000., 0., 20000.], r: 0. };
+        // Fresh board: clicking trace picks trace; clicking zone directly picks zone.
+        assert_eq!(resolve_tap(None, false, Some(trace.clone())).map(|p| p.info), Some(7));
+        assert_eq!(resolve_tap(None, false, Some(gnd_zone.clone())).map(|p| p.info), Some(1));
+        // Re-clicking the exact same trace segment or same zone toggles selection off cleanly.
+        assert!(resolve_tap(Some(&trace), true, Some(trace.clone())).is_none());
+        assert!(resolve_tap(Some(&gnd_zone), true, Some(gnd_zone.clone())).is_none());
+        // Clicking a DIFFERENT segment of the SAME trace (same chunk + same info, different geometry) selects that segment instead of toggling out.
+        let trace_next_seg = super::super::plot::Pick { pts: vec![1000., 0., 2000., 1000.], ..trace.clone() };
+        assert_eq!(resolve_tap(Some(&trace), true, Some(trace_next_seg.clone())), Some(trace_next_seg));
+        // With a trace selected (or any probe active), clicking empty copper-pour space clears instead of getting stuck on GND.
+        assert!(resolve_tap(Some(&trace), true, Some(gnd_zone.clone())).is_none());
+        assert!(resolve_tap(None, true, Some(gnd_zone)).is_none());
+        // Clicking a different trace switches selection straight to the new trace.
+        let trace2 = super::super::plot::Pick { chunk: 1, info: 9, ..trace.clone() };
+        assert_eq!(resolve_tap(Some(&trace), true, Some(trace2)).map(|p| p.info), Some(9));
+    }
+    #[test] fn double_click_on_board_piece_never_resets_zoom_while_off_board_does() {
+        assert!(!should_double_click_fit(true, 2, true, true), "double-clicking a trace/pad/zone on the board must keep zoom");
+        assert!(should_double_click_fit(true, 2, true, false), "double-clicking empty off-board background still fits");
+        assert!(!should_double_click_fit(true, 1, true, false), "single click off-board clears selection without fitting");
+        assert!(!should_double_click_fit(true, 2, false, false), "drag release never triggers double-click fit");
+    }
+    #[test] fn pcb_right_click_menu_formats_trace_net_coords_and_view_region() {
+        let card = super::super::plot::card("track;net=/DDR_DQ14;layer=In2.Cu;width=0.1").unwrap();
+        let pick = super::super::plot::Pick { chunk: 2, info: 5, layer: 6, area: 900, kind: 1, pts: vec![142_350., 68_100., 142_350., 69_400.], r: 50. };
+        let items = plot_ctx_menu_items(false, "boards/bga-ddr3-tuned/bga-ddr3-tuned.kicad_pcb", Some(&card), Some(&pick), (142.35, 68.75), [139.2, 65.4, 148.9, 71.1]);
+        assert_eq!(items.len(), 4);
+        assert_eq!(items[0].label, "Send track (/DDR_DQ14) to chat\u{2026}");
+        assert_eq!(items[0].action, super::super::ctxmenu::LOCAL_ASK_AI);
+        assert!(items[0].value.contains("PCB Selection (boards/bga-ddr3-tuned/bga-ddr3-tuned.kicad_pcb):"));
+        assert!(items[0].value.contains("- Net: /DDR_DQ14"));
+        assert!(items[0].value.contains("- Layer: In2.Cu"));
+        assert!(items[0].value.contains("- Width: 0.1 mm"));
+        assert!(items[0].value.contains("Segment: (142.35, 68.10) -> (142.35, 69.40) mm"));
+        assert!(items[0].value.contains("View region: x=[139.20, 148.90] mm, y=[65.40, 71.10] mm"));
+        assert_eq!(items[1].label, "Ask AI to reroute /DDR_DQ14\u{2026}");
+        assert_eq!(items[1].action, super::super::ctxmenu::LOCAL_ASK_AI);
+        assert!(items[1].value.contains("rip up and cleanly reroute net /DDR_DQ14"));
+        assert_eq!(items[2].label, "Send visible area to chat\u{2026}");
+        assert!(items[2].value.contains("PCB Region (boards/bga-ddr3-tuned/bga-ddr3-tuned.kicad_pcb):"));
+        assert_eq!(items[3].action, super::super::ctxmenu::LOCAL_COPY);
+
+        // Schematic right-click omits PCB-only reroute shortcut and labels context as Schematic Selection
+        let sch_card = super::super::plot::card("symbol;ref=U1;value=STM32MP157CAAx").unwrap();
+        let sch_items = plot_ctx_menu_items(true, "top.kicad_sch", Some(&sch_card), None, (50.0, 25.0), [10.0, 10.0, 90.0, 60.0]);
+        assert_eq!(sch_items.len(), 3);
+        assert_eq!(sch_items[0].label, "Send symbol (U1) to chat\u{2026}");
+        assert!(sch_items[0].value.starts_with("Schematic Selection (top.kicad_sch):"));
+
+        // File label helper strips project root cleanly and falls back to viewer metadata
+        assert_eq!(plot_file_label("0|/proj|/proj/boards/a.kicad_pcb", &serde_json::json!({})), "boards/a.kicad_pcb");
+        assert_eq!(plot_file_label("0|/proj|", &serde_json::json!({"board": "boards/b.kicad_pcb"})), "boards/b.kicad_pcb");
     }
 }

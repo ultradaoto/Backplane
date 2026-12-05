@@ -74,7 +74,12 @@ fn bot_rows(st: &State, hub: &str, now: u64, uber: &str, mark: &Value) -> Vec<Va
     bots.iter().map(|(id,b)| {
         let name=if bots.iter().filter(|(_,other)|other.name.eq_ignore_ascii_case(&b.name)).count()>1 { format!("{} ({})",b.name,crate::net::far::local(id)) }else{b.name.clone()};
         let t=st.threads.get(&b.thread);
+        let bot_paused_why = serde_json::from_str::<Value>(setting(st, &crate::agents::budget::bot_paused_key(id)))
+            .ok().and_then(|v| v["why"].as_str().map(str::to_string)).unwrap_or_default();
         let (mood,note)=if crate::state::visible::wants_person(st, &b.thread) { ("wait","needs you") }
+            else if bot_paused_why == "loop" { ("wait", "paused · loop") }
+            else if bot_paused_why == "daily_usd" || bot_paused_why == "daily_tokens" { ("wait", "paused · budget") }
+            else if bot_paused_why == "manual" { ("sleep", "paused") }
             else if t.map_or(false,|t|t.turn==crate::state::Turn::Running) || st.queue.get(&b.thread).map_or(false,|q|!q.is_empty()) {
                 if now<=b.talked.saturating_add(60) { ("talk","talking") }else{("work","working")}
             } else if t.map_or(false,|t|t.turn==crate::state::Turn::Failed) { ("error","failed") }
@@ -337,6 +342,28 @@ fn link_file_of(st: &State,p: &Value,href: &str) -> LinkFile {
     let base=super::filelink::root_of(st,&shown);
     let bare=crate::data::link::split_line(href.trim()).0.to_string();
     let found=if !base.is_empty() && !bare.contains('/') && !std::path::Path::new(&format!("{base}/{bare}")).is_file() { super::filelink::find_named(&base,&bare) } else { None };
+    // a `.kicad_pcb` the agent wrote outside the project root (e.g. a sibling rev folder): clicking its chat link opens it in the viewer
+    if found.is_none() && bare.to_ascii_lowercase().ends_with(".kicad_pcb") {
+        let boards = crate::files::kicad::follow::boards_of(&shown);
+        let bare_norm = bare.replace('\\', "/");
+        let bare_tail = format!("/{}", bare_norm.trim_start_matches("./").trim_start_matches("../"));
+        let hit = boards.iter().rev().find(|b| {
+            crate::files::kicad::follow::same_path(b, &bare)
+                || std::path::Path::new(b).file_name().is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(&bare))
+                || (bare_norm.contains('/') && {
+                    let bn = b.replace('\\', "/");
+                    if cfg!(windows) { bn.to_ascii_lowercase().ends_with(&bare_tail.to_ascii_lowercase()) } else { bn.ends_with(&bare_tail) }
+                })
+        });
+        if let Some(abs) = hit {
+            session["sel"] = json!(shown);
+            if let Some(o) = super::viewer::show_agent_board(st, &hub, &session, abs) {
+                crate::session::patch::merge(&mut session, &o.patch);
+                session["drafts"]["@ppage"] = json!("");
+                return LinkFile::Open { thread: shown.clone(), shown, session, cmds: o.before };
+            }
+        }
+    }
     let href=found.as_deref().unwrap_or(href);
     let (thread,out)=match plan(st,&shown,href,&home,&|x| std::path::Path::new(x).is_file()) {
         Plan::Note(n) => return LinkFile::Note(n),
@@ -704,6 +731,24 @@ pub fn recent_unified(st: &State,far: &[(String,&State)],un: &Unified,p: &Value)
             cmds.push(json!({"type":"send","hub":hub,"text":json!({"id":rid,"m":"bots.edit","p":q}).to_string()}));
             session["rid"]=json!(rid+1);
         },
+        // Bot Settings -> Brain (provider/model/effort) & Budget/Loop guardrails (`<field>\u{1f}<value>`) -> `bots.edit`
+        "bot-runtime" if bot_page.is_object() => {
+            let bot=text(&p["target"],"id"); if bot.is_empty() { return refused("action.bot-runtime-unoffered") }
+            let (k,v)=value.split_once('\u{1f}').unwrap_or((value,""));
+            let q=match k {
+                "provider" => json!({"bot":bot,"provider":v}),
+                "model" => json!({"bot":bot,"model":v}),
+                "effort" => json!({"bot":bot,"effort":v}),
+                "daily_usd" => json!({"bot":bot,"daily_usd":v}),
+                "daily_tokens" => json!({"bot":bot,"daily_tokens":v}),
+                "max_turns_10m" => json!({"bot":bot,"max_turns_10m":v}),
+                "pause" => json!({"bot":bot,"pause":v=="1"||v=="true"}),
+                _ => return refused("action.bot-runtime-unknown"),
+            };
+            let rid=session["rid"].as_u64().unwrap_or(0);
+            cmds.push(json!({"type":"send","hub":hub,"text":json!({"id":rid,"m":"bots.edit","p":q}).to_string()}));
+            session["rid"]=json!(rid+1);
+        },
         "hook-refresh" if bot_page.is_object() => {},
         "task-run"|"task-del" if bot_page.is_object() => {
             let bot=text(&p["target"],"id"); let rid=session["rid"].as_u64().unwrap_or(0);
@@ -765,10 +810,24 @@ pub fn recent_unified(st: &State,far: &[(String,&State)],un: &Unified,p: &Value)
             let Some(patch)=super::viewer::layer_action(sel_st,&session,action,value) else { return refused("action.layer-unported") };
             crate::session::patch::merge(&mut session,&patch);
         },
+        // Cadence Allegro-style Net-Color / PDN view mode toggle (present/viewer.rs `net_color_action`)
+        "view-net-color" => {
+            let Some(o)=super::viewer::net_color_action(sel_st,hub,&session) else { return refused("action.layer-unported") };
+            crate::session::patch::merge(&mut session,&o.patch);
+            cmds=o.before;
+        },
         // Follow agent: the toggle, its pause (a person moved the view) and resume (kicad/follow.rs); the thread's own setting, so every client sees it
         "follow" => {
             let sel=session["sel"].as_str().unwrap_or("").to_string();
             if sel.is_empty() || sel.contains('~') || !crate::files::kicad::follow::act(&sel,value) { return refused("action.follow-unported") }
+        },
+        // the banner's Switch: the board the agent wrote, including one outside the project (present/viewer.rs `show_agent_board`)
+        "follow-switch" => {
+            if let Some(o)=super::viewer::show_agent_board(sel_st,hub,&session,value) {
+                crate::session::patch::merge(&mut session,&o.patch); cmds=o.before;
+            } else {
+                cmds.push(json!({"type":"say","tone":"note","text":"That board is not one this agent has written."}));
+            }
         },
         // a sheet of the schematic (present/viewer.rs `sheet_action_for`)
         "view-sheet" => {
@@ -966,8 +1025,9 @@ pub fn recent_unified(st: &State,far: &[(String,&State)],un: &Unified,p: &Value)
     let del=text(&session["drafts"],"@del");
     let deleting=if del.is_empty() { Value::Null }else{json!({"id":if del.contains('|'){del.to_string()}else{format!("{hub}|{del}")},"title":"Delete thread","body":st.threads.get(del.strip_prefix(&format!("{hub}|" )).unwrap_or(del)).map(|t|t.title.as_str()).unwrap_or(""),"yes":"Delete","no":"Cancel"})};
     let pages=json!([{"version":1,"hub":hub,"projects":projects_page,"active":null,"legacy":null}]);
+    let (nb_models, nb_agents) = super::keys::picker_agents_of(p["hubInfo"]["models"].as_str());
     let shown=json!({"projects":projects,"sidebarPages":pages,"nativeSidebar":1,"active":[],"legacy":[],"thread":shown_thread,"rooms":rooms(st,far,un,hub),"bots":bots(st,far,un,hub,opts.now),"theme":setting(st,"ui.theme"),"mouse":json!({"2d":setting(st,"mouse.2d"),"3d":setting(st,"mouse.3d"),"invert":setting(st,"mouse.invert")}),"browserStart":crate::settings::browser_start::url(setting(st,crate::settings::browser_start::KEY)),
-        "renaming":renaming,"deleting":deleting,"bot":null,"settings":if super::settings::is_open(&session) { super::settings::view(st,&session,p.get("hubInfo").unwrap_or(&Value::Null)) }else{Value::Null},"newRoom":super::botforms::new_room(st,hub,&session).unwrap_or(Value::Null),"newBot":super::botforms::new_bot(&session).unwrap_or(Value::Null),"projectHome":null});
+        "renaming":renaming,"deleting":deleting,"bot":null,"settings":if super::settings::is_open(&session) { super::settings::view(st,&session,p.get("hubInfo").unwrap_or(&Value::Null)) }else{Value::Null},"newRoom":super::botforms::new_room(st,hub,&session).unwrap_or(Value::Null),"newBot":super::botforms::new_bot_with(&session, nb_models.as_deref(), &nb_agents).unwrap_or(Value::Null),"projectHome":null});
     let mut shown=shown;
     shown["settingsPages"]=super::settings::palette_pages(); // Ctrl+K finds a Settings page by its name or another one while Settings is shut
     let no_provider=crate::settings::provider_notice::from_screen(p.get("hubInfo").and_then(|h|h["models"].as_str()), p.get("hubInfo").and_then(|h|h["modelsProbedHere"].as_bool()), setting(st,"accounts.inventory"));

@@ -183,7 +183,8 @@ pub fn tall<E: Styled>(e: E) -> E { e.h(crate::scale::tpx(super::head::BTN_H)).f
 
 fn btn(cx: &mut Context<Backplane>, light: bool, id: String, label: String, on: bool, cmd: Command) -> AnyElement {
     let c = |n: &str| theme::color(light, n);
-    let d = tall(div().id(SharedString::from(id)).px_2().text_size(crate::scale::tpx(12.)).cursor_pointer().border_1());
+    let probe_id = id.clone();
+    let d = tall(crate::ui::with_rect(div().id(SharedString::from(id)), move || probe_id.clone()).px_2().text_size(crate::scale::tpx(12.)).cursor_pointer().border_1());
     let d = if on { d.bg(c("accent")).text_color(c("on-accent")).border_color(c("accent")) } else { d.bg(c("raise")).border_color(c("line")).hover(|s| s.bg(c("panel"))) };
     let cmd = std::cell::RefCell::new(Some(cmd));
     d.child(label).on_click(cx.listener(move |this, _, _, cx| { if let Some(Command::Action(a, v)) = cmd.borrow().as_ref().map(|c| match c { Command::Action(a, v) => Command::Action(a.clone(), v.clone()), _ => Command::Page(String::new()) }) { let _ = this.tx.try_send(Command::Action(a, v)); } cx.notify(); })).into_any_element()
@@ -299,6 +300,42 @@ pub const CORNER_ROOM: f32 = 182.0;
 pub const BOARDS_ROOM: f32 = 266.0;
 /// The pane's own controls, at the end of the page's toolbar row: where the page comes from (another machine's thread: "desktop: boards/x.kicad_pcb"),
 /// Open in KiCad (while there is a board or schematic) and Close. They were the tab bar's; the rail picks the page now.
+/// Explicit two-segment `[ Viewer | KiCad ]` mode switcher so the user always sees both modes and which one is active
+/// (instead of a single button whose label flipped from "Open in KiCad" to "View"). Preserves `ui:Edit` and `ui:View` probe IDs.
+pub(crate) fn kicad_mode_labels(editing: bool, pending: bool) -> (&'static str, &'static str, &'static str) {
+    let kicad = if !editing && pending { "Opening…" } else { "KiCad" };
+    let log_kind = if editing { "view" } else if pending { "opening" } else { "edit" };
+    ("Viewer", kicad, log_kind)
+}
+
+fn kicad_mode_switcher(cx: &mut Context<Backplane>, light: bool, editing: bool, pending: bool) -> AnyElement {
+    let c = |n: &str| theme::color(light, n);
+    let (v_lbl, k_lbl, log_kind) = kicad_mode_labels(editing, pending);
+    crate::viewers::kicad_pane::log_edit_label(log_kind);
+    let active_bg = c("panel");
+    let idle_bg = c("raise");
+    let view_seg = crate::ui::with_rect(div().id("kicad-mode-view"), || "ui:View".to_string());
+    let edit_seg = crate::ui::with_rect(div().id("kicad-edit"), || "ui:Edit".to_string());
+    let view_el = tall(view_seg.px_2().text_size(crate::scale::tpx(12.))
+        .bg(if !editing { active_bg } else { idle_bg })
+        .text_color(if !editing { c("text") } else { c("dim") })
+        .when(editing, |d| d.cursor_pointer().hover(|s| s.bg(c("panel")).text_color(c("text"))))
+        .tooltip(crate::keys::tip(&if editing { format!("{}\n{}", trs("Back to Backplane's viewer (KiCad stays open)"), t("viewer.tile.embedded")) } else { trs("View") }, "", light))
+        .child(trs(v_lbl))
+        .when(editing, |d| d.on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { this.kicad_view(cx); }))));
+    let kicad_el = tall(edit_seg.px_2().border_l_1().border_color(c("line")).text_size(crate::scale::tpx(12.))
+        .bg(if editing { active_bg } else { idle_bg })
+        .text_color(if editing { c("accent") } else { c("dim") })
+        .when(!editing, |d| d.cursor_pointer().hover(|s| s.bg(c("panel")).text_color(c("text"))))
+        .tooltip(crate::keys::tip(&trs("Edit in the real KiCad, here in the pane"), "", light))
+        .child(trs(k_lbl))
+        .when(!editing, |d| d.on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { this.kicad_edit(cx); }))));
+    div().id("kicad-mode-switch").flex().flex_shrink_0().items_center().border_1().border_color(if editing { c("accent") } else { c("line") }).bg(idle_bg)
+        .child(view_el)
+        .child(kicad_el)
+        .into_any_element()
+}
+
 fn pane_actions(cx: &mut Context<Backplane>, light: bool, thread: &Value, target: Option<&super::attach::Target>, diff_on: bool, editing: bool) -> AnyElement {
     let c = |n: &str| theme::color(light, n);
     let viewer = &thread["viewer"];
@@ -323,26 +360,59 @@ fn pane_actions(cx: &mut Context<Backplane>, light: bool, thread: &Value, target
     // Follow agent: the thread's setting (the hub's), on Backplane's own viewer and over the embedded KiCad (host kicad/follow.rs `pane`)
     if viewer["follow"].is_object() && !diff_on && !gerbers {
         let f = &viewer["follow"]; let on = f["on"] == true;
-        let say = super::follow::line(f);
+        let fmode = super::follow::mode();
+        let say = if on && fmode == super::follow::Mode::Layer {
+            trs("Following layer · view locked")
+        } else {
+            super::follow::line(f)
+        };
         let toggle = btn(cx, light, "follow-agent".into(), t("gpui.follow.button"), on, Command::Action("follow".into(), (if on { "off" } else { "on" }).into()));
         row = row.child(crate::ui::with_rect(div().id("follow-agent-wrap").child(toggle), || "follow-agent".to_string()).tooltip(crate::keys::tip(&t("gpui.follow.button.tip"), "", light)));
+        if on {
+            let (mlabel, mtip) = match fmode {
+                super::follow::Mode::Zoom => (trs("Zoom"), trs("Follow mode: Zoom — switches active layer and zooms to each edit or playback step. Click for Layer-only mode.")),
+                super::follow::Mode::Layer => (trs("Layer"), trs("Follow mode: Layer — locks your camera view and switches only the active layer. Click for Zoom mode.")),
+            };
+            let mc = c(if fmode == super::follow::Mode::Layer { "accent" } else { "line" });
+            row = row.child(tall(div().id("follow-mode").px_2().border_1().border_color(mc).bg(c("raise")).cursor_pointer().hover(|s| s.bg(c("panel"))).text_size(crate::scale::tpx(11.))
+                .text_color(c(if fmode == super::follow::Mode::Layer { "accent" } else { "text" }))
+                .tooltip(crate::keys::tip(&mtip, "", light))
+                .child(mlabel)
+                .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                    let next = super::follow::toggle_mode();
+                    if next == super::follow::Mode::Layer && this.data["thread"]["viewer"]["follow"]["paused"] == true {
+                        let _ = this.tx.try_send(Command::Action("follow".into(), "resume".into()));
+                    }
+                    cx.notify();
+                }))));
+        }
         if !say.is_empty() {
-            row = row.child(div().id("follow-line").min_w_0().max_w(px(260.)).overflow_hidden().text_ellipsis().whitespace_nowrap().text_size(crate::scale::tpx(11.)).text_color(c(if f["paused"] == true { "warn" } else { "dim" })).child(say));
-            if f["paused"] == true { row = row.child(btn(cx, light, "follow-resume".into(), t("gpui.follow.resume"), false, Command::Action("follow".into(), "resume".into()))); }
+            let paused = f["paused"] == true && fmode == super::follow::Mode::Zoom;
+            row = row.child(div().id("follow-line").min_w_0().max_w(px(240.)).overflow_hidden().text_ellipsis().whitespace_nowrap().text_size(crate::scale::tpx(11.)).text_color(c(if paused { "warn" } else { "dim" })).child(say));
+            if paused { row = row.child(btn(cx, light, "follow-resume".into(), t("gpui.follow.resume"), false, Command::Action("follow".into(), "resume".into()))); }
         }
     }
     let offer = kicad_offer(edit_design(viewer, viewer["open"].as_str().unwrap_or("")), gerbers, diff_on, editing, crate::viewers::kicad_pane::can_embed(target.map(|t| t.addr.as_str()), thread));
     if offer == KicadOffer::Pane {
-        let c2 = c(if editing { "accent" } else { "line" });
-        /* i18n-ok: ctl labels and ui: ids are what drivers press */ let edit_div = crate::ui::with_rect(div().id("kicad-edit"), move || if editing { "ui:View".to_string() } else { "ui:Edit".to_string() });
-        row = row.child(tall(edit_div.px_2().border_1().border_color(c2).bg(c("raise")).cursor_pointer().hover(|s| s.bg(c("panel"))).text_size(crate::scale::tpx(12.))
-            .tooltip(crate::keys::tip(&if editing { format!("{}\n{}", trs("Back to Backplane's viewer (KiCad stays open)"), t("viewer.tile.embedded")) } else { trs("Edit in the real KiCad, here in the pane") }, "", light))
-            .child({ let (l, k) = if editing { (trs("View"), "view") } else if crate::viewers::kicad_pane::edit_pending(crate::screens::attach::raw_id(thread["id"].as_str().unwrap_or(""))) { (trs("Opening…"), "opening") } else { (trs("Open in KiCad"), "edit") }; crate::viewers::kicad_pane::log_edit_label(k); l })
-            .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| { if editing { this.kicad_view(cx); } else { this.kicad_edit(cx); } }))).into_any_element());
+        let pending = crate::viewers::kicad_pane::edit_pending(crate::screens::attach::raw_id(thread["id"].as_str().unwrap_or("")));
+        row = row.child(kicad_mode_switcher(cx, light, editing, pending));
     }
     // a window that cannot hold it (the hub on another machine, another machine's thread): KiCad opens there, and the button says on whose screen
     if offer == KicadOffer::There { row = row.child(btn(cx, light, "kicad-open".into(), kicad_open_label(target.map(|t| t.addr.as_str()), thread["mark"]["name"].as_str()), false, kicad_open(viewer))); }
     row.child(close_button(cx, light)).into_any_element()
+}
+/// Full-width strip below the viewer header when the agent edited a `.kicad_pcb` not currently shown.
+fn follow_banner_bar(cx: &mut Context<Backplane>, light: bool, viewer: &Value) -> Option<AnyElement> {
+    if viewer["gerbers"] == true { return None }
+    let (msg, path) = super::follow::banner(&viewer["follow"])?;
+    let c = |n: &str| theme::color(light, n);
+    let mut bg = c("warn"); bg.a = 0.14;
+    Some(div().id("follow-banner").flex_none().w_full().flex().items_center().justify_between().gap_2()
+        .px_3().py_1().bg(bg).border_b_1().border_color(c("warn"))
+        .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap()
+            .text_size(crate::scale::tpx(12.)).text_color(c("warn")).child(msg))
+        .child(btn(cx, light, "follow-switch".into(), t("gpui.follow.switch"), true, Command::Action("follow-switch".into(), path)))
+        .into_any_element())
 }
 fn close_button(cx: &mut Context<Backplane>, light: bool) -> AnyElement {
     viewer_close(cx, light, None).into_any_element()
@@ -386,11 +456,26 @@ fn header_actions(cx: &Context<Backplane>, light: bool, thread: &Value, target: 
     let f = &viewer["follow"];
     if f.is_object() && !diff_on && !gerbers {
         let on = f["on"] == true;
+        let fmode = super::follow::mode();
         tools.push(hint(command(cx, "follow-agent", t("gpui.follow.button"), on, "follow", if on { "off" } else { "on" }.into()), t("gpui.follow.button.tip"), ""));
-        let say = super::follow::line(f);
+        if on {
+            let (mlabel, mtip) = match fmode {
+                super::follow::Mode::Zoom => (trs("Zoom"), trs("Follow mode: Zoom — switches active layer and smoothly frames each live edit or playback step. Click to lock camera view (Layer-only).")),
+                super::follow::Mode::Layer => (trs("Lock view"), trs("Follow mode: Lock view — keeps your camera locked and switches only the active copper layer. Click for Zoom mode.")),
+            };
+            let mut mbtn = button(cx, "follow-mode", mlabel, Press::FollowMode);
+            mbtn.active = fmode == super::follow::Mode::Layer;
+            tools.push(hint(mbtn, mtip, ""));
+        }
+        let say = if on && fmode == super::follow::Mode::Layer {
+            trs("Following layer · view locked")
+        } else {
+            super::follow::line(f)
+        };
         if !say.is_empty() {
-            tools.push(status("follow-line", say, if f["paused"] == true { "warn" } else { "dim" }));
-            if f["paused"] == true { tools.push(command(cx, "follow-resume", t("gpui.follow.resume"), false, "follow", "resume".into())); }
+            let paused = f["paused"] == true && fmode == super::follow::Mode::Zoom;
+            tools.push(status("follow-line", say, if paused { "warn" } else { "dim" }));
+            if paused { tools.push(command(cx, "follow-resume", t("gpui.follow.resume"), false, "follow", "resume".into())); }
         }
     }
     // the rail's rare views, offered here instead of as rows of their own (the hub's `under`): Gerbers on the Board page (lit while the
@@ -407,7 +492,8 @@ fn header_actions(cx: &Context<Backplane>, light: bool, thread: &Value, target: 
     match kicad_offer(edit_design(viewer, viewer["open"].as_str().unwrap_or("")), gerbers, diff_on, false, crate::viewers::kicad_pane::can_embed(addr, thread)) {
         KicadOffer::Pane => {
             let pending = crate::viewers::kicad_pane::edit_pending(crate::screens::attach::raw_id(thread["id"].as_str().unwrap_or("")));
-            crate::viewers::kicad_pane::log_edit_label(if pending { "opening" } else { "edit" });
+            let (_, _, log_kind) = kicad_mode_labels(false, pending);
+            crate::viewers::kicad_pane::log_edit_label(log_kind);
             tools.push(hint(button(cx, "kicad-edit", if pending { trs("Opening…") } else { trs("Open in KiCad") }, Press::Edit), trs("Edit in the real KiCad, here in the pane"), ""));
         }
         KicadOffer::There => tools.push(command(cx, "kicad-open", kicad_open_label(addr, thread["mark"]["name"].as_str()), false, "kicad-open", shown_key(viewer))),
@@ -583,8 +669,12 @@ pub(super) fn plot_pane_inner(cx: &mut Context<Backplane>, light: bool, slot: us
     let mut want = string(viewer, "key");
     // a comparison on show is its own source: `diff\n<old>\n<live>` after the key; another page puts it away
     if let Some(cmp) = pv.compare.clone() { if cmp.base == want { want = format!("{want}{}", super::histbar::shown(&cmp)); } else { pv.compare = None; } }
-    // (another version of the same file keeps the last one on the canvas until it comes, as 0.14 did: stepping does not blink to "Loading")
-    if !want.is_empty() && !frame.key.is_empty() && frame.key != want && !super::histbar::same_file(&vkey, &frame.key, &want) { let el = plot_loading(cx, light, slot, viewer, pv, layers, actions, &say, &load_key, editing, clock); return super::histbar::under(cx, light, pv, &vkey, hb, el) }
+    // (another version of the same file, or toggling Net-Color on the same board, keeps the last frame on the canvas until the new one arrives: no Loading blink)
+    let same_board_mode = match (frame.key.strip_prefix("0|").or_else(|| frame.key.strip_prefix("5|")), want.strip_prefix("0|").or_else(|| want.strip_prefix("5|"))) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    };
+    if !want.is_empty() && !frame.key.is_empty() && frame.key != want && !same_board_mode && !super::histbar::same_file(&vkey, &frame.key, &want) { let el = plot_loading(cx, light, slot, viewer, pv, layers, actions, &say, &load_key, editing, clock); return super::histbar::under(cx, light, pv, &vkey, hb, el) }
     if !frame.none.is_empty() {
         if editing {
             let row = if actions.is_some() { bar(light) } else { div().flex().items_center().gap_2().px_3().py_2() };
@@ -642,6 +732,8 @@ pub(super) fn plot_pane_inner(cx: &mut Context<Backplane>, light: bool, slot: us
     let mut present = std::collections::BTreeMap::new();
     for ch in &frame.chunks { present.entry(ch.layer).or_insert(ch.color); }
     let strip = crate::viewers::layers::strip(viewer, &present);
+    let net_color = viewer["netColor"] == true || crate::viewers::layers::is_net_color(&frame.key);
+    let show_net_toggle = crate::viewers::layers::supports_net_color(&frame.key, gerbers);
     pv.present = strip.present;
     // Sheets: a schematic of several sheets opens a menu of them under the button (screens::sheets: the tree indented by depth, a search
     // field for a long list); a press shows that sheet, the root first
@@ -688,13 +780,15 @@ pub(super) fn plot_pane_inner(cx: &mut Context<Backplane>, light: bool, slot: us
         Some(a) => {
             let identity = if viewer["gerbers"] == true { a.identity.with_set_note(&frame.note) } else { a.identity };
             col = col.child(pane_header(light, identity, tools, a.controls));
+            if slot == 0 { col = col.children(follow_banner_bar(cx, light, viewer)); }
         }
 
         None => {}
     }
     col = col.children(note);
-    let mut area = div().relative().flex().flex_col().flex_1().min_h_0().child(super::plotview::canvas_el(cx, slot, pv.focus.clone(), light, frame, view, crate::viewers::layers::masks(viewer)));
-    if layers { if let Some(p) = crate::viewers::layers::panel_el(cx, slot, light, &strip, pv.layers_open, pv.layers_cap.unwrap_or(0.), &pv.layers_scroll) { area = area.child(p); } }
+    let mut area = div().relative().flex().flex_col().flex_1().min_h_0().child(super::plotview::canvas_el(cx, slot, pv.focus.clone(), light, gerbers, frame, view, crate::viewers::layers::masks(viewer)));
+    if layers { if let Some(p) = crate::viewers::layers::panel_el(cx, slot, light, &strip, pv.layers_open, show_net_toggle, net_color, pv.layers_cap.unwrap_or(0.), &pv.layers_scroll) { area = area.child(p); } }
+    if slot == 0 && crate::viewers::layers::is_net_color(&frame.key) { area = area.child(crate::viewers::layers::net_legend_el()); }
     // the card of the piece last tapped (Insp.card): what it is, then key = value rows; a tap on nothing, or Close, puts it away
     // a probed part placed on another sheet of the design: where it is, and a press to open that sheet (0.14's probe-away)
     if open == "schematic" {
@@ -1225,7 +1319,8 @@ pub fn page(cx: &mut Context<Backplane>, reg: &Reg, light: bool, files_ui: &supe
                 if let Some(board) = crate::viewers::boards::pane_tool(cx, light, viewer, &pv.boards) { tools.insert(0, board); }
                 pane_header(light, h.identity, tools, h.controls)
             };
-            div().size_full().flex().flex_col().child(bar).child(measured_body(model)).into_any_element()
+            let fb = if open == "3d" { follow_banner_bar(cx, light, viewer) } else { None };
+            div().size_full().flex().flex_col().child(bar).children(fb).child(measured_body(model)).into_any_element()
         }
         else if open == "browser" { match browser { Some(b) => div().size_full().child(b.clone()).into_any_element(), None => { let h = header(cx); pane_body_state(light, &super::panestate::PaneState::empty(trs("The browser page needs a connected hub."), String::new()), Some(pane_header(light, h.identity, vec![], h.controls)), None) } } }
         else { let a = if migrated { let h = header(cx); pane_header(light, h.identity, vec![], h.controls) } else { bar(light).child(div().flex_1()).child(acts(cx)).into_any_element() }; let secs = pv.loading.track_now(&format!("open:{open}")); pane_body_state(light, &super::panestate::PaneState::loading(super::panestate::loading_line(&trs("Opening…"), secs, 0)), Some(a), None) };
@@ -1879,5 +1974,12 @@ mod tests {
         }
         assert_eq!(shown("", "/p/x.kicad_sch").map(|x| x.0), Some("schematic".into()));
         assert_eq!(shown("nonsense", "/p/readme.txt"), None);
+    }
+
+    #[test] fn kicad_mode_switcher_labels_show_both_modes_and_keep_log_kind() {
+        assert_eq!(kicad_mode_labels(false, false), ("Viewer", "KiCad", "edit"));
+        assert_eq!(kicad_mode_labels(false, true), ("Viewer", "Opening…", "opening"));
+        assert_eq!(kicad_mode_labels(true, false), ("Viewer", "KiCad", "view"));
+        assert_eq!(kicad_mode_labels(true, true), ("Viewer", "KiCad", "view"));
     }
 }

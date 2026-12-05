@@ -328,6 +328,31 @@ impl Actor {
     }
     fn close(&mut self, sock: &str) { if !sock.is_empty() { self.sink(json!({"op":"close","sock":sock})) } } // KServe.close
 
+/// Newest mtime (unix seconds) of any `.kicad_mod` inside `<project_dir>/*.pretty/`, or 0 if none.
+/// Used to detect local footprint library edits so the headless KiCad server reloads instead of serving stale cached footprints.
+fn pretty_newest_mtime(project: &str) -> u64 {
+    let Some(dir) = Path::new(project).parent() else { return 0 };
+    let Ok(rd) = std::fs::read_dir(dir) else { return 0 };
+    let mut newest = 0u64;
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if !p.is_dir() { continue }
+        if !p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("pretty")) { continue }
+        if let Ok(mods) = std::fs::read_dir(&p) {
+            for m in mods.flatten() {
+                if let Ok(meta) = m.metadata() {
+                    if let Ok(t) = meta.modified() {
+                        if let Ok(d) = t.duration_since(std::time::UNIX_EPOCH) {
+                            newest = newest.max(d.as_secs());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    newest
+}
+
     fn ask(&mut self, w: Wt) {
         if w.reply.is_closed() { return }
         if std::time::Instant::now() >= w.deadline {
@@ -344,7 +369,19 @@ impl Actor {
         let plan = ks::plan(&self.srvs, &w.project, &self.env.caps);
         let cur_gen = self.launch_gen(&w.project);
         match plan.as_str() {
-            "ready" => self.forward(w),
+            "ready" => {
+                let srv = self.srv(&w.project);
+                if srv.started > 0 && Self::pretty_newest_mtime(&w.project) > srv.started {
+                    let sock = srv.sock.clone();
+                    self.close(&sock);
+                    let s = self.srv(&w.project).set("stopped", "");
+                    self.put(s);
+                    self.launch(&w.project);
+                    self.wait.insert(0, w);
+                } else {
+                    self.forward(w);
+                }
+            }
             "unresponsive" => {
                 if self.srv(&w.project).sock.is_empty() {
                     let _ = w.reply.send(AskOutcome {
@@ -1486,6 +1523,8 @@ pub async fn kicad_ipc_beside(hub: &Arc<Hub>, thread: Option<&str>, path: &str, 
 pub async fn save_gate(gui: &super::embed::GuiRoute, msg: &Value, path: &str, saves_board: bool) -> Result<Option<String>, Value> {
     let skip = |why: String| json!({"type": "kiapi.common.commands.SaveDocumentResponse", "message": {}, "not_saved": why});
     if super::savegate::modified(gui, &msg["document"]).await == Some(false) { return Err(skip(super::savegate::NOTHING_CHANGED.into())) }
+    // the file on disk is newer than the copy this KiCad loaded (an agent's shell write, or KiCad itself): saving the open copy would replace it
+    if let Some(why) = super::savegate::refuse_over_newer(path, true) { return Err(skip(why)) }
     if saves_board {
         if let Some((fp, zones, 0)) = super::coedit::load_migration_full(gui).await {
             return Err(skip(format!("{}; that is the board's only change since it opened, so it was not saved. Save your own change first (it is then saved with KiCad's, and the result says so).", super::coedit::load_migration_words(fp, zones))))
@@ -1559,10 +1598,11 @@ async fn run_on(hub: &Arc<Hub>, thread: Option<&str>, path: &str, ty: &str, msg:
         // did nothing, so going again is safe. Past READ_TASK_WAIT the agent is told in words what KiCad is busy with and to ask again.
         let o = if patient_of(ty) { super::embed::gui_call_patient(&gui, ty, msg, &actor, super::embed::READ_TASK_WAIT).await } else { super::embed::gui_call_as(&gui, ty, msg, &actor).await };
         if let Some(note) = held { log_fallback(hub, thread, &note).await; }
-        if commits && o["ok"].as_bool().unwrap_or(false) { super::embed::unsaved_update(&pro, |u| u.agent_committed()); }
-        // the hub's own record of an agent's change not on disk (KiCad does not mark a document modified for it)
-        if o["ok"].as_bool().unwrap_or(false) && thread.is_some_and(|t| !t.is_empty()) && writes_items(short, &msg_doc, commits) { super::embed::agent_changed(&pro, &doc_file(path, &pro)) }
         let ok = o["ok"].as_bool().unwrap_or(false);
+        if commits && ok { super::embed::unsaved_update(&pro, |u| u.agent_committed()); }
+        if ok && short == "SaveDocument" { super::savegate::remember_disk(path); }
+        // the hub's own record of an agent's change not on disk (KiCad does not mark a document modified for it)
+        if ok && thread.is_some_and(|t| !t.is_empty()) && writes_items(short, &msg_doc, commits) { super::embed::agent_changed(&pro, &doc_file(path, &pro)) }
         if !ok && short == "BeginCommit" { unpin() }
         if !ok && is_conn_error(&o) { super::embed::check_exited(&pro); }
         if !status && !ok && short == "BeginCommit" && is_timeout_error(&o) {

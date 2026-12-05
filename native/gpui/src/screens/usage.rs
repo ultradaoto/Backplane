@@ -29,8 +29,8 @@ pub fn spark_heights(v: &[f64], h: f32) -> Vec<f32> { v.iter().map(|x| ((*x as f
 
 /// What a press in the panel asks for.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Act { Compact, Model, Accounts }
-pub fn act_of(id: &str) -> Option<Act> { match id { "compact" => Some(Act::Compact), "model" => Some(Act::Model), "accounts" => Some(Act::Accounts), _ => None } }
+pub enum Act { Compact, Model, Accounts, Guardrails }
+pub fn act_of(id: &str) -> Option<Act> { match id { "compact" => Some(Act::Compact), "model" => Some(Act::Model), "accounts" => Some(Act::Accounts), "guardrails" => Some(Act::Guardrails), _ => None } }
 
 /// The panel, anchored over the composer's box at the chip's right edge (`chip`, `top`: their bounds as last drawn), or None while shut.
 pub fn view(cx: &mut Context<Backplane>, light: bool, this: &Backplane, chip: &Rc<Cell<Bounds<Pixels>>>, top: &Rc<Cell<Bounds<Pixels>>>, win: (f32, f32)) -> Option<AnyElement> {
@@ -139,7 +139,27 @@ pub fn view(cx: &mut Context<Backplane>, light: bool, this: &Backplane, chip: &R
         for (i, t) in tots.iter().enumerate() { if i > 0 { row = row.child(div().w(px(1.)).flex_shrink_0().bg(c("line"))) } row = row.child(tile(i, t)) }
         // the models nobody priced: their tokens are in the totals, their cost is not ("No cost data for gpt-6-luna")
         let unpriced: Vec<String> = u["unpriced"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
-        card = card.child(rule()).child(sect().child(row).children(unpriced.iter().map(|l| div().text_size(z(11.)).text_color(c("faint")).child(trs(l)))));
+        let eff_line = u["efficiency"]["line"].as_str().unwrap_or("").to_string();
+        card = card.child(rule()).child(sect().child(row)
+            .when(!eff_line.is_empty(), |d| d.child(div().text_size(z(11.)).text_color(c("dim")).child(eff_line)))
+            .children(unpriced.iter().map(|l| div().text_size(z(11.)).text_color(c("faint")).child(trs(l)))));
+    }
+
+    // actionable spend & quota insights (only shown when something needs attention)
+    let insights = u["insights"].as_array().cloned().unwrap_or_default();
+    if !insights.is_empty() {
+        let mut sec = sect().child(head(trs("Spend insights")));
+        for (i, ins) in insights.iter().enumerate() {
+            let tone = tone_color(ins["tone"].as_str().unwrap_or(""));
+            let title = string(ins, "title");
+            let detail = string(ins, "detail");
+            sec = sec.child(div().id(SharedString::from(format!("usage-ins-{i}"))).flex().items_start().gap(z(7.))
+                .child(div().mt(z(4.)).size(z(6.)).flex_shrink_0().rounded_full().bg(c(tone)))
+                .child(div().flex_1().min_w_0().flex().flex_col().gap(z(1.))
+                    .child(div().text_size(z(11.5)).font_weight(FontWeight::SEMIBOLD).text_color(c("text")).child(title))
+                    .when(!detail.is_empty(), |d| d.child(div().text_size(z(11.)).text_color(c("dim")).child(detail)))));
+        }
+        card = card.child(rule()).child(sec);
     }
 
     // more than one agent ran this thread: each one's share of its totals
@@ -245,6 +265,7 @@ fn act(this: &mut Backplane, what: Act, window: &mut Window, cx: &mut Context<Ba
         /* i18n-ok: Claude's own command, sent as the person would type it */ Act::Compact => { let _ = this.tx.try_send(crate::hub::Command::Send("/compact".into())); }
         Act::Model => this.combo_model(window, cx),
         Act::Accounts => { this.want_focus = true; this.open_settings(cx); this.screens.settings_ui.keys = false; this.screens.settings_ui.hubs = false; this.screens.settings_ui.accounts = true; super::accounts::open_page(this, cx); }
+        Act::Guardrails => { this.want_focus = true; this.open_settings(cx); super::settings::go_page(this, "usage"); }
     }
     cx.notify();
 }
@@ -257,7 +278,7 @@ mod tests {
         assert_eq!(part_color("input"), "input"); assert_eq!(part_color("cread"), "accent"); assert_eq!(part_color("cwrite"), "queued"); assert_eq!(part_color("output"), "ok");
         assert_eq!(tone_color(""), "accent"); assert_eq!(tone_color("warn"), "warn"); assert_eq!(tone_color("bad"), "bad");
         assert_eq!(spark_heights(&[0., 0.5, 1., 2.], 10.), vec![1., 5., 10., 10.]);
-        assert_eq!(act_of("compact"), Some(Act::Compact)); assert_eq!(act_of("model"), Some(Act::Model)); assert_eq!(act_of("accounts"), Some(Act::Accounts)); assert_eq!(act_of("x"), None);
+        assert_eq!(act_of("compact"), Some(Act::Compact)); assert_eq!(act_of("model"), Some(Act::Model)); assert_eq!(act_of("accounts"), Some(Act::Accounts)); assert_eq!(act_of("guardrails"), Some(Act::Guardrails)); assert_eq!(act_of("x"), None);
     }
     #[test]
     fn panel_width_and_totals_gap_scale_and_clamp() {

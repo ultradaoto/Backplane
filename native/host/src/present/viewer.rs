@@ -95,7 +95,7 @@ fn review_page(session: &Value, sel: &str, root: &str) -> &'static str {
     review_tab(s(&session["drafts"], &format!("@rp.last:{sel}")))
 }
 fn review_tab(last: &str) -> &'static str { match last { "checks" => "checks", "comments" => "comments", "release" => "release", _ => "bom" } }
-fn root_of(st: &State, sel: &str) -> String {
+pub(super) fn root_of(st: &State, sel: &str) -> String {
     let Some(t) = st.threads.get(sel) else { return String::new() };
     if !t.worktree.is_empty() { return crate::files::kicad::canonical::design_root(&t.worktree) }
     st.projects.get(&t.project).map(|p| p.root.clone()).unwrap_or_default()
@@ -103,7 +103,10 @@ fn root_of(st: &State, sel: &str) -> String {
 /// View.key: the source a plot carries ("" with no root or no drawing kind)
 fn key(kind: &str, root: &str) -> String {
     if root.is_empty() { return String::new() }
-    match kind { "board" => format!("0|{root}|"), "schematic" => format!("1|{root}|"), "3d" => format!("2|{root}|"), "split" => format!("split|{root}|"), _ => String::new() }
+    match kind { "board" => format!("0|{root}|"), "board-net" => format!("5|{root}|"), "schematic" => format!("1|{root}|"), "3d" => format!("2|{root}|"), "split" => format!("split|{root}|"), _ => String::new() }
+}
+fn board_watch_kind(d: &Value, gerbers: bool) -> &'static str {
+    if !gerbers && s(d, "@view.netcolor") == "1" { "board-net" } else { "board" }
 }
 
 /// A pure case this port draws: no hierarchy of boards, no history, no Review page behind it (a file opened from the Files tab is `@view.file`)
@@ -382,10 +385,15 @@ fn legacy_view_inner(st: &State, hub: &str, session: &Value, kind: &str, now_ms:
             None => String::new(),
         }
     }
+        else if matches!(kind, "board" | "schematic" | "3d" | "split") && crate::files::kicad::follow::is_written_board(&s(d, &format!("@view.outside:{sel}"))) {
+            let outside = s(d, &format!("@view.outside:{sel}"));
+            if kind == "schematic" { crate::files::kicad::follow::sibling_schematic(outside).unwrap_or_else(|| board_file(kind, &root, &chosen)) } else { outside.to_string() }
+        }
         else if matches!(kind, "board" | "schematic" | "3d" | "split") { board_file(kind, &root, &chosen) } else { String::new() };
     let (want, wkind, wpath, board) = if kind == "mech" { let part = rel_in(&root, part); let ps = parts_of(&root, sel, &part); let (w, a) = mech_want(&root, &ps, &part); let k = if w.is_empty() { "" } else { "3d" }; (w, k.to_string(), a, String::new()) }
         else if gerbers && (picked.is_empty() || gerbers_no_board) { (String::new(), String::new(), String::new(), String::new()) }
-        else { let base = key(kind, &root);
+        else { let wk = if kind == "board" && !gerbers { board_watch_kind(d, false) } else { kind };
+            let base = key(wk, &root);
             // (Split watches its three sources from the board: the path stays its schematic's sheet, "" the root)
             if kind == "split" {
                 let want = if base.is_empty() { base } else if kept_sheet.is_empty() { format!("{base}{picked}") } else { format!("{base}{picked}|{kept_sheet}") };
@@ -393,7 +401,7 @@ fn legacy_view_inner(st: &State, hub: &str, session: &Value, kind: &str, now_ms:
             } else {
                 let p = if kind == "schematic" && !kept_sheet.is_empty() { kept_sheet.clone() } else { picked.clone() };
                 let want = if base.is_empty() { base } else { format!("{base}{p}") };
-                (want, kind.to_string(), p, String::new())
+                (want, wk.to_string(), p, String::new())
             }
         };
     if force_retry {
@@ -517,17 +525,47 @@ pub fn reopen(st: &State, hub: &str, session: &Value) -> Option<ViewOut> {
     Some(o)
 }
 
-/// The project's boards as the Boards menu lists them (View.board.rows): two or more, the one on show marked, the project's own marked as the default. None for one board or none.
+/// The project's boards as the Boards menu lists them (View.board.rows): two or more, the one on show marked, the project's own marked as the default.
+/// A board the agent wrote in this thread is listed too, including one outside the project. None for one board or none.
 fn boards_menu(session: &Value, sel: &str, root: &str) -> Option<Value> {
-    let list: Vec<&str> = s(&session["info"], &format!("fab.boards:{sel}")).lines().filter(|l| !l.trim().is_empty()).collect();
-    if list.len() < 2 { return None }
+    let listed: Vec<&str> = s(&session["info"], &format!("fab.boards:{sel}")).lines().filter(|l| !l.trim().is_empty()).collect();
+    let outside = s(&session["drafts"], &format!("@view.outside:{sel}"));
+    let written = crate::files::kicad::follow::boards_of(sel);
     let own = s(&session["info"], &format!("fab.board:{sel}"));
+    let mut base_list: Vec<String> = listed.iter().map(|p| (*p).to_string()).collect();
+    if base_list.is_empty() && !written.is_empty() {
+        if !own.is_empty() {
+            base_list.push(own.to_string());
+        } else if !root.is_empty() {
+            let pcb = crate::files::kicad::project::read(root).pcb;
+            if !pcb.is_empty() {
+                let rel = std::path::Path::new(&pcb).strip_prefix(root).ok().map(|p| p.to_string_lossy().replace('\\', "/")).unwrap_or_else(|| std::path::Path::new(&pcb).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or(pcb));
+                if !rel.is_empty() { base_list.push(rel); }
+            }
+        }
+    }
+    let under = |abs: &str| base_list.iter().any(|rel| crate::files::kicad::follow::same_path(&format!("{root}/{rel}"), abs) || crate::files::kicad::follow::same_path(rel, abs));
+    let mut rows: Vec<Value> = base_list.iter().map(|p| json!({"label": p.strip_suffix(".kicad_pcb").unwrap_or(p), "value": p, "outside": false})).collect();
+    for abs in &written {
+        if under(abs) { continue }
+        let name = std::path::Path::new(abs).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| abs.clone());
+        let parent = std::path::Path::new(abs).parent().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let label = if parent.is_empty() { name } else { format!("{parent}/{name}") };
+        rows.push(json!({"label": label.trim_end_matches(".kicad_pcb"), "value": abs, "outside": true}));
+    }
+    if rows.len() < 2 { return None }
     let chosen = chosen_board(&session["drafts"], sel, root);
     let on_abs = s(&session["drafts"], &format!("@view.file:{sel}"));
-    let on = if !chosen.is_empty() { chosen } else if !on_abs.is_empty() && on_abs.ends_with(".kicad_pcb") { on_abs.strip_prefix(&format!("{root}/")).unwrap_or(on_abs).to_string() } else { own.to_string() };
+    let on = if !outside.is_empty() { outside.to_string() } else if !chosen.is_empty() { chosen } else if !on_abs.is_empty() && on_abs.ends_with(".kicad_pcb") { on_abs.strip_prefix(&format!("{root}/")).unwrap_or(on_abs).to_string() } else { own.to_string() };
     // nothing known of the board on show (the project's own not read yet): no row is lit and the picker says "Select board". It lit the first
     // board by name, which was not the board the page drew (Nov 16: "it shows a board other than the one picked there on top")
-    Some(Value::Array(list.iter().map(|p| json!({"label": p.strip_suffix(".kicad_pcb").unwrap_or(p), "value": p, "on": **p == *on, "default": !own.is_empty() && *p == own})).collect()))
+    Some(Value::Array(rows.into_iter().map(|mut r| {
+        let v = r["value"].as_str().unwrap_or("").to_string();
+        let hit = crate::files::kicad::follow::same_path(&v, &on) || v == on;
+        r["on"] = json!(hit);
+        r["default"] = json!(!own.is_empty() && v == own);
+        r
+    }).collect()))
 }
 /// `view-board <path from the root>`: another of the project's boards on the Board, Schematic, 3D or Split page (its schematic is the one beside it), kept as the
 /// thread's board (`@view.board`) for the other pages and the next opening; watched as the Files tab watches a file.
@@ -542,6 +580,10 @@ pub fn board_action_for(st: &State, hub: &str, session: &Value, client_id: Optio
     if !simple(st, session, sel) { return None }
     let kind = s(d, &format!("@view:{sel}"));
     if !matches!(kind, "board" | "schematic" | "3d" | "split") { return None }
+    // a board the agent wrote outside the project's list: the page shows that file
+    if crate::files::kicad::follow::is_written_board(rel) && !s(&session["info"], &format!("fab.boards:{sel}")).lines().any(|l| l == rel) {
+        return show_agent_board(st, hub, session, rel).map(LayoutOut::Ok);
+    }
     if !s(&session["info"], &format!("fab.boards:{sel}")).lines().any(|l| l == rel) { return None }
     let root = root_of(st, sel); if root.is_empty() { return None }
     let linked = sel.contains('~');
@@ -606,19 +648,38 @@ pub fn board_action_for(st: &State, hub: &str, session: &Value, client_id: Optio
         }
     }
     let file = board_file(kind, &root, rel); if file.is_empty() { return None }
-    let want = if kind == "split" { format!("split|{root}|{file}") } else { format!("{}{file}", key(kind, &root)) };
+    let wkind = if kind == "board" { board_watch_kind(d, false) } else { kind };
+    let want = if kind == "split" { format!("split|{root}|{file}") } else { format!("{}{file}", key(wkind, &root)) };
     let mut rid = session["rid"].as_u64().unwrap_or(0); let mut before = vec![]; let mut drafts = serde_json::Map::new();
     drafts.insert(format!("@view.board:{sel}"), json!(if own { "" } else { rel }));
+    drafts.insert(format!("@view.outside:{sel}"), json!(""));
     drafts.insert(format!("@view.file:{sel}"), json!(if kind == "split" { "" } else { file.as_str() })); drafts.insert(format!("@view.sheet:{sel}"), json!(""));
     for k in ["@pick", "@card", "@pick.rid"] { drafts.insert(k.into(), json!("")); }
     if want != s(d, "@view.at") {
         let tree = watch_tree(kind, &root, if own { "" } else { rel }, &file, sel.contains('~'));
         let p = if kind == "split" { format!("{{\"kind\":\"split\",\"root\":{},\"path\":\"\",\"tree\":{},\"board\":{}}}", jstr(&root), jstr(&tree), jstr(&file)) }
-            else { format!("{{\"kind\":{},\"root\":{},\"path\":{},\"tree\":{}}}", jstr(kind), jstr(&root), jstr(&file), jstr(&tree)) };
+            else { format!("{{\"kind\":{},\"root\":{},\"path\":{},\"tree\":{}}}", jstr(wkind), jstr(&root), jstr(&file), jstr(&tree)) };
         before.push(json!({"type": "send", "hub": hub, "text": format!("{{\"id\":{rid},\"m\":\"kicad.watch\",\"p\":{p}}}")}));
         rid += 1; drafts.insert("@view.at".into(), json!(want));
     }
     Some(LayoutOut::Ok(ViewOut { patch: json!({"rid": rid, "drafts": drafts}), before, boards_look: false }))
+}
+/// `follow-switch` and a Boards-menu pick of a file the agent wrote outside the project: the Board (or 3D/Split) page watches that file.
+pub fn show_agent_board(st: &State, hub: &str, session: &Value, path: &str) -> Option<ViewOut> {
+    let sel = s(session, "sel");
+    if !simple(st, session, sel) || !crate::files::kicad::follow::is_written_board(path) { return None }
+    let root = root_of(st, sel); if root.is_empty() { return None }
+    let cur = s(&session["drafts"], &format!("@view:{sel}"));
+    let kind = if matches!(cur, "3d" | "split") { cur } else { "board" };
+    let mut base = session.clone();
+    crate::session::patch::merge(&mut base, &json!({"drafts": {format!("@view.outside:{sel}"): path, format!("@view.layout:{sel}"): ""}}));
+    let mut o = legacy_view_inner(st, hub, &base, kind, 0, true)?;
+    if let Some(m) = o.patch["drafts"].as_object_mut() {
+        m.insert(format!("@view.outside:{sel}"), json!(path));
+        m.insert(format!("@view.layout:{sel}"), json!(""));
+    }
+    crate::files::kicad::follow::mark_shown(sel, path);
+    Some(o)
 }
 /// `view-boards`: the Boards menu opened, so the project's boards are read again (0.14's data-on-open "board-list"): a board added or renamed since shows at once.
 pub fn boards_look(st: &State, hub: &str, session: &Value) -> Option<Vec<Value>> {
@@ -719,6 +780,60 @@ pub fn layer_action(st: &State, session: &Value, action: &str, value: &str) -> O
     }
     for k in ["@pick", "@card", "@pick.rid"] { dr.insert(k.into(), json!("")); }
     Some(json!({"drafts": dr}))
+}
+
+/// `view-net-color`: toggle Cadence Allegro-style Net-Color / PDN view mode on the Board page (`@view.netcolor`, `"board-net"` vs `"board"`).
+/// Safe no-op on non-Board or Gerber pages so a stray hotkey press never refuses the view.
+pub fn net_color_action(st: &State, hub: &str, session: &Value) -> Option<ViewOut> {
+    let sel = s(session, "sel");
+    if !simple(st, session, sel) { return None }
+    let d = &session["drafts"];
+    let next_on = s(d, "@view.netcolor") != "1";
+    let next_val = if next_on { "1" } else { "" };
+    let root = root_of(st, sel);
+    if root.is_empty() { return Some(ViewOut { patch: json!({}), before: vec![], boards_look: false }); }
+
+    // Stored multi-tile layout: re-emit `kicad.watch.set` with updated board-net / board kind if any non-Gerber Board tile is present.
+    if let Some(cur_layout) = parse_stored_layout(d, sel) {
+        if cur_layout.tiles().len() >= 2 {
+            let has_board = cur_layout.tiles().iter().any(|t| t.kind == super::layout::PageKind::Board && t.overlay.is_none() && t.version.is_none());
+            if !has_board { return Some(ViewOut { patch: json!({}), before: vec![], boards_look: false }); }
+            let mut s2 = session.clone();
+            s2["drafts"]["@view.netcolor"] = json!(next_val);
+            let mut vo = commit_layout(st, hub, &s2, sel, &root, &cur_layout, false, 0);
+            if let Some(dm) = vo.patch["drafts"].as_object_mut() {
+                dm.insert("@view.netcolor".into(), json!(next_val));
+            } else {
+                vo.patch["drafts"] = json!({"@view.netcolor": next_val});
+            }
+            return Some(vo);
+        }
+    }
+
+    // Single-pane Board page (never Gerbers).
+    let kind = s(d, &format!("@view:{sel}"));
+    let gerbers = s(d, &format!("@view.gerbers:{sel}")) == "1";
+    if kind != "board" || gerbers {
+        return Some(ViewOut { patch: json!({}), before: vec![], boards_look: false });
+    }
+    let file = {
+        let f = s(d, &format!("@view.file:{sel}"));
+        if !f.is_empty() { f.to_string() } else { board_file("board", &root, &chosen_board(d, sel, &root)) }
+    };
+    let wkind = if next_on { "board-net" } else { "board" };
+    let want = format!("{}{file}", key(wkind, &root));
+    let mut rid = session["rid"].as_u64().unwrap_or(0);
+    let mut before = vec![];
+    let mut drafts = serde_json::Map::new();
+    drafts.insert("@view.netcolor".into(), json!(next_val));
+    if want != s(d, "@view.at") {
+        let on = if sel.contains('~') { format!(",\"on\":{}", jstr(sel.split('~').next().unwrap_or(""))) } else { String::new() };
+        let p = format!("{{\"kind\":{},\"root\":{},\"path\":{},\"tree\":\"\"{on}}}", jstr(wkind), jstr(&root), jstr(&file));
+        before.push(json!({"type": "send", "hub": hub, "text": format!("{{\"id\":{rid},\"m\":\"kicad.watch\",\"p\":{p}}}")}));
+        rid += 1;
+        drafts.insert("@view.at".into(), json!(want));
+    }
+    Some(ViewOut { patch: json!({"rid": rid, "drafts": drafts}), before, boards_look: false })
 }
 
 /// `view-sheet <file>`: the schematic page (or Split's schematic pane) shows another sheet of the design (its file, absolute; "" the root sheet), watched like
@@ -822,10 +937,13 @@ fn page(template: &Value, kind: &str, root: &str, drafts: &Value, sel: &str, sou
     let sheet = if kind == "schematic" && !sel.is_empty() { s(drafts, &format!("@view.sheet:{sel}")) } else { "" };
     // a file opened from the Files tab is the source's path ("" for the project's own)
     let file = if !sel.is_empty() && matches!(kind, "board" | "schematic" | "3d") { s(drafts, &format!("@view.file:{sel}")) } else { "" };
-    let k = format!("{}{}", key(kind, root), if file.is_empty() { sheet } else { file });
+    let is_gerbers = kind == "board" && !sel.is_empty() && s(drafts, &format!("@view.gerbers:{sel}")) == "1";
+    let net_color = kind == "board" && !is_gerbers && s(drafts, "@view.netcolor") == "1";
+    let k = format!("{}{}", key(if net_color { "board-net" } else { kind }, root), if file.is_empty() { sheet } else { file });
     let mut v = template.clone();
     let Some(o) = v.as_object_mut() else { return v };
     o.insert("open".into(), json!(kind)); o.insert("key".into(), json!(k));
+    if net_color { o.insert("netColor".into(), json!(true)); }
     // whether the project has fab output for a Gerbers tab (phones list the tab only then; the desktop's rail has it always)
     if matches!(kind, "board" | "schematic" | "3d") && !root.is_empty() { o.insert("hasGerbers".into(), json!(sources.gerbers)); }
     // the Board page drawing a Gerber set (kicad/gerber): the rail lights Gerbers, the layer list is the set's
@@ -867,8 +985,12 @@ fn page(template: &Value, kind: &str, root: &str, drafts: &Value, sel: &str, sou
         shown.has = (!sel.contains('~') && !root.is_empty()).then_some(!files.is_empty());
         o.insert("gerberFiles".into(), json!(files));
     }
-    // View.layers: a 3D view draws the board's layers on its faces
-    o.insert("layers".into(), json!(if kind == "3d" { if file.is_empty() { key("board", root) } else { String::new() } } else { k }));
+    // View.layers: a 3D view draws the board's layers on its faces (including an explicit or agent-written `.kicad_pcb`)
+    o.insert("layers".into(), json!(if kind == "3d" {
+        if file.is_empty() { key("board", root) }
+        else if file.to_ascii_lowercase().ends_with(".kicad_pcb") { format!("{}{file}", key("board", root)) }
+        else { String::new() }
+    } else { k }));
     // View.masks / View.lmode / View.lhead: what the person hid, the focus, and what the canvas draws from them
     let draws = matches!(kind, "board" | "schematic");
     let off: u32 = if draws { s(drafts, &format!("@view.off.{kind}")).parse().unwrap_or(0) } else { 0 };
@@ -1057,9 +1179,11 @@ pub fn files_action(st: &State, hub: &str, session: &Value, action: &str, value:
             (k.into(), fm::parent(value), abs.to_string_lossy().into_owned()) }
         }
     };
-    let n = match kind.as_str() { "board" => "0", "schematic" => "1", "3d" => "2", _ => "" };
+    let is_fab = kind == "board" && crate::files::kicad::gerber::is_fab_file(fm::last(value));
+    let net_board = kind == "board" && !is_fab && s(d, "@view.netcolor") == "1";
+    let n = match kind.as_str() { "board" if net_board => "5", "board" => "0", "schematic" => "1", "3d" => "2", _ => "" };
     let want = if n.is_empty() { String::new() } else { format!("{n}|{root}|{file}") };
-    let wkind = match kind.as_str() { "board" | "schematic" | "3d" => kind.as_str(), _ => "" };
+    let wkind = match kind.as_str() { "board" if net_board => "board-net", "board" | "schematic" | "3d" => kind.as_str(), _ => "" };
     let at = s(d, "@view.at");
     let mut rid = session["rid"].as_u64().unwrap_or(0); let mut before = vec![]; let mut drafts = serde_json::Map::new();
     // Clicking a CAD/3D file from the Files tab opens the SolidCraft/Mech pane on that part (not KiCad PCB 3D),
@@ -1121,10 +1245,16 @@ fn rail_sources_for(root: &str, selected: &str, kind: &str, file: &str, sheet: &
     } else { schematic_for_board(selected) };
     let sheet_path = if matches!(kind, "schematic"|"split") && !sheet.is_empty() { sheet }
         else if kind == "schematic" && !file.is_empty() { file } else { &root_sheet };
-    let doc = |path| {
-        let rel = viewer_identity::relative(root,path).unwrap_or_default();
-        let exists = !rel.is_empty() && Path::new(root).join(&rel).is_file();
-        (rel, exists)
+    let doc = |path: &str| {
+        let rel = viewer_identity::relative(root, path).unwrap_or_default();
+        if !rel.is_empty() {
+            let exists = Path::new(root).join(&rel).is_file();
+            (rel, exists)
+        } else if !path.is_empty() && Path::new(path).is_absolute() && Path::new(path).is_file() {
+            (path.to_string(), true)
+        } else {
+            (String::new(), false)
+        }
     };
     let (pcb, board) = doc(board_path);
     let (sch, schematic) = doc(sheet_path);
@@ -1171,7 +1301,15 @@ pub fn viewer_json(st: &State, template: &Value, session: &Value) -> Option<Valu
     let mut shown = ShownGerbers::default();
     let mut v = viewer_page(st, template, session, &root, || &*sources, &mut shown)?;
     // Follow agent: the thread's setting and the last edit's focus (the phones read the same; kicad/follow.rs)
-    if !sel.is_empty() && !sel.contains('~') && v["open"].as_str().is_some_and(|o| matches!(o, "board" | "schematic" | "split")) {
+    if !sel.is_empty() && !sel.contains('~') && v["open"].as_str().is_some_and(|o| matches!(o, "board" | "schematic" | "3d" | "split")) {
+        if matches!(v["open"].as_str(), Some("board") | Some("3d") | Some("split")) {
+            let outside = draft("@view.outside");
+            let file = draft("@view.file");
+            let shown = if !outside.is_empty() && outside.to_ascii_lowercase().ends_with(".kicad_pcb") { outside.to_string() }
+                else if file.to_ascii_lowercase().ends_with(".kicad_pcb") { file.to_string() }
+                else if local { sources.pcb.clone() } else { String::new() };
+            if !shown.is_empty() { crate::files::kicad::follow::mark_shown(sel, &shown); }
+        }
         if let Some(o) = v.as_object_mut() { o.insert("follow".into(), crate::files::kicad::follow::picture(sel)); }
     }
     if local {
@@ -1408,6 +1546,20 @@ fn header_identity(st: &State, session: &Value, viewer: &Value, root: &str, rail
     if page == "browser" {
         for (value,field) in [("browserTitle","title"),("browserUrl","url")] {
             if !s(&context,value).is_empty() { id[field] = context[value].clone(); }
+        }
+    }
+    if matches!(page, "board" | "schematic" | "3d" | "split") {
+        let outside = draft("@view.outside");
+        if !outside.is_empty() && crate::files::kicad::follow::is_written_board(outside) {
+            let shown = if page == "schematic" { crate::files::kicad::follow::sibling_schematic(outside).unwrap_or_default() } else { outside.to_string() };
+            if !shown.is_empty() {
+                let p = std::path::Path::new(&shown);
+                let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| shown.clone());
+                let parent = p.parent().and_then(|d| d.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                let rel = if parent.is_empty() { name } else { format!("{parent}/{name}") };
+                id["source"] = json!({"rel": rel});
+                if let Some(m) = id.as_object_mut() { m.remove("missing"); }
+            }
         }
     }
     id
@@ -1932,7 +2084,8 @@ fn commit_layout_force(st: &State, hub: &str, session: &Value, sel: &str, root: 
     // `kicad.watch`.
     if multi && !geometry_only && !root.is_empty() {
         vo.before.retain(|c| !c["text"].as_str().is_some_and(|x| x.contains("\"m\":\"kicad.watch\"")));
-        let sources = watch_sources(next, root, linked, force);
+        let net_color = s(&session["drafts"], "@view.netcolor") == "1";
+        let sources = watch_sources_net(next, root, linked, force, net_color);
         let mut rid = vo.patch["rid"].as_u64().unwrap_or_else(|| session["rid"].as_u64().unwrap_or(0));
         let mut p = json!({"root": root, "sources": sources});
         if linked { p["on"] = json!(sel.split('~').next().unwrap_or("")); }
@@ -1971,7 +2124,7 @@ fn limits_ok(l: &super::layout::Layout, root: &str, linked: bool) -> Result<(), 
     if l.tiles().len() >= 2 && !root.is_empty() {
         let mut keys = std::collections::BTreeSet::new();
         for e in watch_sources(l, root, linked, false) {
-            let kind = match e["kind"].as_str() { Some("board") => 0, Some("schematic") => 1, _ => 2 };
+            let kind = match e["kind"].as_str() { Some("board") => 0, Some("board-net") => 5, Some("schematic") => 1, _ => 2 };
             for k in crate::files::kicad::watch::Plots::keys_for(kind, root, e["path"].as_str().unwrap_or("")) { keys.insert(k); }
         }
         if keys.len() > crate::files::kicad::watch::MAX_WATCH_SOURCES { return Err(super::layout::Refusal::TooManySources) }
@@ -2118,6 +2271,9 @@ pub(crate) fn owning_top(root: &str, rel: &str) -> String {
 /// its opaque tile id; a source several tiles draw is listed for each of them (the hub subscribes it once and answers each tile with the keys it draws from).
 /// `force` marks the focused tile's sources: a Retry re-reads those only. A default source's path is "" and a named one's the file, as one `kicad.watch` carries it.
 pub(crate) fn watch_sources(l: &super::layout::Layout, root: &str, linked: bool, force: bool) -> Vec<Value> {
+    watch_sources_net(l, root, linked, force, false)
+}
+fn watch_sources_net(l: &super::layout::Layout, root: &str, linked: bool, force: bool, net_color: bool) -> Vec<Value> {
     let (pcb, sch) = if linked { (String::new(), String::new()) } else { let f = crate::files::kicad::project::read(root); (f.pcb, f.sch) };
     let ctx = super::layout::WatchContext { root: root.to_string(), default_pcb: pcb, default_sch: sch };
     let resolver = project_version_resolver(root);
@@ -2126,8 +2282,9 @@ pub(crate) fn watch_sources(l: &super::layout::Layout, root: &str, linked: bool,
         let Ok(single) = super::layout::Layout::single(t.clone()) else { continue };
         let Ok(specs) = super::layout::plan_watches(&single, &ctx, &resolver) else { continue };
         let focused = force && l.focus.as_deref() == Some(t.id.as_str());
+        let tile_net = net_color && t.kind == super::layout::PageKind::Board && t.overlay.is_none() && t.version.is_none();
         for sp in specs {
-            let kind = match sp.kind { 0 => "board", 1 => "schematic", 2 => "3d", _ => continue };
+            let kind = match sp.kind { 0 if tile_net => "board-net", 0 => "board", 1 => "schematic", 2 => "3d", _ => continue };
             let mut e = json!({"tile": t.id, "kind": kind, "path": sp.path});
             if focused { e["force"] = json!(true); }
             // a schematic tile's sheet menu is read from the hierarchy its sheet belongs to: the owning top-level schematic rides with the source ("" the project's own)
@@ -2428,12 +2585,14 @@ fn commit_layout_core(
         }
         PageKind::Board => {
             let wp = if ft.explicit { abs(&ft.source) } else { String::new() };
+            let bk = board_watch_kind(d, false);
+            let kp = if bk == "board-net" { "5" } else { "0" };
             drafts.insert(format!("@view:{sel}"), json!("board"));
             drafts.insert(format!("@view.gerbers:{sel}"), json!(""));
             drafts.insert(format!("@view.file:{sel}"), json!(wp));
             drafts.insert(format!("@view.sheet:{sel}"), json!(""));
-            let w = if root.is_empty() { String::new() } else { format!("0|{root}|{wp}") };
-            (w.clone(), if w.is_empty() { "" } else { "board" }, wp)
+            let w = if root.is_empty() { String::new() } else { format!("{kp}|{root}|{wp}") };
+            (w.clone(), if w.is_empty() { "" } else { bk }, wp)
         }
         PageKind::Solid3d => {
             let wp = if ft.explicit { abs(&ft.source) } else { String::new() };
@@ -2665,6 +2824,9 @@ fn build_tiles_picture(
                 o.insert("gerbersVsBoard".into(), json!(is_gvb));
             } else if tile.kind == PageKind::Board {
                 o.insert("gerbers".into(), json!(false));
+                if s(drafts, "@view.netcolor") == "1" {
+                    o.insert("netColor".into(), json!(true));
+                }
             }
         }
         if tile.kind == PageKind::Mech {
@@ -2711,7 +2873,18 @@ fn build_tiles_picture(
                 }
             }
         }
-        o.insert("identity".into(), tile_identity(tile, root, viewer, sources, shown, source_missing));
+        let mut tid = tile_identity(tile, root, viewer, sources, shown, source_missing);
+        if is_focused && !is_versioned && matches!(tile.kind, PageKind::Board | PageKind::Solid3d) {
+            if let Some(abs) = plot_key.splitn(3, '|').nth(2).filter(|p| !p.is_empty() && crate::files::kicad::follow::is_written_board(p)) {
+                let p = std::path::Path::new(abs);
+                let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| abs.to_string());
+                let parent = p.parent().and_then(|d| d.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                let rel = if parent.is_empty() { name } else { format!("{parent}/{name}") };
+                tid["source"] = json!({"rel": rel});
+                if let Some(m) = tid.as_object_mut() { m.remove("missing"); }
+            }
+        }
+        o.insert("identity".into(), tid);
         map.insert(tile.id.clone(), Value::Object(o));
     }
     Value::Object(map)
@@ -2792,7 +2965,8 @@ pub fn selection_set(st: &State, hub: &str, session: &Value) -> Option<(Value, u
     } else { root_of(st, sel) };
     if root.is_empty() { return None }
     let rid = session["rid"].as_u64().unwrap_or(0);
-    let mut p = json!({"root": root, "sources": watch_sources(&l, &root, linked, false)});
+    let net_color = s(&session["drafts"], "@view.netcolor") == "1";
+    let mut p = json!({"root": root, "sources": watch_sources_net(&l, &root, linked, false, net_color)});
     if linked { p["on"] = json!(sel.split('~').next().unwrap_or("")); }
     Some((json!({"type": "send", "hub": hub, "text": json!({"id": rid, "m": "kicad.watch.set", "p": p}).to_string()}), rid + 1))
 }
@@ -3227,7 +3401,11 @@ pub fn viewer_show_action(
         let sch_path = l.ends_with(".kicad_sch") || l.ends_with(".schdoc");
         let abs = if path.is_empty() { String::new() } else { trim_end(&abs_of(&root, path)) };
         let mut base = session.clone();
+        // a board the agent wrote outside this project: the page watches that file, not the project's own
+        let outside_abs = if pcb_path && crate::files::kicad::follow::is_written_board(&abs) && !crate::files::kicad::allowed(&[root.clone()], &root, &abs) { abs.clone() } else { String::new() };
+        if !outside_abs.is_empty() { crate::session::patch::merge(&mut base, &json!({"drafts": {format!("@view.outside:{sel}"): &outside_abs}})); }
         let mut extra = serde_json::Map::new();
+        if !outside_abs.is_empty() { extra.insert(format!("@view.outside:{sel}"), json!(outside_abs)); }
         let mut owned = false; // (a linked thread: the schematic is the one its owning board shows)
         match nk.as_str() {
             "board" | "3d" | "split" if pcb_path && !rel.is_empty() => {
@@ -3858,7 +4036,7 @@ mod tests {
         // a CAD/3D file opens in the Mech/SolidCraft viewer on that part, and watches it as "3d"
         let o = run(&s1, "fm-open", "m.step").unwrap(); let mut sm = s1.clone(); crate::session::patch::merge(&mut sm, &o.patch);
         let pm = sent(&o.before[0]); assert_eq!((pm["kind"].as_str(), pm["path"].as_str()), (Some("3d"), Some(join("m.step").as_str())), "{pm}");
-        let vm = viewer_json(&st, &template, &sm).unwrap(); assert_eq!(vm["open"], "mech"); assert_eq!(vm["mech"]["rel"], "m.step"); assert_eq!(vm["key"], format!("2|{root}|{}", join("m.step")));
+        let vm = viewer_json(&st, &template, &sm).unwrap(); assert_eq!(vm["open"], "mech"); assert_eq!(vm["mech"]["rel"], "m.step"); assert_eq!(vm["key"], format!("2|{root}|{root}/m.step"), "the key spells the part with / on every platform (viewer.rs abs_of)");
         // an image, a PDF and a note open as a file page of the Files tab; the watch is stopped
         for (n, k) in [("pic.png", "image"), ("doc.pdf", "pdf"), ("notes.md", "text")] {
             let o = run(&s2, "fm-open", n).unwrap(); let mut s3 = s2.clone(); crate::session::patch::merge(&mut s3, &o.patch);
@@ -4449,5 +4627,100 @@ mod tests {
         assert_eq!(sent(&o.before[0])["tree"].as_str(), Some(front_sch.as_str()));
 
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn outside_written_board_appears_in_dropdown_banner_and_switches() {
+        let root = std::env::temp_dir().join(format!("bp-outside-board-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let proj_dir = root.join("proj_a");
+        let sib_dir = root.join("sibling_b");
+        std::fs::create_dir_all(&proj_dir).unwrap();
+        std::fs::create_dir_all(&sib_dir).unwrap();
+        let board_a = proj_dir.join("a.kicad_pcb");
+        let board_b = sib_dir.join("b.kicad_pcb");
+        let sch_b = sib_dir.join("b.kicad_sch");
+        std::fs::write(&board_a, "(kicad_pcb)").unwrap();
+        std::fs::write(&board_b, "(kicad_pcb)").unwrap();
+        std::fs::write(&sch_b, "(kicad_sch)").unwrap();
+        let th = "th-outside-board-test";
+        let mut st = State::new();
+        assert!(st.apply(&json!({"$":"ProjectCreated","id":"p1","title":"proj_a","root":proj_dir.to_string_lossy(),"at":1})));
+        assert!(st.apply(&json!({"$":"ThreadCreated","id":th,"project":"p1","title":"t","at":2})));
+
+        let mut sn = sess(th, json!({}));
+        let o = view_action(&st, "h", &sn, "board").unwrap();
+        crate::session::patch::merge(&mut sn, &o.patch);
+        let v0 = viewer_json(&st, &json!({}), &sn).unwrap();
+        assert_eq!(v0["follow"]["banner"], "");
+
+        // Agent edits sibling board outside the project root via shell
+        let cmd = format!(r#"cd "{}" && python edit.py b.kicad_pcb"#, sib_dir.display());
+        let noted = crate::files::kicad::follow::notice_tool(th, &cmd, &proj_dir.to_string_lossy());
+        assert_eq!(noted.len(), 1);
+        let b_str = board_b.to_string_lossy().into_owned();
+        assert!(crate::files::kicad::follow::same_path(&noted[0].path, &b_str));
+
+        // Banner names sibling board; dropdown lists it
+        let v1 = viewer_json(&st, &json!({}), &sn).unwrap();
+        assert!(crate::files::kicad::follow::same_path(v1["follow"]["banner"].as_str().unwrap_or(""), &b_str));
+        let menu = boards_menu(&sn, th, &proj_dir.to_string_lossy()).expect("dropdown with outside board");
+        assert!(menu.as_array().unwrap().iter().any(|r| crate::files::kicad::follow::same_path(r["value"].as_str().unwrap_or(""), &b_str)), "dropdown has sibling board: {menu:?}");
+
+        // Switching opens sibling board and clears banner
+        let sw = show_agent_board(&st, "h", &sn, &b_str).expect("switch to sibling board");
+        crate::session::patch::merge(&mut sn, &sw.patch);
+        assert!(crate::files::kicad::follow::same_path(sn["drafts"][format!("@view.outside:{th}")].as_str().unwrap_or(""), &b_str));
+        let v2 = viewer_json(&st, &json!({}), &sn).unwrap();
+        assert_eq!(v2["follow"]["banner"], "", "banner clears once switched");
+        assert_eq!(v2["identity"]["source"]["rel"], "sibling_b/b.kicad_pcb", "header names outside board: {v2}");
+        // Switching to 3D keeps the outside board and populates layers for 3D board rendering
+        let d3 = view_action(&st, "h", &sn, "3d").unwrap();
+        crate::session::patch::merge(&mut sn, &d3.patch);
+        let v3 = viewer_json(&st, &json!({}), &sn).unwrap();
+        assert_eq!(v3["open"], "3d");
+        assert!(v3["key"].as_str().unwrap_or("").contains("b.kicad_pcb"), "3d key watches outside board: {v3}");
+        assert!(v3["layers"].as_str().unwrap_or("").contains("b.kicad_pcb"), "3d layers watches outside board: {v3}");
+        // Switching to Schematic keeps the outside board's sibling schematic and watches it live
+        let sch = view_action(&st, "h", &sn, "schematic").unwrap();
+        crate::session::patch::merge(&mut sn, &sch.patch);
+        let v4 = viewer_json(&st, &json!({}), &sn).unwrap();
+        assert_eq!(v4["open"], "schematic");
+        assert!(v4["key"].as_str().unwrap_or("").contains("b.kicad_sch"), "schematic key watches sibling schematic: {v4}");
+        assert_eq!(v4["identity"]["source"]["rel"], "sibling_b/b.kicad_sch", "header names sibling schematic: {v4}");
+        assert!(crate::files::kicad::follow::is_written_sibling(&sch_b.to_string_lossy()));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn net_color_action_toggles_board_net_watch_and_preserves_default_schema() {
+        let mut st = State::new();
+        st.lean = true;
+        st.apply(&json!({"$":"ProjectCreated","id":"p1","title":"P","root":"/tmp/proj","at":1}));
+        st.apply(&json!({"$":"ThreadCreated","id":"t1","project":"p1","title":"T","at":2}));
+        let mut sess = json!({"sel":"t1","rid":10,"drafts":{"@view:t1":"board","@view.at":"0|/tmp/proj|"},"info":{}});
+        let sent = |c: &Value| serde_json::from_str::<Value>(c["text"].as_str().unwrap()).unwrap()["p"].clone();
+
+        // Off by default: viewer_json omits netColor and uses 0| key
+        let tmpl = json!({"open":"","key":"","layers":"","choices":[]});
+        let v0 = viewer_json(&st, &tmpl, &sess).unwrap();
+        assert_eq!(v0["key"], "0|/tmp/proj|");
+        assert!(v0.get("netColor").is_none());
+
+        // Toggle ON -> watches kind "board-net", sets @view.netcolor="1", key becomes "5|/tmp/proj|", netColor=true
+        let o1 = net_color_action(&st, "h", &sess).unwrap();
+        assert_eq!(sent(&o1.before[0])["kind"], "board-net");
+        crate::session::patch::merge(&mut sess, &o1.patch);
+        let v1 = viewer_json(&st, &tmpl, &sess).unwrap();
+        assert_eq!(v1["key"], "5|/tmp/proj|");
+        assert_eq!(v1["netColor"], true);
+
+        // Toggle OFF -> watches kind "board", clears @view.netcolor, key returns to "0|/tmp/proj|", netColor omitted
+        let o2 = net_color_action(&st, "h", &sess).unwrap();
+        assert_eq!(sent(&o2.before[0])["kind"], "board");
+        crate::session::patch::merge(&mut sess, &o2.patch);
+        let v2 = viewer_json(&st, &tmpl, &sess).unwrap();
+        assert_eq!(v2["key"], "0|/tmp/proj|");
+        assert!(v2.get("netColor").is_none());
     }
 }

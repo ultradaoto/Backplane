@@ -190,7 +190,7 @@ impl Agents {
         use crate::files::kicad::kedit;
         // `file`: the KiCad that has the project could not open the document, so this edit goes to the file through the headless KiCad
         // beside it (`started`: this edit started that KiCad, retired after)
-        struct Via<'a> { ag: &'a Arc<Agents>, thread: &'a str, path: &'a str, person: std::sync::Mutex<Value>, caps: Vec<String>, file: std::sync::atomic::AtomicBool, started: std::sync::atomic::AtomicBool }
+        struct Via<'a> { ag: &'a Arc<Agents>, thread: &'a str, path: &'a str, person: std::sync::Mutex<Value>, caps: Vec<String>, file: std::sync::atomic::AtomicBool, started: std::sync::atomic::AtomicBool, autorouter: String }
         impl kedit::Call for Via<'_> {
             fn call<'b>(&'b self, ty: &'b str, msg: Value) -> kedit::Fut<'b> { Box::pin(async move {
                 use std::sync::atomic::Ordering::SeqCst;
@@ -213,12 +213,13 @@ impl Agents {
                 Ok(m)
             }) }
             fn caps(&self) -> Vec<String> { self.caps.clone() }
+            fn autorouter(&self) -> &str { &self.autorouter }
             fn served(&self) -> Option<&'static str> { crate::files::kicad::ipc::SERVED.try_with(|s| s.borrow().last()).ok().flatten() }
             fn sheet_texts(&self) -> Option<Vec<String>> {
                 if !self.path.ends_with(".kicad_sch") { return None }
                 fn walk(d: &std::path::Path, depth: u32, out: &mut Vec<String>) {
                     for e in std::fs::read_dir(d).into_iter().flatten().flatten() { let p = e.path();
-                        if p.is_dir() { if depth < 3 && !p.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.') || n.to_string_lossy().ends_with("-backups")) { walk(&p, depth + 1, out) } }
+                        if p.is_dir() { if depth < 3 && !p.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.') || n.to_string_lossy().ends_with("-backups")) && !crate::plat::tcc_skip_walk(&p) { walk(&p, depth + 1, out) } }
                         else if p.extension().is_some_and(|x| x == "kicad_sch") { if let Ok(t) = std::fs::read_to_string(&p) { out.push(t) } } }
                 }
                 let mut out = vec![]; walk(std::path::Path::new(&kc::route(self.path)).parent()?, 0, &mut out); Some(out)
@@ -234,6 +235,24 @@ impl Agents {
             fn exists(&self, path: &str) -> Option<bool> { Some(std::path::Path::new(&kc::route(path)).symlink_metadata().is_ok()) }
             fn routed(&self, path: &str) -> String { kc::route(path) }
             fn make_dir(&self, dir: &str) { let _ = std::fs::create_dir_all(kc::route(dir)); }
+            fn on_trace_commit<'b>(&'b self, net: &'b str, row: &'b Value) -> kedit::Fut<'b> {
+                Box::pin(async move {
+                    let cwd = self.ag.world().await.cwd(self.thread);
+                    let home = self.ag.hub.cfg.home.to_string_lossy().into_owned();
+                    super::hist::step(self.ag.hub.clone(), self.thread.to_string(), cwd, format!("tscircuit:{net}"), home, "").await;
+                    if crate::files::kicad::follow::following(self.thread) {
+                        let synth = json!({"saved": self.path, "results": [{"routed": [row]}]});
+                        if crate::files::kicad::follow::record(self.thread, self.path, "", &synth).is_some() {
+                            if crate::files::kicad::follow::in_pane(self.thread, self.path) {
+                                let _ = tokio::time::timeout(std::time::Duration::from_secs(5), crate::files::kicad::follow::pane(&self.ag.hub, self.thread, self.path)).await;
+                            }
+                            self.ag.hub.bump_views();
+                        }
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+                    Ok(Value::Null)
+                })
+            }
         }
         let path = a["path"].as_str().unwrap_or("");
         if !crate::plat::fs::is_abs(path) { return fail("path must be the absolute path of the board (.kicad_pcb) or schematic (.kicad_sch) to edit") }
@@ -263,7 +282,8 @@ impl Agents {
             if a["show"].as_bool().unwrap_or(true) && self.viewer_show(thread, path, "", false, false).await.0 { v["shown"] = json!(true) }
             return (true, v)
         }
-        let via = Via { ag: self, thread, path, person: std::sync::Mutex::new(Value::Null), caps: crate::files::kicad::ipc::runtime(&self.hub).await.caps, file: false.into(), started: false.into() };
+        let autorouter = self.hub.setting("kicad.autorouter").await.unwrap_or_else(|| "builtin".into());
+        let via = Via { ag: self, thread, path, person: std::sync::Mutex::new(Value::Null), caps: crate::files::kicad::ipc::runtime(&self.hub).await.caps, file: false.into(), started: false.into(), autorouter };
         let spill_dir = std::path::PathBuf::from(&self.hub.cfg.home).join("cache").join("kicad-edit");
         // which KiCad served this call's requests, counted as they are sent (ipc::SERVED, this call's own)
         use crate::files::kicad::ipc::{Served, SERVED};
@@ -293,6 +313,9 @@ impl Agents {
                 if followed && in_pane {
                     let _ = tokio::time::timeout(std::time::Duration::from_secs(5), crate::files::kicad::follow::pane(&self.hub, thread, path)).await;
                     self.hub.bump_views();
+                }
+                if v["saved"].as_str() == Some(path) && path.to_ascii_lowercase().ends_with(".kicad_pcb") {
+                    crate::files::kicad::follow::note_board(thread, path);
                 }
                 if crate::files::kicad::follow::tool_shows(v["saved"].as_str() == Some(path), in_pane, followed || a["show"].as_bool().unwrap_or(true)) { if self.viewer_show(thread, path, "", false, false).await.0 { v["shown"] = json!(true) } }
                 kedit::cap_response(&mut v, kedit::RESPONSE_MAX_CHARS, Some(&spill_dir));
