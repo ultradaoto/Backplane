@@ -109,11 +109,11 @@ fn one(evs: &[Value]) -> State { let mut v = vec![pc("p1", "Proj", "/nowhere/pro
     let menu = |r: &Value| r["menu"].as_array().unwrap().iter().map(|m| (m["id"].as_str().unwrap().to_string(), m["action"].as_str().unwrap().to_string(), m["value"].as_str().unwrap().to_string())).collect::<Vec<_>>();
     assert_eq!(menu(&u[0]), [("unpin".into(), "row-unpin".into(), "h|t3".into()), ("settle".into(), "row-settle".into(), "h|t3".into())], "no Archive: it is Settle");
     assert_eq!(menu(&running[0])[0].0, "pin"); assert_eq!(u[0]["menu"][0]["label"], "Unpin"); assert_eq!(running[0]["menu"][0]["label"], "Pin");
-    // no fold: a project's rows are few and fixed (two pins, one other), so no chevron; an old fold setting changes nothing
+    // its few fixed rows (two pins, one other) fold away under its chevron as every list of the sidebar does (2026-12-03)
     { let s = one(&evs); let key = merged_projects(&s, &[], &|_| false, &|_| String::new(), "desk", &[])[0].key.clone();
       let mut f = evs.clone(); f.push(json!({"$":"SettingSet","key":format!("sidebar.fold.{key}"),"value":"1","at":NOW-1}));
       let s = one(&f); let rows = merged_projects(&s, &[], &|_| false, &|_| String::new(), "desk", &[]); let v = build(&s, &rows, &Value::Null, &ctx(&HashSet::new()));
-      let p = &sec(&v, "active")["rows"][0]; assert_eq!((p["fold"].as_str(), p["folded"].as_bool(), p["under"].as_u64()), (Some(""), Some(false), Some(0))); assert_eq!(names(&p["threads"]), ["T t3", "T t1"]); }
+      let p = &sec(&v, "active")["rows"][0]; assert_eq!((p["fold"].as_str(), p["folded"].as_bool(), p["under"].as_u64()), (Some("project-fold"), Some(true), Some(2))); assert!(names(&p["threads"]).is_empty(), "folded: nothing under it"); }
     // ten more running threads, all newer: still the two pins alone (what runs is in Running)
     for i in 0..10 { let id = format!("r{i}"); evs.push(tc(&id, "p1", NOW - 9)); evs.push(turn(&id, "running", NOW - 5)); }
     let u = under(&one(&evs)); assert_eq!(names(&u), ["T t3", "T t1"]);
@@ -150,7 +150,8 @@ fn world() -> State {
     let mut s = world(); s.apply(&set(GROUPS, "", NOW)); let rows = merged_projects(&s, &[], &|_| false, &|_| String::new(), "desk", &[]);
     assert!(!groups_on(&s) && groups_on(&world()));
     let v = build(&s, &rows, &Value::Null, &ctx(&HashSet::new()));
-    assert_eq!(ids(&v), ["needs", "active", "quiet"], "no group section");
+    assert_eq!(ids(&v), ["needs", "recent", "active", "quiet"], "no group section and no Idle in Focus");
+    assert_eq!((v[0]["tab"].as_str(), v[2]["tab"].as_str()), (Some("focus"), Some("projects")));
     assert_eq!(titles(sec(&v, "active")), ["Alive", "Failing", "Grouped", "Recent"], "the grouped one is in the list, by name like the rest");
     assert!(groups_due(&s, &rows).is_empty(), "nothing asks Haiku for a name");
     let g = sec(&v, "active")["rows"].as_array().unwrap().iter().find(|r| r["title"] == "Grouped").unwrap().clone(); assert_eq!(g["group"], "");
@@ -161,7 +162,7 @@ fn world() -> State {
     for (k, val) in new_group_sets(&key, "Clients").unwrap() { s.apply(&set(&k, &val, NOW)); }
     let rows = merged_projects(&s, &[], &|_| false, &|_| String::new(), "desk", &[]);
     let open: HashSet<String> = ["sec:group:custom:clients".to_string()].into(); let v = build(&s, &rows, &Value::Null, &ctx(&open));
-    assert_eq!(ids(&v), ["needs", "active", "group:custom:clients", "quiet"]); assert_eq!(titles(sec(&v, "group:custom:clients")), ["Grouped"]);
+    assert_eq!(ids(&v), ["needs", "recent", "active", "group:custom:clients", "quiet"]); assert_eq!(titles(sec(&v, "group:custom:clients")), ["Grouped"]);
     let g = sec(&v, "group:custom:clients")["rows"][0].clone(); assert_eq!(sub(&g), ["No group", "New group\u{2026}"]);
     let back = g["menu"].as_array().unwrap().iter().find(|i| i["id"] == "move").unwrap()["sub"][0]["value"].as_str().unwrap().to_string();
     assert_eq!(act(&s, &rows, "group-move", &back, &json!({}), NOW).unwrap().sets, vec![(format!("sidebar.group.of.{key}"), String::new())]);
@@ -170,7 +171,7 @@ fn world() -> State {
     let s = world(); let rows = merged_projects(&s, &[], &|_| false, &|_| String::new(), "desk", &[]);
     let bub = json!({"id":"h|bub","name":"Bub","uber":true});
     let open = HashSet::new(); let v = build(&s, &rows, &bub, &ctx(&open));
-    assert_eq!(ids(&v), ["bub", "needs", "active", "group:folder:/w/acme", "quiet"]);
+    assert_eq!(ids(&v), ["bub", "needs", "recent", "active", "group:folder:/w/acme", "quiet"]);
     // Needs you: the approval, then the failure (twenty days old, never looked at)
     assert_eq!(titles(sec(&v, "needs")), ["T ta", "T tf"]);
     assert_eq!(sec(&v, "needs")["rows"][0]["want"], "approval"); assert_eq!(sec(&v, "needs")["rows"][1]["want"], "failed");
@@ -197,7 +198,38 @@ fn world() -> State {
 }
 #[test] fn needs_you_is_gone_when_empty_and_bub_only_when_there_is_one() {
     let s = one(&[turn("t1", "completed", NOW - 50)]); let rows = merged_projects(&s, &[], &|_| false, &|_| String::new(), "desk", &[]);
-    assert_eq!(ids(&build(&s, &rows, &Value::Null, &ctx(&HashSet::new()))), ["active"]);
+    let v = build(&s, &rows, &Value::Null, &ctx(&HashSet::new()));
+    // nothing waits, so no Needs you; the turn that completed a minute ago is counted in Recently finished (folded by default)
+    assert_eq!(ids(&v), ["recent", "active"]);
+    assert_eq!((sec(&v, "recent")["fold"].as_bool(), sec(&v, "recent")["open"].as_bool(), sec(&v, "recent")["count"].as_u64(), sec(&v, "recent")["rows"].as_array().unwrap().len()), (Some(true), Some(false), Some(1), 0));
+    let opened: HashSet<String> = ["sec:recent".to_string()].into();
+    let vo = build(&s, &rows, &Value::Null, &ctx(&opened));
+    let r = &sec(&vo, "recent")["rows"][0];
+    assert_eq!((r["word"].as_str(), r["label"].as_str()), (Some("done"), Some("Done")));
+    for k in ["refs", "checks", "model", "tip", "glyph"] { assert!(!r[k].is_null(), "{k}: a finished row carries its checks, its model, what it did as its tip and its glyph"); }
+    // two lines, no wall of text: no third line of summary, no next step, no commit hashes or pull requests, no circle-check glyph or checks text
+    assert!(r["detail"].is_null() && r["next"].is_null() && r["refs"].as_array().unwrap().is_empty());
+    assert_eq!((r["glyph"].as_str(), r["checks"].as_str(), r["projectId"].as_str()), (Some(""), Some(""), Some("p1")));
+    assert!(!r["icon"].is_null() && !r["css"].is_null(), "Focus row carries project badge fields");
+    // two days on it has left the list (it stays on its project's page)
+    let open = HashSet::new(); let mut c = ctx(&open); c.now = NOW + 50 + crate::present::home::RECENT + 1;
+    assert!(sec(&build(&s, &rows, &Value::Null, &c), "recent").is_null());
+}
+
+#[test] fn recently_finished_excludes_swarm_members_and_toggles_cleanly() {
+    let mut s = one(&[turn("t1", "completed", NOW - 50)]);
+    for (id, name) in [("w1", "fable-a"), ("w2", "neon-b"), ("w3", "fable-c")] {
+        s.apply(&tc(id, "p1", NOW - 40));
+        s.apply(&turn(id, "completed", NOW - 30));
+        s.threads.get_mut(id).unwrap().title = format!("{name} · Big Swarm");
+        s.swarm_of.insert(id.into(), "r1".into());
+    }
+    let rows = merged_projects(&s, &[], &|_| false, &|_| String::new(), "desk", &[]);
+    let opened: HashSet<String> = ["sec:recent".to_string()].into();
+    let v = build(&s, &rows, &Value::Null, &ctx(&opened));
+    assert_eq!(titles(sec(&v, "recent")), ["T t1"], "swarm members (live or ended) stay rolled up under their swarm room, never flooding Recently finished");
+    assert!(act(&s, &rows, "side-section", "sec:recent", &json!({}), NOW).unwrap().open_toggle.as_deref() == Some("sec:recent"));
+    assert!(act(&s, &rows, "side-section", "sec:agenda", &json!({}), NOW).unwrap().open_toggle.as_deref() == Some("sec:agenda"));
 }
 #[test] fn a_pinned_project_leads_and_the_pin_toggles() {
     let s = world(); let rows = merged_projects(&s, &[], &|_| false, &|_| String::new(), "desk", &[]);
@@ -205,7 +237,7 @@ fn world() -> State {
     let a = act(&s, &rows, "project-pin", &key, &json!({}), NOW).unwrap(); assert_eq!(a.sets, vec![(format!("sidebar.pin.{key}"), NOW.to_string())]);
     let mut s2 = world(); s2.apply(&set(&format!("sidebar.pin.{key}"), &NOW.to_string(), NOW)); let rows2 = merged_projects(&s2, &[], &|_| false, &|_| String::new(), "desk", &[]);
     let v = build(&s2, &rows2, &Value::Null, &ctx(&HashSet::new()));
-    assert_eq!(ids(&v)[1], "pinned"); assert_eq!(titles(sec(&v, "pinned")), ["Quiet one"]); assert!(sec(&v, "quiet").is_null(), "it left Quiet");
+    assert_eq!(ids(&v)[2], "pinned"); assert_eq!(titles(sec(&v, "pinned")), ["Quiet one"]); assert!(sec(&v, "quiet").is_null(), "it left Quiet");
     assert_eq!(act(&s2, &rows2, "project-pin", &key, &json!({}), NOW).unwrap().sets[0].1, "", "pressed again: unpinned");
     assert!(act(&s, &rows, "project-pin", "no-such-key", &json!({}), NOW).is_none());
 }
@@ -294,16 +326,16 @@ fn menu_ids(m: &Value) -> Vec<String> { m.as_array().unwrap().iter().map(|i| i["
     let v = build(&s, &rows, &Value::Null, &ctx(&open));
     let p1 = sec(&v, "group:folder:/w/acme")["rows"].as_array().unwrap().iter().find(|r| r["title"] == "P1").unwrap().clone();
     let m = &p1["menu"];
-    assert_eq!(menu_ids(m), ["pin", "swarm", "rename", "badge", "open", "move", "quiet", "remove"]);
+    assert_eq!(menu_ids(m), ["pin", "swarm", "new-folder", "rename", "badge", "open", "move", "wait", "quiet", "remove"]);
     let labels: Vec<&str> = m.as_array().unwrap().iter().map(|i| i["label"].as_str().unwrap()).collect();
-    assert_eq!(labels, ["Pin project", "New swarm", "Rename", "Badge", "Open folder", "Move to group", "Make quiet", "Remove project"]);
-    let rm = &m[7]; assert_eq!((rm["action"].as_str(), rm["value"].as_str(), rm["confirm"].as_bool()), (Some("proj-remove"), Some("p1"), Some(true)), "Remove asks first and names the project here");
-    assert_eq!(m[4]["value"], "/w/acme/one");
+    assert_eq!(labels, ["Pin project", "New swarm", "New folder\u{2026}", "Rename", "Badge", "Open folder", "Move to group", "Waiting on", "Make quiet", "Remove project"]);
+    let rm = &m[9]; assert_eq!((rm["action"].as_str(), rm["value"].as_str(), rm["confirm"].as_bool()), (Some("proj-remove"), Some("p1"), Some(true)), "Remove asks first and names the project here");
+    assert_eq!(m[5]["value"], "/w/acme/one");
     // Move to group: every other group once, never the one it is in, then New group…
-    let sub: Vec<&str> = m[5]["sub"].as_array().unwrap().iter().map(|i| i["label"].as_str().unwrap()).collect();
+    let sub: Vec<&str> = m[6]["sub"].as_array().unwrap().iter().map(|i| i["label"].as_str().unwrap()).collect();
     assert_eq!(sub, ["American Embedded", "Nordic", "New group\u{2026}"]);
-    assert_eq!(m[5]["sub"][0]["value"], format!("{}\u{1f}folder:/w/ae", p1["nav"].as_str().unwrap()));
-    assert_eq!(m[5]["sub"][2]["action"], "group-new-start");
+    assert_eq!(m[6]["sub"][0]["value"], format!("{}\u{1f}folder:/w/ae", p1["nav"].as_str().unwrap()));
+    assert_eq!(m[6]["sub"][2]["action"], "group-new-start");
     // New group… asks a name in the rename bar; its save makes the group with the project in it
     let key = p1["nav"].as_str().unwrap();
     let a = act(&s, &rows, "group-new-start", key, &json!({}), NOW).unwrap();
@@ -527,7 +559,7 @@ fn menu_ids(m: &Value) -> Vec<String> { m.as_array().unwrap().iter().map(|i| i["
     let v = view(&s, ""); let p = &sec(&v, "active")["rows"][0];
     assert_eq!(titles_of(&p["threads"]), ["T t8"], "the pin"); assert_eq!(titles_of(&sec(&v, "running")["rows"]), ["T t3"], "what runs is in Running");
     assert_eq!(titles_of(&sec(&v, "needs")["rows"]), ["T t7"]);
-    assert_eq!(p["fold"], "", "no chevron");
+    assert_eq!((p["fold"].as_str(), p["folded"].as_bool()), (Some("project-fold"), Some(false)), "its rows fold under a chevron");
     let mut off = evs.clone(); off.push(set(ATTENTION, "off", NOW - 1));
     let s = one(&off);
     assert!(!attention_only(&s));
@@ -764,7 +796,8 @@ fn menu_ids(m: &Value) -> Vec<String> { m.as_array().unwrap().iter().map(|i| i["
 // ---- status labels and snoozing (the person, 2026-11-23) ----------------------------------------------------------------------------------
 #[test] fn a_row_says_its_status_in_a_word_and_a_snoozed_thread_waits_in_its_own_fold() {
     assert_eq!([badge("needs", "approval"), badge("needs", "question"), badge("needs", "sign-in"), badge("failed", "failed"), badge("cut", "stopped"), badge("running", ""), badge("monitoring", ""), badge("done", ""), badge("idle", "")],
-        [("Approve", "bad"), ("Input", "bad"), ("Sign in", "bad"), ("Failed", "bad"), ("Stopped", "bad"), ("Working", "run"), ("Waiting", "wait"), ("Done", "ok"), ("", "")]);
+        [("Approve", "bad"), ("Input", "bad"), ("Sign in", "bad"), ("Failed", "bad"), ("Stopped", "bad"), ("Working", "run"), ("Background", "wait"), ("Done", "ok"), ("", "")]);
+    assert_eq!(badge("limit", ""), ("Limit", "wait"), "Waiting is the world's move, never a thread's label");
     let snz = |id: &str, until: u64| json!({"$":"ThreadSnoozed","id":id,"until":until,"at":NOW-5});
     let evs = vec![tc("t2", "p1", NOW - 80), tc("t3", "p1", NOW - 70), turn("t1", "failed", NOW - 60), turn("t2", "running", NOW - 50), ask("q3", "t3", "question")];
     let view = |s: &State, open: &HashSet<String>| { let rows = merged_projects(s, &[], &|_| false, &|_| String::new(), "desk", &[]); build(s, &rows, &Value::Null, &ctx(open)) };
@@ -776,10 +809,11 @@ fn menu_ids(m: &Value) -> Vec<String> { m.as_array().unwrap().iter().map(|i| i["
     // snoozed: the stop and the running one leave their lists for one folded line; the ask stays whatever its snooze
     let mut e2 = evs.clone(); e2.extend([snz("t1", NOW + 3600), snz("t2", NOW + 7200), snz("t3", NOW + 3600)]);
     let s2 = one(&e2); let v = view(&s2, &none);
-    assert_eq!(ids(&v), ["needs", "snoozed", "active"]); assert_eq!(titles(sec(&v, "needs")), ["T t3"]);
-    let z = sec(&v, "snoozed"); assert_eq!((z["count"].as_u64(), z["fold"].as_bool(), z["open"].as_bool(), z["rows"].as_array().map(Vec::len)), (Some(2), Some(true), Some(false), Some(0)));
+    assert_eq!(ids(&v), ["needs", "waiting", "active"]); assert_eq!(titles(sec(&v, "needs")), ["T t3"]);
+    let z = sec(&v, "waiting"); assert_eq!((z["count"].as_u64(), z["fold"].as_bool(), z["open"].as_bool(), z["rows"].as_array().map(Vec::len)), (Some(2), Some(true), Some(true), Some(2)), "Waiting is open until the person shuts it");
+    let shut: HashSet<String> = ["sec:waiting.shut".to_string()].into(); let z2 = view(&s2, &shut); assert_eq!(sec(&z2, "waiting")["rows"].as_array().map(Vec::len), Some(0));
     let p = &sec(&v, "active")["rows"][0]; assert_eq!((p["running"].as_u64(), p["needsCount"].as_u64()), (Some(0), Some(1)), "a snoozed thread is not counted on its project");
-    let open: HashSet<String> = ["sec:snoozed".to_string()].into(); let v = view(&s2, &open); let z = sec(&v, "snoozed");
+    let z = sec(&v, "waiting");
     assert_eq!(titles(z), ["T t1", "T t2"], "soonest to wake first"); assert_eq!((z["rows"][0]["wake"].as_str(), z["rows"][0]["ago"].as_str()), (Some("h|t1|off"), Some("1h")));
     // its time passed: back where it was
     let mut e3 = evs.clone(); e3.push(snz("t1", NOW - 1)); assert_eq!(ids(&view(&one(&e3), &none)), ["needs", "running", "active"]);
@@ -908,8 +942,8 @@ fn menu_ids(m: &Value) -> Vec<String> { m.as_array().unwrap().iter().map(|i| i["
     let rows = merged_projects(&s, &[], &|_| false, &|_| String::new(), "desk", &[]);
     let none = HashSet::new();
     let v = build(&s, &rows, &Value::Null, &ctx(&none));
-    // chats appears after snoozed and before pinned (and active)
-    assert_eq!(ids(&v), ["snoozed", "chats", "pinned", "active"]);
+    // chats appears before pinned; what is snoozed waits in Waiting, above the bench
+    assert_eq!(ids(&v), ["waiting", "chats", "pinned", "active"]);
     let cs = sec(&v, "chats");
     assert_eq!((cs["kind"].as_str(), cs["title"].as_str(), cs["count"].as_u64()), (Some("threads"), Some("Chats"), Some(2)));
     assert_eq!(titles(cs), ["T c2", "T c1"]);
@@ -935,4 +969,364 @@ fn menu_ids(m: &Value) -> Vec<String> { m.as_array().unwrap().iter().map(|i| i["
     let s_settled = st(&[pc("p1", "Beta", "/nowhere/beta", NOW - 200), tc("c3", "chats", NOW - 80), json!({"$":"ThreadSettled","id":"c3","manual":true,"at":NOW - 70})]);
     let rows_settled = merged_projects(&s_settled, &[], &|_| false, &|_| String::new(), "desk", &[]);
     assert!(sec(&build(&s_settled, &rows_settled, &Value::Null, &ctx(&none)), "chats").is_null());
+}
+
+#[test] fn task_folders_crud_filing_attention_and_stale_guards() {
+    let mut s = st(&[
+        pc("p1", "Alpha", "/nowhere/alpha", NOW - 500),
+        pc("p2", "Beta", "/nowhere/beta", NOW - 500),
+        tc("t1", "p1", NOW - 400),
+        tc("t2", "p1", NOW - 300),
+        json!({"$":"ThreadSettled","id":"t2","manual":true,"at":NOW - 250}),
+        tc("t3", "p1", NOW - 200),
+        json!({"$":"ThreadPinned","id":"t3","pinned":true,"at":NOW - 190}),
+        tc("t4", "p2", NOW - 100),
+    ]);
+    let (key1, key2) = {
+        let rows = merged_projects(&s, &[], &|_| false, &|_| String::new(), "desk", &[]);
+        (rows.iter().find(|p| p.name == "Alpha").unwrap().key.clone(), rows.iter().find(|p| p.name == "Beta").unwrap().key.clone())
+    };
+    let do_act = |s: &State, action: &str, value: &str| {
+        let rows = merged_projects(s, &[], &|_| false, &|_| String::new(), "desk", &[]);
+        act(s, &rows, action, value, &json!({}), NOW)
+    };
+    // 1. Create folder (blank title -> "New folder"), plus a named folder with >40 chars truncated
+    let a0 = do_act(&s, "folder-new", &format!("{key1}\u{1f}   ")).unwrap();
+    for (k, v) in &a0.sets { s.apply(&set(k, v, NOW)); }
+    let f_list = folders_of(&s, &key1);
+    assert_eq!(f_list.len(), 1);
+    assert_eq!(f_list[0].title, "New folder");
+    let fid1 = f_list[0].id.clone();
+
+    let long = "A".repeat(60);
+    let a1 = do_act(&s, "folder-new", &format!("{key1}\u{1f}  {long}  ")).unwrap();
+    for (k, v) in &a1.sets { s.apply(&set(k, v, NOW)); }
+    let f_list = folders_of(&s, &key1);
+    assert_eq!(f_list.len(), 2);
+    assert_eq!(f_list[1].title.chars().count(), 40);
+    let fid2 = f_list[1].id.clone();
+    assert_ne!(fid1, fid2, "same-second folder creations get unique ids");
+
+    // 2. Rename folder (blank = no-op; valid trims & caps)
+    let noop = do_act(&s, "folder-rename", &format!("{fid1}\u{1f}   ")).unwrap();
+    assert!(noop.sets.is_empty(), "blank rename is a no-op");
+    let ren = do_act(&s, "folder-rename", &format!("{fid1}\u{1f}  Bring-up  ")).unwrap();
+    for (k, v) in &ren.sets { s.apply(&set(k, v, NOW)); }
+    assert_eq!(folder_get(&s, &fid1).unwrap().title, "Bring-up");
+
+    // 3. File active t1 and settled t2 into fid1; pinned t3 and cross-project t4 are refused
+    let f1 = do_act(&s, "thread-file", &format!("h|t1\u{1f}{fid1}")).unwrap();
+    for (k, v) in &f1.sets { s.apply(&set(k, v, NOW)); }
+    let f2 = do_act(&s, "thread-file", &format!("t2\u{1f}{fid1}")).unwrap();
+    for (k, v) in &f2.sets { s.apply(&set(k, v, NOW)); }
+    assert!(do_act(&s, "thread-file", &format!("t3\u{1f}{fid1}")).is_none(), "pinned thread cannot be filed");
+    assert!(do_act(&s, "thread-file", &format!("t4\u{1f}{fid1}")).is_none(), "cross-project filing is refused");
+
+    // 4. In default attention-only mode, open folder lists ALL its filed threads (active + settled/faded) and count == threads.len()
+    let none = HashSet::new();
+    {
+        let rows = merged_projects(&s, &[], &|_| false, &|_| String::new(), "desk", &[]);
+        let v = build(&s, &rows, &Value::Null, &ctx(&none));
+        let p1 = sec(&v, "active")["rows"].as_array().unwrap().iter().find(|r| r["title"] == "Alpha").unwrap();
+        let folders = p1["folders"].as_array().expect("folders present in attention-only mode");
+        assert_eq!(folders.len(), 2);
+        assert_eq!((folders[0]["title"].as_str(), folders[0]["count"].as_u64(), folders[0]["open"].as_bool()), (Some("Bring-up"), Some(2), Some(true)));
+        let f_threads = folders[0]["threads"].as_array().unwrap();
+        assert_eq!(f_threads.len(), 2);
+        assert_eq!(f_threads[0]["id"], "h|t1");
+        assert_eq!(f_threads[0]["folder"], fid1);
+        assert_eq!(f_threads[1]["id"], "h|t2");
+        assert_eq!(f_threads[1]["faded"], true, "settled thread inside folder renders faded");
+        // thread menu has Move to folder… and Remove from folder
+        let t1_menu = f_threads[0]["menu"].as_array().unwrap();
+        assert!(t1_menu.iter().any(|m| m["id"] == "file" && m["sub"].as_array().unwrap().len() == 2));
+        assert!(t1_menu.iter().any(|m| m["id"] == "unfile" && m["action"] == "thread-file" && m["value"] == "h|t1\u{1f}"));
+        // loose threads do not duplicate filed threads, while pinned t3 stays at top
+        let loose: Vec<&str> = p1["threads"].as_array().unwrap().iter().map(|t| t["id"].as_str().unwrap()).collect();
+        assert_eq!(loose, ["h|t3"]);
+    }
+
+    // 5. Collapse folder -> threads empty, count stays 2; selecting t2 inside collapsed folder keeps open: false (chevron-right) and exposes only the selected row
+    let fold = do_act(&s, "folder-fold", &fid1).unwrap();
+    for (k, v) in &fold.sets { s.apply(&set(k, v, NOW)); }
+    {
+        let rows = merged_projects(&s, &[], &|_| false, &|_| String::new(), "desk", &[]);
+        let v_col = build(&s, &rows, &Value::Null, &ctx(&none));
+        let f0_col = &sec(&v_col, "active")["rows"].as_array().unwrap().iter().find(|r| r["title"] == "Alpha").unwrap()["folders"][0];
+        assert_eq!((f0_col["open"].as_bool(), f0_col["count"].as_u64(), f0_col["threads"].as_array().unwrap().len()), (Some(false), Some(2), 0));
+        let v_sel = build(&s, &rows, &Value::Null, &Ctx { selected: "t2", ..ctx(&none) });
+        let f0_sel = &sec(&v_sel, "active")["rows"].as_array().unwrap().iter().find(|r| r["title"] == "Alpha").unwrap()["folders"][0];
+        assert_eq!((f0_sel["open"].as_bool(), f0_sel["count"].as_u64(), f0_sel["threads"].as_array().unwrap().len()), (Some(false), Some(2), 1));
+        assert_eq!(f0_sel["threads"][0]["id"], "h|t2");
+    }
+
+    // 6. Filing into a collapsed folder auto-opens it
+    let refile = do_act(&s, "thread-file", &format!("t1\u{1f}{fid1}")).unwrap();
+    assert!(refile.sets.contains(&(format!("{FOLDER_FOLD}{fid1}"), String::new())), "drop onto collapsed folder auto-opens it");
+    for (k, v) in &refile.sets { s.apply(&set(k, v, NOW)); }
+    assert_eq!(folder_folded_at(&s, &fid1), 0);
+
+    // 7. Stale filings: mismatched project key is ignored; deleting folder clears def/name/fold/of.* and returns threads to top-level
+    s.apply(&set(&format!("{FOLDER_OF}t4"), &fid1, NOW));
+    assert_eq!(thread_folder(&s, "t4", &key2), "", "folder from another project is ignored");
+    assert_eq!(thread_folder(&s, "t1", &key1), fid1);
+
+    let del = do_act(&s, "folder-delete", &fid1).unwrap();
+    for (k, v) in &del.sets { s.apply(&set(k, v, NOW)); }
+    assert!(folder_get(&s, &fid1).is_none());
+    assert_eq!(thread_folder(&s, "t1", &key1), "");
+    assert_eq!(thread_folder(&s, "t2", &key1), "");
+    assert!(!s.threads["t1"].deleted && !s.threads["t2"].deleted, "deleting folder never deletes threads");
+
+    // 8. Prefix safety: sidebar.fold. does not swallow sidebar.folder.*, and lean_keeps / settings_sync cover folder keys
+    assert!(!"sidebar.folder.def.f1".starts_with("sidebar.fold."));
+    assert!(crate::state::fam::policy::lean_keeps("sidebar.folder.def.f1"));
+    assert!(crate::state::fam::policy::lean_keeps("sidebar.folder.name.f1"));
+    assert!(crate::state::fam::policy::lean_keeps("sidebar.folder.of.t1"));
+    assert!(crate::state::fam::policy::lean_keeps("sidebar.folder.fold.f1"));
+    assert!(crate::net::settings_sync::is_shared("sidebar.folder.def.f1"));
+    assert!(crate::net::settings_sync::is_shared("sidebar.folder.name.f1"));
+    assert!(crate::net::settings_sync::is_shared("sidebar.folder.fold.f1"));
+    assert!(!crate::net::settings_sync::is_shared("sidebar.folder.of.t1"), "per-machine thread ids do not sync");
+}
+
+// ---- a project's lifecycle: waiting on the world, age, ready to settle (2026-12-03) --------------------------------------------------------
+fn life_world() -> State {
+    st(&[pc("pb", "Board", "/w/hw/board", NOW - 40 * DAY), tc("tb", "pb", NOW - 9 * DAY), turn("tb", "completed", NOW - 9 * DAY),
+         pc("pp", "Printed", "/w/hw/printed", NOW - 40 * DAY), tc("tp", "pp", NOW - 2 * DAY), turn("tp", "completed", NOW - 2 * DAY),
+         pc("po", "Old", "/w/sw/old", NOW - 40 * DAY), tc("to", "po", NOW - 10 * DAY), turn("to", "completed", NOW - 10 * DAY),
+         pc("pn", "New", "/w/sw/new", NOW - 40 * DAY), tc("tn", "pn", NOW - 3600), turn("tn", "completed", NOW - 3600),
+         set("sidebar.looked.since", "1", 1)])
+}
+fn rows_of(s: &State) -> Vec<MergedProject<'_>> { merged_projects(s, &[], &|_| false, &|_| String::new(), "desk", &[]) }
+fn sets_of(s: &State, action: &str, value: &str, now: u64) -> Option<Vec<(String, String)>> { act(s, &rows_of(s), action, value, &json!({}), now).map(|a| a.sets) }
+fn view_at(s: &State, open: &HashSet<String>, now: u64) -> Value { build(s, &rows_of(s), &Value::Null, &Ctx { now, ..ctx(open) }) }
+fn keys_of(s: &State, names: &[&str]) -> Vec<String> { let r = rows_of(s); names.iter().map(|n| key_of(&r, n)).collect() }
+fn key_of(rows: &[MergedProject], name: &str) -> String { rows.iter().find(|p| p.name == name).unwrap().key.clone() }
+fn apply_sets(s: &mut State, sets: &[(String, String)]) { for (k, v) in sets { assert!(s.apply(&set(k, v, NOW))); } }
+#[test] fn spans_ages_and_waits_read_and_write() {
+    assert_eq!([span(3600), span(DAY), span(13 * DAY), span(14 * DAY), span(69 * DAY), span(70 * DAY), span(400 * DAY)], ["1d", "1d", "13d", "2w", "9w", "2mo", "13mo"]);
+    assert_eq!([age(NOW, NOW - 3600), age(NOW, NOW - 2 * DAY), age(NOW, NOW - 3 * DAY), age(NOW, NOW - 35 * DAY), age(NOW, 0)], ["", "2d", "3d", "5w", ""], "an age is said from a day on: every project with nothing live says how long, with no tagging");
+    let w = wait_parse("fab|100|200").unwrap(); assert_eq!((w.on, w.since, w.until, w.tag(), w.asks()), ("fab", 100, 200, "Fab", "Boards arrived?"));
+    assert!(wait_parse("").is_none() && wait_parse("nonsense|1|2").is_none() && wait_parse("fab|x|2").is_none() && wait_parse("fab|1").is_none());
+    let w = Wait { on: "parts", since: NOW - 4 * DAY, until: NOW + 3 * DAY + 60 };
+    assert_eq!((w.when(NOW), w.when(NOW + 3 * DAY), w.when(NOW + 4 * DAY), w.due(NOW), w.due(NOW + 4 * DAY)), ("in 3d".into(), "today".into(), "due".into(), false, true));
+    assert_eq!(Wait { on: "other", since: 1, until: 0 }.when(NOW), "", "a wait with no date never asks");
+}
+#[test] fn a_project_that_waits_on_the_world_is_in_waiting_and_asks_when_it_is_due() {
+    let mut s = life_world(); let k = keys_of(&s, &["Board", "Printed"]); let (kb, kp) = (k[0].clone(), k[1].clone());
+    // its menu: Waiting on, with every kind
+    let none = HashSet::new(); let v = view_at(&s, &none, NOW);
+    assert!(sec(&v, "waiting").is_null(), "nothing waits: no section");
+    let all_rows = |v: &Value| -> Vec<Value> { v.as_array().unwrap().iter().filter(|x| x["kind"] == "projects" || x["kind"] == "waiting").flat_map(|x| x["rows"].as_array().cloned().unwrap_or_default()).collect() };
+    let board = all_rows(&v).into_iter().find(|r| r["title"] == "Board").unwrap();
+    let m = board["menu"].as_array().unwrap().iter().find(|i| i["id"] == "wait").unwrap().clone();
+    assert_eq!(m["sub"].as_array().unwrap().iter().map(|i| i["label"].as_str().unwrap()).collect::<Vec<_>>(), ["Fab", "Parts", "Print", "Review", "Bench", "Something else"]);
+    assert_eq!((m["sub"][0]["action"].as_str(), m["sub"][0]["value"].as_str()), (Some("project-wait"), Some(format!("{kb}\u{1f}fab").as_str())));
+    // Waiting on Fab: asks in a week; a print: tomorrow
+    let a = sets_of(&s, "project-wait", &format!("{kb}\u{1f}fab"), NOW).unwrap();
+    assert_eq!(a[0], (format!("sidebar.wait.{kb}"), format!("fab|{NOW}|{}", NOW + 7 * DAY)));
+    apply_sets(&mut s, &a);
+    let a = sets_of(&s, "project-wait", &format!("{kp}\u{1f}print"), NOW).unwrap(); apply_sets(&mut s, &a);
+    assert!(sets_of(&s, "project-wait", &format!("{kb}\u{1f}nonsense"), NOW).is_none() && sets_of(&s, "project-wait", "nope\u{1f}fab", NOW).is_none());
+    let v = view_at(&s, &none, NOW);
+    let w = sec(&v, "waiting");
+    assert_eq!(titles(w), ["Printed", "Board"], "the soonest to ask first");
+    assert_eq!((w["kind"].as_str(), w["count"].as_u64(), w["open"].as_bool(), w["summary"].as_str()), (Some("waiting"), Some(2), Some(true), Some("Printed \u{b7} in 1d")));
+    let b = &w["rows"][1];
+    assert_eq!((b["kind"].as_str(), b["waitTag"].as_str(), b["waitWhen"].as_str(), b["waitOver"].as_bool(), b["age"].as_str(), b["wake"].as_str()), (Some("project"), Some("Fab"), Some("in 7d"), Some(false), Some("9d"), Some(format!("{kb}\u{1f}").as_str())));
+    assert!(b["threads"].as_array().unwrap().is_empty() && b["fold"] == "", "one line: nothing listed under a project that waits");
+    assert!(!titles(sec(&v, "active")).contains(&"Board".to_string()) && !all_rows(&v).iter().any(|r| r["title"] == "Board" && r["kind"] != "project"), "and it is nowhere else");
+    assert_eq!(menu_ids(&b["menu"]).iter().filter(|i| ["resume", "wait-more", "wait"].contains(&i.as_str())).collect::<Vec<_>>(), ["resume", "wait-more"]);
+    assert!(sec(&v, "needs").is_null(), "not due: it asks nothing");
+    // shut, the head still says what asks next
+    let shut: HashSet<String> = ["sec:waiting.shut".to_string()].into(); let vs = view_at(&s, &shut, NOW);
+    assert_eq!((sec(&vs, "waiting")["rows"].as_array().map(Vec::len), sec(&vs, "waiting")["summary"].as_str()), (Some(0), Some("Printed \u{b7} in 1d")));
+    assert_eq!(act(&s, &rows_of(&s), "side-section", "sec:waiting.shut", &json!({}), NOW).unwrap().open_toggle.as_deref(), Some("sec:waiting.shut"));
+    // two days on the print is due: a row of Needs you, last, with its answers; the section's head says so
+    let v2 = view_at(&s, &none, NOW + 2 * DAY);
+    let n = &sec(&v2, "needs")["rows"]; assert_eq!(n.as_array().unwrap().len(), 1);
+    assert_eq!((n[0]["kind"].as_str(), n[0]["title"].as_str(), n[0]["label"].as_str(), n[0]["detail"].as_str(), n[0]["want"].as_str()), (Some("wait"), Some("Printed"), Some("Print"), Some("Print done?"), Some("check")));
+    assert_eq!(n[0]["actions"], json!([{"label":"Resume","action":"project-wait","value":format!("{kp}\u{1f}")},{"label":"+3d","action":"project-wait","value":format!("{kp}\u{1f}+3d")}]));
+    assert_eq!(titles(sec(&v2, "waiting")), ["Board"], "a due wait has left Waiting: Needs you is the one place that says it"); assert!(titles(sec(&v2, "active")).contains(&"Printed".to_string()));
+    let order = ids(&v2); assert!(order.iter().position(|x| x == "needs") < order.iter().position(|x| x == "waiting") && order.iter().position(|x| x == "waiting") < order.iter().position(|x| x == "active"), "{order:?}");
+    // an ask outranks it
+    let mut s_ask = life_world(); apply_sets(&mut s_ask, &[(format!("sidebar.wait.{kp}"), format!("print|{NOW}|{}", NOW + DAY))]); s_ask.apply(&ask("q9", "tn", "question"));
+        assert_eq!(titles(sec(&view_at(&s_ask, &none, NOW + 2 * DAY), "needs")), ["T tn", "Printed"]);
+    // +3 days puts the question off; Resume ends the wait and the project is back on the bench
+    let more = sets_of(&s, "project-wait", &format!("{kp}\u{1f}+3d"), NOW + 2 * DAY).unwrap();
+    assert_eq!(more, vec![(format!("sidebar.wait.{kp}"), format!("print|{NOW}|{}", NOW + 5 * DAY))], "what it waits on and since when are kept");
+    let end = sets_of(&s, "project-wait", &format!("{kp}\u{1f}"), NOW).unwrap(); apply_sets(&mut s, &end);
+    let v3 = view_at(&s, &none, NOW);
+    assert_eq!(titles(sec(&v3, "waiting")), ["Board"]); assert!(titles(sec(&v3, "active")).contains(&"Printed".to_string()));
+    assert!(sets_of(&s, "project-wait", &format!("{kp}\u{1f}+3d"), NOW).is_none(), "nothing to put off on a project that does not wait");
+    // a pinned project that waits stays pinned, and says what it waits on there
+    apply_sets(&mut s, &[(format!("sidebar.pin.{kb}"), "5".into())]);
+    let v4 = view_at(&s, &none, NOW);
+    assert!(sec(&v4, "waiting").is_null()); assert_eq!(sec(&v4, "pinned")["rows"][0]["waitTag"], "Fab");
+}
+#[test] fn an_old_project_is_ready_to_settle_and_recent_sweeps_them_in_one_press() {
+    let mut s = life_world(); let k = keys_of(&s, &["Board", "Old"]); let (kb, ko) = (k[0].clone(), k[1].clone());
+    let none = HashSet::new(); let v = view_at(&s, &none, NOW);
+    let a = sec(&v, "active"); let row = |n: &str| a["rows"].as_array().unwrap().iter().find(|r| r["title"] == n).unwrap().clone();
+    assert_eq!((row("Old")["settleReady"].as_bool(), row("Old")["settle"].as_str(), row("Old")["settleAction"].as_str(), row("Old")["age"].as_str()), (Some(true), Some(ko.as_str()), Some("project-archive"), Some("10d")));
+    assert!(row("New")["settleReady"].is_null() && row("New")["age"] == "" && row("Printed")["settleReady"].is_null(), "something in the last week: not ready, and a young row says no age");
+    assert_eq!((a["headAction"]["label"].as_str(), a["headAction"]["action"].as_str()), (Some("Settle 2"), Some("projects-settle")));
+    // one that waits, one the person was just in, a pinned one: never ready
+    let mut s2 = life_world(); apply_sets(&mut s2, &[(format!("sidebar.wait.{kb}"), format!("fab|{NOW}|0")), ("sidebar.visit.po".into(), (NOW - DAY).to_string())]);
+    let v2 = view_at(&s2, &none, NOW);
+    assert!(sec(&v2, "active")["headAction"].is_null() && sec(&v2, "waiting")["rows"][0]["settleReady"].is_null(), "{}", sec(&v2, "active"));
+    assert_eq!(sec(&v2, "waiting")["summary"], "", "a wait with no date: the head says nothing of when");
+    // the sweep: both go to Quiet, as Make quiet puts them
+    let sw = sets_of(&s, "projects-settle", a["headAction"]["value"].as_str().unwrap(), NOW).unwrap();
+    let mut keys: Vec<String> = sw.iter().map(|x| x.0.clone()).collect(); keys.sort(); let mut want = vec![format!("sidebar.archived.{kb}"), format!("sidebar.archived.{ko}"), "sidebar.swept".to_string()]; want.sort(); assert_eq!(keys, want);
+    assert_eq!(a["headAction"]["names"], "Board, Old", "the button's tip says which projects it takes");
+    apply_sets(&mut s, &sw);
+    let v3 = view_at(&s, &none, NOW);
+    assert_eq!(titles(sec(&v3, "active")), ["New", "Printed"]); assert_eq!(sec(&v3, "quiet")["count"], 2); assert!(sec(&v3, "active")["headAction"].is_null());
+    // for ten minutes Quiet's head brings them back in one press
+    let q = sec(&v3, "quiet"); assert_eq!((q["headAction"]["label"].as_str(), q["headAction"]["action"].as_str(), q["headAction"]["names"].as_str(), q["summary"].as_str()), (Some("Undo 2"), Some("projects-unsettle"), Some("Board, Old"), Some("nothing for 2w")));
+    assert!(sec(&view_at(&s, &none, NOW + SWEEP_UNDO + 1), "quiet")["headAction"].is_null(), "after that it is the menu's Back to Active");
+    { let mut s4 = life_world(); apply_sets(&mut s4, &sw); let back = sets_of(&s4, "projects-unsettle", q["headAction"]["value"].as_str().unwrap(), NOW + 60).unwrap(); apply_sets(&mut s4, &back);
+      let v4 = view_at(&s4, &none, NOW + 61); assert!(sec(&v4, "quiet").is_null() && titles(sec(&v4, "active")).contains(&"Old".to_string()), "{v4}"); }
+    assert!(sets_of(&s, "projects-settle", "nope", NOW).is_none());
+    // putting a quiet project on a wait brings it out of Quiet
+    let w = sets_of(&s, "project-wait", &format!("{ko}\u{1f}review"), NOW).unwrap(); assert!(w.contains(&(format!("sidebar.archived.{ko}"), String::new())));
+}
+#[test] fn an_unread_result_is_listed_first_and_shows_through_the_fold() {
+    let out = |id: &str, v: &str| set(&format!("autosettle.output.{id}"), v, NOW - 50);
+    let s = st(&[pc("p1", "Proj", "/w/p", NOW - 30 * DAY), tc("t1", "p1", NOW - 5 * DAY), turn("t1", "completed", NOW - 5 * DAY), out("t1", "m1"),
+        tc("t2", "p1", NOW - 3600), turn("t2", "completed", NOW - 3600), out("t2", "m2"), set("autosettle.read.t2", "m2", NOW - 40),
+        tc("t3", "p1", NOW - 5 * DAY), turn("t3", "completed", NOW - 5 * DAY), out("t3", "m3"), set("autosettle.read.t3", "m3", NOW - 40)]);
+    let none = HashSet::new(); let v = view_at(&s, &none, NOW); let r = sec(&v, "recent");
+    assert_eq!((r["title"].as_str(), r["count"].as_u64(), r["open"].as_bool(), r["more"].as_u64(), r["summary"].as_str()), (Some("Unread"), Some(1), Some(false), Some(0), Some("")), "shut on a calm Focus: the unread ones counted and listed (five days old: kept because it was not read)");
+    assert_eq!(titles(r), ["T t1"], "Focus has room: the unread result shows through the fold");
+    assert!(r["rows"][0]["detail"].is_null() && r["rows"][0]["unread"] == true && r["rows"][0]["label"] == "Unread");
+    assert_eq!((r["headAction"]["label"].as_str(), r["headAction"]["action"].as_str()), (Some("Mark all read"), Some("recent-read-all")));
+    // Mark all read clears unread in one action
+    { let mut s2 = st(&[pc("p1", "Proj", "/w/p", NOW - 30 * DAY), tc("t1", "p1", NOW - 5 * DAY), turn("t1", "completed", NOW - 5 * DAY), out("t1", "m1"),
+        tc("t2", "p1", NOW - 3600), turn("t2", "completed", NOW - 3600), out("t2", "m2"), set("autosettle.read.t2", "m2", NOW - 40)]);
+      let sets = sets_of(&s2, "recent-read-all", r["headAction"]["value"].as_str().unwrap(), NOW).unwrap(); apply_sets(&mut s2, &sets);
+      let v2 = view_at(&s2, &none, NOW); let r2 = sec(&v2, "recent");
+      assert_eq!((r2["title"].as_str(), r2["count"].as_u64(), r2["headAction"].is_null()), (Some("Recently finished"), Some(1), true)); }
+    // When all open rows are unread, summary does not repeat "<n> unread" beside the count
+    { let s_all = st(&[pc("p1", "Proj", "/w/p", NOW - 30 * DAY), tc("t1", "p1", NOW - 3600), turn("t1", "completed", NOW - 3600), out("t1", "m1")]);
+      let open: HashSet<String> = ["sec:recent".to_string()].into(); let v_all = view_at(&s_all, &open, NOW);
+      assert_eq!((sec(&v_all, "recent")["count"].as_u64(), sec(&v_all, "recent")["summary"].as_str()), (Some(1), Some(""))); }
+    // When >8 unread results exist, count reflects all of them, open shows all, and Mark all read clears every one in a single action
+    { let mut evs = vec![pc("p1", "Proj", "/w/p", NOW - 30 * DAY)];
+      for i in 0..12u64 {
+          let id = format!("u{i}");
+          evs.push(tc(&id, "p1", NOW - 3600 - i * 60));
+          evs.push(turn(&id, "completed", NOW - 3600 - i * 60));
+          evs.push(out(&id, &format!("m{i}")));
+      }
+      let mut s12 = st(&evs);
+      let v12 = view_at(&s12, &none, NOW); let r12 = sec(&v12, "recent");
+      assert_eq!((r12["title"].as_str(), r12["count"].as_u64(), r12["rows"].as_array().unwrap().len(), r12["more"].as_u64()), (Some("Unread"), Some(12), RECENT_FOLDED, Some(12 - RECENT_FOLDED as u64)));
+      let open: HashSet<String> = ["sec:recent".to_string()].into();
+      assert_eq!(sec(&view_at(&s12, &open, NOW), "recent")["rows"].as_array().unwrap().len(), 12, "open lists all 12 without truncating at 8");
+      let sets = sets_of(&s12, "recent-read-all", r12["headAction"]["value"].as_str().unwrap(), NOW).unwrap();
+      assert_eq!(sets.len(), 12, "Mark all read clears all 12 in one press");
+      apply_sets(&mut s12, &sets);
+      assert!(sec(&view_at(&s12, &none, NOW), "recent")["headAction"].is_null()); }
+    // a full Focus (more than FOCUS_ROOM rows that ask): Unread is its head's one line, naming what is unread
+    let mut evs = vec![pc("p1", "Proj", "/w/p", NOW - 30 * DAY), tc("t1", "p1", NOW - 5 * DAY), turn("t1", "completed", NOW - 5 * DAY), out("t1", "m1")];
+    for i in 0..=FOCUS_ROOM { let id = format!("q{i}"); evs.push(tc(&id, "p1", NOW - 600)); evs.push(json!({"$":"PendingChanged","thread":id,"count":1,"at":NOW - 500})); }
+    let full = st(&evs); let v = view_at(&full, &none, NOW); let r = sec(&v, "recent");
+    assert!(sec(&v, "needs")["rows"].as_array().unwrap().len() > FOCUS_ROOM, "{:?}", ids(&v));
+    assert_eq!((titles(r).len(), r["more"].as_u64(), r["summary"].as_str()), (0, Some(0), Some("T t1")), "shut, its rows are a press away: Focus fits one screen");
+    let open: HashSet<String> = ["sec:recent".to_string()].into(); let v = view_at(&s, &open, NOW);
+    assert_eq!(titles(sec(&v, "recent")), ["T t1", "T t2"], "unread first, then the newest"); assert_eq!((sec(&v, "recent")["title"].as_str(), sec(&v, "recent")["count"].as_u64(), sec(&v, "recent")["summary"].as_str(), sec(&v, "recent")["more"].as_u64()), (Some("Recently finished"), Some(2), Some("1 unread"), Some(0))); assert!(sec(&v, "recent")["rows"][1]["unread"].is_null());
+}
+#[test] fn a_thread_that_only_watches_its_order_makes_its_project_wait_on_the_fab() {
+    let mut s = life_world(); let none = HashSet::new();
+    let in_waiting = |v: &Value| v.as_array().unwrap().iter().filter(|x| x["id"] == "waiting").flat_map(|x| x["rows"].as_array().cloned().unwrap_or_default()).any(|r| r["title"] == "Board");
+    assert!(!in_waiting(&view_at(&s, &none, NOW)));
+    s.apply(&set("order.wait.tb", "1", NOW - 6 * DAY));
+    let v = view_at(&s, &none, NOW); let w = sec(&v, "waiting");
+    let b = w["rows"].as_array().unwrap().iter().find(|r| r["title"] == "Board").expect("the project of the order waits, with no tag and no recorded step");
+    assert_eq!(b["waitTag"], "Fab"); assert_eq!(w["tab"], "focus");
+    assert!(v.as_array().unwrap().iter().filter(|x| x["id"] == "running").flat_map(|x| x["rows"].as_array().cloned().unwrap_or_default()).all(|x| x["id"] != "tb"), "the thread that only watches the order is not in Running: its project's row of Waiting stands for it");
+    // a thread that also works (a shell of its own) is no order alone
+    let mut s2 = life_world(); s2.apply(&set("order.wait.tb", "1", NOW - 6 * DAY)); s2.apply(&set("bg.tb", "b1\tmake\t\t\tshell", NOW - 6 * DAY));
+    assert!(!in_waiting(&view_at(&s2, &none, NOW)));
+}
+#[test] fn a_placed_order_is_a_wait_nobody_has_to_set() {
+    assert_eq!(order_wait("placed", 100), Some(Wait { on: "fab", since: 100, until: 100 + ORDER_MADE })); assert_eq!(order_wait("shipped", 100).unwrap().until, 100 + ORDER_SHIPPED);
+    assert!(order_wait("delivered", 100).unwrap().due(100) && order_wait("quoted", 100).is_none() && order_wait("expired", 100).is_none());
+    let mut s = life_world(); let kb = keys_of(&s, &["Board"])[0].clone(); let none = HashSet::new();
+    s.apply(&set("order.state.tb", &format!("placed|{}", NOW - 2 * DAY), NOW - 2 * DAY));
+    let v = view_at(&s, &none, NOW); let w = sec(&v, "waiting");
+    assert_eq!(titles(w), ["Board"]); assert_eq!((w["rows"][0]["waitTag"].as_str(), w["rows"][0]["waitWhen"].as_str(), w["summary"].as_str()), (Some("Fab"), Some("in 8d"), Some("Board \u{b7} in 8d")));
+    // shipped: sooner; delivered: it asks at once
+    s.apply(&set("order.state.tb", &format!("shipped|{}", NOW - DAY), NOW - DAY)); assert_eq!(sec(&view_at(&s, &none, NOW), "waiting")["rows"][0]["waitWhen"], "in 4d");
+    s.apply(&set("order.state.tb", &format!("delivered|{NOW}"), NOW));
+    let v = view_at(&s, &none, NOW); assert!(sec(&v, "waiting").is_null()); assert_eq!((sec(&v, "needs")["rows"][0]["title"].as_str(), sec(&v, "needs")["rows"][0]["detail"].as_str()), (Some("Board"), Some("Boards arrived?")));
+    // Resume ends it for this order; a newer order starts a new wait
+    let end = sets_of(&s, "project-wait", &format!("{kb}\u{1f}"), NOW + 60).unwrap(); assert_eq!(end, vec![(format!("sidebar.wait.{kb}"), format!("off|{}|0", NOW + 60))]);
+    apply_sets(&mut s, &end); let v = view_at(&s, &none, NOW + 120); assert!(sec(&v, "waiting").is_null() && sec(&v, "needs").is_null(), "{v}");
+    s.apply(&set("order.state.tb", &format!("placed|{}", NOW + 3600), NOW + 3600)); assert_eq!(titles(sec(&view_at(&s, &none, NOW + 7200), "waiting")), ["Board"]);
+    // putting it off makes the wait the person's own, with what it waits on and since when kept
+    let more = sets_of(&s, "project-wait", &format!("{kb}\u{1f}+1w"), NOW + 7200).unwrap(); assert_eq!(more, vec![(format!("sidebar.wait.{kb}"), format!("fab|{}|{}", NOW + 3600, NOW + 7200 + 7 * DAY))]);
+}
+
+/// A thread a project's page made to carry its panes is in no list until someone writes in it.
+#[test] fn a_page_host_nobody_wrote_in_is_in_no_list() {
+    let evs = vec![pc("p1", "Proj", "/nowhere/proj", NOW - 100), tc("t1", "p1", NOW - 90), set("sidebar.pagehost.t1", "1", NOW - 89), tc("t2", "p1", NOW - 80)];
+    let rows_of = |s: &State| -> Vec<String> { let rows = merged_projects(s, &[], &|_| false, &|_| String::new(), "desk", &[]);
+        let pg = page(s, &rows, &rows[0].key, &ctx(&HashSet::new()), true);
+        pg["sections"].as_array().unwrap().iter().flat_map(|x| x["rows"].as_array().cloned().unwrap_or_default()).map(|r| r["id"].as_str().unwrap_or("").rsplit('|').next().unwrap().to_string()).collect() };
+    let s = st(&evs);
+    assert!(page_host_quiet(&s, "t1") && !page_host_quiet(&s, "t2"));
+    assert_eq!(rows_of(&s), ["t2"], "only the thread the person made");
+    let mut said = evs.clone(); said.push(json!({"$":"MessagePosted","thread":"t1","msg":"m1","role":"user","text":"hello","at":NOW-10}));
+    let s = st(&said);
+    assert!(!page_host_quiet(&s, "t1"), "its first message makes it a thread like any other");
+    assert!(rows_of(&s).contains(&"t1".to_string()));
+}
+
+#[test] fn every_section_is_under_a_tab_and_the_tabs_count_what_asks_what_runs_and_the_projects() {
+    for id in ["needs", "running", "waiting", "recent", "agenda", "stale"] { assert_eq!(tab_of(id), "focus", "{id}"); }
+    for id in ["pinned", "active", "all", "quiet", "chats", "group:g1"] { assert_eq!(tab_of(id), "projects", "{id}"); }
+    assert_eq!(tab_of("bub"), "", "Bub is the crew's");
+    let v = json!([{"id":"needs","kind":"threads","count":2},{"id":"running","kind":"threads","count":3},
+        {"id":"waiting","kind":"waiting","count":2,"rows":[{"kind":"project"},{"id":"t"}]},{"id":"pinned","kind":"projects","count":1},{"id":"active","kind":"projects","count":8},{"id":"all","kind":"projects","count":12,"rows":[]}]);
+    let t = tabs(&v, 1);
+    assert_eq!(t[0], json!({"id":"focus","title":"Focus","count":2,"tone":"bad"}), "what waits on the person counts first");
+    assert_eq!(t[1], json!({"id":"projects","title":"Projects","count":22,"tone":""}), "every project once: pinned, bench, all, and the ones that wait");
+    assert_eq!(t[2], json!({"id":"crew","title":"Crew","count":1,"tone":"bad"}));
+    let calm = tabs(&json!([{"id":"running","kind":"threads","count":3}]), 0);
+    assert_eq!((calm[0]["count"].as_u64(), calm[0]["tone"].as_str(), calm[2]["tone"].as_str()), (Some(3), Some("run"), Some("")), "nothing asks: Focus counts what runs");
+}
+
+#[test] fn every_head_with_rows_folds_and_every_row_and_head_says_what_it_is_by_its_glyph() {
+    // a thread that asks, one that runs, one that finished, in one project the person pinned
+    let evs = vec![tc("t2", "p1", NOW - 80), ask("q2", "t2", "approval"), tc("t3", "p1", NOW - 70), turn("t3", "running", NOW - 60), tc("t4", "p1", NOW - 50), turn("t4", "completed", NOW - 40)];
+    let s = one(&evs); let rows = rows_of(&s); let key = rows[0].key.clone();
+    let mut pinned = evs.clone(); pinned.push(set(&format!("sidebar.pin.{key}"), "1", NOW - 1));
+    let s = one(&pinned); let rows = rows_of(&s);
+    let none = HashSet::new(); let v = build(&s, &rows, &Value::Null, &ctx(&none));
+    for id in ["needs", "running", "pinned"] {
+        let x = sec(&v, id);
+        assert_eq!((x["fold"].as_bool(), x["open"].as_bool(), x["toggle"].as_str()), (Some(true), Some(true), Some(shut_key(id).as_str())), "{id} folds, open at first");
+        assert_eq!(x["glyph"].as_str(), Some(section_glyph(id)), "{id} has its glyph"); assert!(!section_glyph(id).is_empty());
+        assert!(act(&s, &rows, "side-section", &shut_key(id), &json!({}), NOW).unwrap().open_toggle.as_deref() == Some(shut_key(id).as_str()), "{id}'s fold is a press the hub takes");
+    }
+    assert_eq!(sec(&v, "needs")["rows"][0]["glyph"], "circle-alert", "an approval");
+    assert_eq!(sec(&v, "running")["rows"][0]["glyph"], "circle-play");
+    assert_eq!((sec(&v, "recent")["glyph"].as_str(), sec(&v, "recent")["fold"].as_bool()), (None, Some(true)));
+    // shut: its head and count stay, its rows go; a search opens it again
+    let shut: HashSet<String> = [shut_key("needs"), shut_key("pinned")].into();
+    let v = build(&s, &rows, &Value::Null, &ctx(&shut));
+    assert_eq!((sec(&v, "needs")["open"].as_bool(), sec(&v, "needs")["count"].as_u64(), sec(&v, "needs")["rows"].as_array().unwrap().len()), (Some(false), Some(1), 0));
+    assert!(sec(&v, "pinned")["rows"].as_array().unwrap().is_empty() && sec(&v, "running")["open"] == true, "only what was shut");
+    let v = build(&s, &rows, &Value::Null, &Ctx { query: "T", ..ctx(&shut) });
+    assert_eq!(sec(&v, "needs")["open"], true, "a search lists every hit");
+    // a head with no rows does not fold (nothing to put away), and an unknown fold is refused
+    assert!(act(&s, &rows, "side-section", "sec:nonsense.shut", &json!({}), NOW).is_none());
+    // the words of a glyph, one per state (done has no circle-check glyph; the project badge leads Focus rows)
+    assert_eq!([glyph("needs", "question"), glyph("needs", "sign-in"), glyph("failed", ""), glyph("interrupted", ""), glyph("monitoring", ""), glyph("limit", ""), glyph("done", ""), glyph("idle", "")],
+        ["message-square", "user", "circle-x", "circle-pause", "radio", "clock", "", "circle"]);
+    assert_eq!((clean_summary("Thread summary: Added the port numbers"), clean_summary("  Summary: x "), clean_summary("Plain")), ("Added the port numbers".into(), "x".into(), "Plain".into()));
 }

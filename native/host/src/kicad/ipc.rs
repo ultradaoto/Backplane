@@ -1471,7 +1471,14 @@ pub async fn kicad_ipc_status_in(hub: &Arc<Hub>, thread: Option<&str>, path: &st
 /// (the hub's BOM edit with only the board, or nothing, open there: a GUI KiCad refuses OpenDocument).
 pub async fn kicad_ipc_headless(hub: &Arc<Hub>, path: &str, type_: &str, message: Value) -> Result<Value, String> {
     if let Some(why) = copy_ipc_refused(crate::copy::on(), type_) { return Err(why) }
-    run_on(hub, None, path, type_, message, false, false).await
+    run_on(hub, None, path, type_, message, false, false, false).await
+}
+/// One command of an agent's `kicad_edit` for the project's headless KiCad beside the editor's KiCad that has the project: only for a
+/// document that KiCad could not open for it and holds no unsaved edits of (`embed::file_edit_refused`). The headless KiCad writes and
+/// saves the file; the edit retires it after (`retire`) when it started it, so no second KiCad holds the project's locks.
+pub async fn kicad_ipc_beside(hub: &Arc<Hub>, thread: Option<&str>, path: &str, type_: &str, message: Value) -> Result<Value, String> {
+    if let Some(why) = copy_ipc_refused(crate::copy::on(), type_) { return Err(why) }
+    run_on(hub, thread, path, type_, message, false, false, true).await
 }
 /// Before an agent's SaveDocument through the open KiCad: Err(the answer) when nothing is to be written (KiCad says the document is
 /// unmodified; or the board's only change since it opened is KiCad's own load-time migration, which has no way back: lane P, bp.12.2,
@@ -1479,6 +1486,8 @@ pub async fn kicad_ipc_headless(hub: &Arc<Hub>, path: &str, type_: &str, message
 pub async fn save_gate(gui: &super::embed::GuiRoute, msg: &Value, path: &str, saves_board: bool) -> Result<Option<String>, Value> {
     let skip = |why: String| json!({"type": "kiapi.common.commands.SaveDocumentResponse", "message": {}, "not_saved": why});
     if super::savegate::modified(gui, &msg["document"]).await == Some(false) { return Err(skip(super::savegate::NOTHING_CHANGED.into())) }
+    // the file on disk is newer than the copy this KiCad loaded (an agent's shell write, or KiCad itself): saving the open copy would replace it
+    if let Some(why) = super::savegate::refuse_over_newer(path, true) { return Err(skip(why)) }
     if saves_board {
         if let Some((fp, zones, 0)) = super::coedit::load_migration_full(gui).await {
             return Err(skip(format!("{}; that is the board's only change since it opened, so it was not saved. Save your own change first (it is then saved with KiCad's, and the result says so).", super::coedit::load_migration_words(fp, zones))))
@@ -1490,8 +1499,8 @@ pub async fn save_gate(gui: &super::embed::GuiRoute, msg: &Value, path: &str, sa
 pub fn board_save(msg: &Value, path: &str) -> bool {
     match msg["document"]["type"].as_str() { Some(t) => t == "DOCTYPE_PCB", None => path.ends_with(".kicad_pcb") }
 }
-async fn run(hub: &Arc<Hub>, thread: Option<&str>, path: &str, ty: &str, msg: Value, status: bool) -> Result<Value, String> { run_on(hub, thread, path, ty, msg, status, true).await }
-async fn run_on(hub: &Arc<Hub>, thread: Option<&str>, path: &str, ty: &str, msg: Value, status: bool, gui_first: bool) -> Result<Value, String> {
+async fn run(hub: &Arc<Hub>, thread: Option<&str>, path: &str, ty: &str, msg: Value, status: bool) -> Result<Value, String> { run_on(hub, thread, path, ty, msg, status, true, false).await }
+async fn run_on(hub: &Arc<Hub>, thread: Option<&str>, path: &str, ty: &str, msg: Value, status: bool, gui_first: bool, beside: bool) -> Result<Value, String> {
     let msg = if msg.is_object() { msg } else { json!({}) }; // KIpc.msg: a missing message is {}
     let routed = super::canonical::route(path); let path = &routed; // main's copy, whichever thread named it
     let pro = pro_of(path);
@@ -1505,7 +1514,8 @@ async fn run_on(hub: &Arc<Hub>, thread: Option<&str>, path: &str, ty: &str, msg:
     }
     // a headless KiCad is never started beside the editor's KiCad for the same project (it would hold the project's and the document's locks:
     // bp.13 opens over them, bp.12.4 asks outside the pane): the hub's own edits go through the editor's KiCad (embed::open_hidden)
-    if !gui_first && !pro.is_empty() && super::embed::gui_route(&pro).is_some() && !headless_active(&pro).await {
+    // (`beside`: an agent's file edit of a document the editor's KiCad could not open, kicad_ipc_beside)
+    if !gui_first && !beside && !pro.is_empty() && super::embed::gui_route(&pro).is_some() && !headless_active(&pro).await {
         return Err(HEADLESS_BESIDE_EDITOR.into())
     }
     if let Some(gui) = (gui_first && !pro.is_empty()).then(|| super::embed::gui_route(&pro)).flatten() {
@@ -1551,10 +1561,11 @@ async fn run_on(hub: &Arc<Hub>, thread: Option<&str>, path: &str, ty: &str, msg:
         // did nothing, so going again is safe. Past READ_TASK_WAIT the agent is told in words what KiCad is busy with and to ask again.
         let o = if patient_of(ty) { super::embed::gui_call_patient(&gui, ty, msg, &actor, super::embed::READ_TASK_WAIT).await } else { super::embed::gui_call_as(&gui, ty, msg, &actor).await };
         if let Some(note) = held { log_fallback(hub, thread, &note).await; }
-        if commits && o["ok"].as_bool().unwrap_or(false) { super::embed::unsaved_update(&pro, |u| u.agent_committed()); }
-        // the hub's own record of an agent's change not on disk (KiCad does not mark a document modified for it)
-        if o["ok"].as_bool().unwrap_or(false) && thread.is_some_and(|t| !t.is_empty()) && writes_items(short, &msg_doc, commits) { super::embed::agent_changed(&pro, &doc_file(path, &pro)) }
         let ok = o["ok"].as_bool().unwrap_or(false);
+        if commits && ok { super::embed::unsaved_update(&pro, |u| u.agent_committed()); }
+        if ok && short == "SaveDocument" { super::savegate::remember_disk(path); }
+        // the hub's own record of an agent's change not on disk (KiCad does not mark a document modified for it)
+        if ok && thread.is_some_and(|t| !t.is_empty()) && writes_items(short, &msg_doc, commits) { super::embed::agent_changed(&pro, &doc_file(path, &pro)) }
         if !ok && short == "BeginCommit" { unpin() }
         if !ok && is_conn_error(&o) { super::embed::check_exited(&pro); }
         if !status && !ok && short == "BeginCommit" && is_timeout_error(&o) {
@@ -1664,7 +1675,7 @@ const GUI_WAIT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 90 });
 pub const HEADLESS_BESIDE_EDITOR: &str = "the editor's KiCad has this project open: no second KiCad is started for it (it would hold the project's locks); the change goes through the editor's KiCad";
 pub const STARTING_IN_EDITOR: &str = "KiCad is starting in the editor for this project: retry in a moment (no second KiCad is started meanwhile: it would hold the project's lock)";
 /// Whether the project's headless KiCad is running (starting or ready).
-async fn headless_active(pro: &str) -> bool {
+pub(crate) async fn headless_active(pro: &str) -> bool {
     let Some(i) = IPC.get() else { return false };
     info_on(i).await.lines().any(|l| { let mut f = l.split('|'); f.next() == Some(pro) && f.next().is_some_and(ks::active) })
 }
@@ -2992,7 +3003,9 @@ mod tests {
             let strong = {
                 let (cache, cli, rem_seen_ms) = (cache.clone(), cli.clone(), rem_seen_ms.clone());
                 std::thread::spawn(move || {
-                    cache.get_or_probe_at(&cli, Duration::from_millis(200), 1, std::time::Instant::now, |_, l, a, dl| {
+                    // 600 ms of its own: the weaker probe ends at least 110 ms into them, so at most 490 are left. (With 200 ms a loaded macOS
+                    // runner spent them all before the weaker probe ended, and the waiter timed out without a continuation: nothing to measure.)
+                    cache.get_or_probe_at(&cli, Duration::from_millis(600), 1, std::time::Instant::now, |_, l, a, dl| {
                         let dl = dl.expect("expected continuation deadline after weaker probe");
                         let rem = dl.saturating_duration_since(std::time::Instant::now()).as_millis() as usize;
                         rem_seen_ms.store(rem, Ordering::SeqCst);
@@ -3010,7 +3023,7 @@ mod tests {
             assert!(matches!(weak.join().unwrap(), ProbeOutcome::Timeout { .. }));
             assert!(matches!(strong.join().unwrap(), ProbeOutcome::Timeout { .. }));
             let rem = rem_seen_ms.load(Ordering::SeqCst);
-            assert!(rem < 115, "expected remaining continuation deadline < 115ms, got {rem}ms");
+            assert!(rem < 495, "expected remaining continuation deadline < 495ms, got {rem}ms");
         }
 
         #[cfg(unix)]

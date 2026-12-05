@@ -183,7 +183,8 @@ pub fn tall<E: Styled>(e: E) -> E { e.h(crate::scale::tpx(super::head::BTN_H)).f
 
 fn btn(cx: &mut Context<Backplane>, light: bool, id: String, label: String, on: bool, cmd: Command) -> AnyElement {
     let c = |n: &str| theme::color(light, n);
-    let d = tall(div().id(SharedString::from(id)).px_2().text_size(crate::scale::tpx(12.)).cursor_pointer().border_1());
+    let probe_id = id.clone();
+    let d = tall(crate::ui::with_rect(div().id(SharedString::from(id)), move || probe_id.clone()).px_2().text_size(crate::scale::tpx(12.)).cursor_pointer().border_1());
     let d = if on { d.bg(c("accent")).text_color(c("on-accent")).border_color(c("accent")) } else { d.bg(c("raise")).border_color(c("line")).hover(|s| s.bg(c("panel"))) };
     let cmd = std::cell::RefCell::new(Some(cmd));
     d.child(label).on_click(cx.listener(move |this, _, _, cx| { if let Some(Command::Action(a, v)) = cmd.borrow().as_ref().map(|c| match c { Command::Action(a, v) => Command::Action(a.clone(), v.clone()), _ => Command::Page(String::new()) }) { let _ = this.tx.try_send(Command::Action(a, v)); } cx.notify(); })).into_any_element()
@@ -344,6 +345,19 @@ fn pane_actions(cx: &mut Context<Backplane>, light: bool, thread: &Value, target
     if offer == KicadOffer::There { row = row.child(btn(cx, light, "kicad-open".into(), kicad_open_label(target.map(|t| t.addr.as_str()), thread["mark"]["name"].as_str()), false, kicad_open(viewer))); }
     row.child(close_button(cx, light)).into_any_element()
 }
+/// Full-width strip below the viewer header when the agent edited a `.kicad_pcb` not currently shown.
+fn follow_banner_bar(cx: &mut Context<Backplane>, light: bool, viewer: &Value) -> Option<AnyElement> {
+    if viewer["gerbers"] == true { return None }
+    let (msg, path) = super::follow::banner(&viewer["follow"])?;
+    let c = |n: &str| theme::color(light, n);
+    let mut bg = c("warn"); bg.a = 0.14;
+    Some(div().id("follow-banner").flex_none().w_full().flex().items_center().justify_between().gap_2()
+        .px_3().py_1().bg(bg).border_b_1().border_color(c("warn"))
+        .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap()
+            .text_size(crate::scale::tpx(12.)).text_color(c("warn")).child(msg))
+        .child(btn(cx, light, "follow-switch".into(), t("gpui.follow.switch"), true, Command::Action("follow-switch".into(), path)))
+        .into_any_element())
+}
 fn close_button(cx: &mut Context<Backplane>, light: bool) -> AnyElement {
     viewer_close(cx, light, None).into_any_element()
 }
@@ -392,6 +406,17 @@ fn header_actions(cx: &Context<Backplane>, light: bool, thread: &Value, target: 
             tools.push(status("follow-line", say, if f["paused"] == true { "warn" } else { "dim" }));
             if f["paused"] == true { tools.push(command(cx, "follow-resume", t("gpui.follow.resume"), false, "follow", "resume".into())); }
         }
+    }
+    // the rail's rare views, offered here instead of as rows of their own (the hub's `under`): Gerbers on the Board page (lit while the
+    // set is on show; pressed again, the board), Simulate on the Schematic page
+    let offered = |id: &str| viewer["rail"].as_array().is_some_and(|rows| rows.iter().any(|r| r["id"] == id && r["under"].is_string() && r["state"] != "disabled"));
+    if !diff_on && viewer["open"] == "board" && offered("gerbers") {
+        let mut tool = button(cx, "rail-gerbers", trs("Gerbers"), Press::Rail(if gerbers { "board" } else { "gerbers" }));
+        tool.active = gerbers;
+        tools.push(hint(tool, trs("Gerbers"), "G"));
+    }
+    if !diff_on && viewer["open"] == "schematic" && offered("simulation") && crate::viewers::kicad_pane::rail_simulation(viewer, crate::viewers::kicad_pane::can_embed(addr, thread)).is_some() {
+        tools.push(hint(button(cx, "rail-simulation", trs("Simulation"), Press::Simulate), trs("Simulation"), "I"));
     }
     match kicad_offer(edit_design(viewer, viewer["open"].as_str().unwrap_or("")), gerbers, diff_on, false, crate::viewers::kicad_pane::can_embed(addr, thread)) {
         KicadOffer::Pane => {
@@ -677,6 +702,7 @@ pub(super) fn plot_pane_inner(cx: &mut Context<Backplane>, light: bool, slot: us
         Some(a) => {
             let identity = if viewer["gerbers"] == true { a.identity.with_set_note(&frame.note) } else { a.identity };
             col = col.child(pane_header(light, identity, tools, a.controls));
+            if slot == 0 { col = col.children(follow_banner_bar(cx, light, viewer)); }
         }
 
         None => {}
@@ -1214,7 +1240,8 @@ pub fn page(cx: &mut Context<Backplane>, reg: &Reg, light: bool, files_ui: &supe
                 if let Some(board) = crate::viewers::boards::pane_tool(cx, light, viewer, &pv.boards) { tools.insert(0, board); }
                 pane_header(light, h.identity, tools, h.controls)
             };
-            div().size_full().flex().flex_col().child(bar).child(measured_body(model)).into_any_element()
+            let fb = if open == "3d" { follow_banner_bar(cx, light, viewer) } else { None };
+            div().size_full().flex().flex_col().child(bar).children(fb).child(measured_body(model)).into_any_element()
         }
         else if open == "browser" { match browser { Some(b) => div().size_full().child(b.clone()).into_any_element(), None => { let h = header(cx); pane_body_state(light, &super::panestate::PaneState::empty(trs("The browser page needs a connected hub."), String::new()), Some(pane_header(light, h.identity, vec![], h.controls)), None) } } }
         else { let a = if migrated { let h = header(cx); pane_header(light, h.identity, vec![], h.controls) } else { bar(light).child(div().flex_1()).child(acts(cx)).into_any_element() }; let secs = pv.loading.track_now(&format!("open:{open}")); pane_body_state(light, &super::panestate::PaneState::loading(super::panestate::loading_line(&trs("Opening…"), secs, 0)), Some(a), None) };

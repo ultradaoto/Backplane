@@ -21,6 +21,7 @@ run() { # name, args for the test, then the app sources
   echo "ok $name"
 }
 run hub-list HubListTests.swift "$ROOT/test/mobile/hubs_cases.json" HubList.swift
+run enterprise EnterpriseLogicTests.swift "$ROOT/test/mobile/enterprise_cases.json" EnterpriseLogic.swift
 run thread-groups ThreadGroupsTests.swift "" ThreadGroups.swift
 run badge-symbols BadgeSymbolsTests.swift "$ROOT/native/host/src/present/badge.rs" BadgeSymbols.swift
 run provider-mark ProviderMarkTests.swift "" ProviderMark.swift
@@ -44,6 +45,8 @@ run mcp-page McpPageTests.swift "" McpPage.swift
 run cat-pick CatPickTests.swift "" CatPick.swift
 run reply-images ReplyImagesTests.swift "" ReplyImages.swift
 run reply-draft ReplyDraftTests.swift "" ReplyDraft.swift
+run message-delete MessageDeleteTests.swift "" MessageDelete.swift
+run mgmt-logic MgmtLogicTests.swift "" MgmtLogic.swift
 run viewer-rail ViewerRailTests.swift "" ViewerRail.swift
 run hub-restart HubRestartTests.swift "" HubRestart.swift
 run link-grammar LinkGrammarTests.swift "" DataLinkGrammar.swift

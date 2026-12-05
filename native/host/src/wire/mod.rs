@@ -226,6 +226,10 @@ pub async fn http(hub: &Hub, mut s: TcpStream, mut req: Req) -> Result<()> {
             // DEFAULT-DENY: the credential is checked here for every route unless its handler says `own_auth`
             Some(h) if h.own_auth() || hub.auth.allowed(&req) => { let r = h.call_with(&hub.arc(), &req, hub.fresh_client()).await; response_for(r.status, &r.ctype, &r.extra, &r.body) }
             Some(_) => response_for("401 Unauthorized", "text/plain; charset=utf-8", &format!("Cache-Control: private, no-store\r\n{}", crate::files::serve::MEDIA_SECURITY_HEADERS), b"this Backplane needs its pairing token"),
+            // The routes between the owner's machines (/far/rpc, /far/push, /far/log, /far/tunnel) are registered a moment after the hub
+            // starts serving, once the mirrors are open (net::farhttp_start). A linked machine that asks in that moment is told "not yet",
+            // which it tries again; "not found" would be the owner's answer, and a message held for this machine would be given up for good.
+            None if other.starts_with("/far/") => response("503 Service Unavailable", "text/plain; charset=utf-8", "Retry-After: 2\r\nCache-Control: no-store\r\n", b"not ready yet"),
             None => response("404 Not Found", "text/plain; charset=utf-8", "", b"not found"),
         },
     };
@@ -249,6 +253,9 @@ pub fn live_notice(seen: &(String, usize), thread: &str, len: usize, since: Dura
 pub const LIVE_SHARE: u32 = 8;
 pub const LIVE_SLOWEST: Duration = Duration::from_secs(2);
 pub fn live_gap(cost: Duration) -> Duration { (cost * LIVE_SHARE).clamp(LIVE_EVERY, LIVE_SLOWEST) }
+/// Coalescing window for `view.changed` notices after a log/view change: 50 ms when pictures are cheap,
+/// scaling up with the last picture's cost (capped at 500 ms) so heavy rooms/views do not starve clicks or GPU frames.
+pub fn change_gap(cost: Duration) -> Duration { cost.clamp(Duration::from_millis(50), Duration::from_millis(500)) }
 pub fn live_notice_every(seen: &(String, usize), thread: &str, len: usize, since: Duration, every: Duration) -> Tell {
     if thread.is_empty() || (seen.0 == thread && seen.1 == len) { return Tell::No }
     // a view that just came to this thread and has seen none of its text: nothing to tell while there is none
@@ -269,6 +276,7 @@ pub async fn socket_inner(hub: Arc<Hub>, s: TcpStream, cbor_wanted: bool, token:
     let (mut conn, mut greeting) = hub.connect(cbor_wanted);
     if let (Some(c), Some(o)) = (z, greeting.as_object_mut()) { o.insert("z".into(), json!(c)); }
     conn.local_view_socket = local_view_socket;
+    if local_view_socket { crate::settings::signin_remote::note_local(conn.client) }
     let mut outbox = hub.attach(conn.client);
     struct Detach(Arc<Hub>, u64); impl Drop for Detach { fn drop(&mut self) { self.0.detach(self.1) } }
     let _detach = Detach(hub.clone(), conn.client);
@@ -284,6 +292,8 @@ pub async fn socket_inner(hub: Arc<Hub>, s: TcpStream, cbor_wanted: bool, token:
     let (mut live, mut live_at): ((String, usize), tokio::time::Instant) = (Default::default(), tokio::time::Instant::now());
     // what the view's last picture cost the hub: it sets how far apart the notices of streamed text come (`live_gap`)
     let mut cost = Duration::ZERO;
+    // the highest revision we already notified this connection about since its last `view.*` reply: avoids spamming duplicate `view.changed` frames while a client has not yet fetched `view.update`
+    let mut notified_rev: u64 = 0;
     loop {
         tokio::select! {
             m = rx.next() => {
@@ -295,13 +305,18 @@ pub async fn socket_inner(hub: Arc<Hub>, s: TcpStream, cbor_wanted: bool, token:
                 let lens = v.get("m").and_then(Value::as_str).filter(|m| m.starts_with("view.")).map(|_| hub.live_lens());
                 let asked = std::time::Instant::now();
                 for f in hub.request(&mut conn, &v).await { tx.send(pack(&conn, &f)).await?; }
-                if lens.is_some() { cost = asked.elapsed(); }
+                if lens.is_some() { cost = asked.elapsed(); notified_rev = conn.lastrev; due = None; }
                 if let Some(lens) = lens { let th = crate::session::shown_thread(conn.client, &conn.target); let n = lens.iter().find(|(t, _)| *t == th).map_or(0, |x| x.1); live = (th, n); }
             }
-            n = changes.recv() => { match n { Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => if due.is_none() && !conn.view_id.is_empty() { due = Some(tokio::time::Instant::now() + Duration::from_millis(50)) }, Err(_) => return Ok(()) } }
+            n = changes.recv() => { match n { Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => if due.is_none() && !conn.view_id.is_empty() { due = Some(tokio::time::Instant::now() + change_gap(cost)) }, Err(_) => return Ok(()) } }
             _ = async { match due { Some(t) => tokio::time::sleep_until(t).await, None => std::future::pending().await } } => {
                 due = None; let rev = hub.revision().await;
-                if rev != conn.lastrev { tx.send(pack(&conn, &hub.notice(&conn, rev))).await?; }
+                if rev != conn.lastrev {
+                    if notified_rev <= conn.lastrev {
+                        tx.send(pack(&conn, &hub.notice(&conn, rev))).await?;
+                        notified_rev = rev;
+                    }
+                }
                 else {
                     // streamed text is no log line, so the revision stands still while a reply is written: the view showing that thread is told as its text grows
                     let th = crate::session::shown_thread(conn.client, &conn.target); let n = hub.live_text_len(&th); let now = tokio::time::Instant::now();

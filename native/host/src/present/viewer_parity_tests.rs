@@ -93,6 +93,8 @@ fn strip_additive_2a(mut v: Value) -> Value {
             for entry in rail {
                 if let Some(eo) = entry.as_object_mut() {
                     eo.remove("present");
+                    // additive since the rail's fold and live signals (present/rail.rs): main's snapshot has none of them
+                    eo.remove("fold"); eo.remove("under"); eo.remove("badge");
                 }
             }
         }
@@ -101,10 +103,13 @@ fn strip_additive_2a(mut v: Value) -> Value {
 }
 
 fn snap_step(st: &State, sess: &Value, cmds: &[Value], root: &str) -> Value {
+    // `@rp.last` (the Review tab last on show) is additive since the rail's Review follows its badge: main's snapshot has none
+    let mut drafts = normalize(&sess["drafts"], root);
+    if let Some(o) = drafts.as_object_mut() { o.retain(|k, _| !k.starts_with("@rp.last:")); }
     let v = viewer::viewer_json(st, &json!({}), sess).expect("viewer_json must succeed");
     json!({
         "cmds": normalize(&Value::Array(cmds.to_vec()), root),
-        "drafts": normalize(&sess["drafts"], root),
+        "drafts": drafts,
         "info": normalize(&sess["info"], root),
         "viewer": normalize(&strip_additive_2a(v), root),
     })
@@ -377,9 +382,38 @@ fn load_snapshot() -> Value {
     snap
 }
 
+/// The rail's intended differences from the legacy snapshot, applied to its `rail` arrays before comparing: the removed duplicate
+/// `commands` entry is dropped and Mech moves into the design views.
+fn strip_removed_commands_rail(v: &mut Value) {
+    match v {
+        Value::Array(arr) => for x in arr { strip_removed_commands_rail(x); },
+        Value::Object(map) => {
+            if let Some(Value::Array(rail)) = map.get_mut("rail") {
+                rail.retain(|e| e.get("id").and_then(Value::as_str) != Some("commands"));
+                // Mech is a design view since the rail regroup: main's snapshot has it after Split in group "layout"; here it follows 3D in "design"
+                let at = |rail: &[Value], id: &str| rail.iter().position(|e| e.get("id").and_then(Value::as_str) == Some(id));
+                if let (Some(m), Some(_)) = (at(rail, "mech"), at(rail, "3d")) {
+                    let mut mech = rail.remove(m); mech["group"] = json!("design");
+                    let d = at(rail, "3d").unwrap(); rail.insert(d + 1, mech);
+                }
+            }
+            for x in map.values_mut() { strip_removed_commands_rail(x); }
+        }
+        _ => {}
+    }
+}
+
 #[test]
 fn legacy_single_page_flows_match_origin_main_snapshot() {
-    let expected = load_snapshot()["flows"].clone();
+    let mut expected = load_snapshot()["flows"].clone();
+    strip_removed_commands_rail(&mut expected);
+    // #1882: picked-board Split now passes the selected board's root schematic as `tree` instead of `""`.
+    if let Some(cmd) = expected["picked_board_split"][1]["cmds"][0]["text"].as_str().map(str::to_string) {
+        expected["picked_board_split"][1]["cmds"][0]["text"] = json!(cmd.replace(
+            "\"tree\":\"\",\"board\":\"<ROOT>/alt/alt.kicad_pcb\"",
+            "\"tree\":\"<ROOT>/alt/alt.kicad_sch\",\"board\":\"<ROOT>/alt/alt.kicad_pcb\""
+        ));
+    }
     let actual = record_all_flows();
     let mut diffs = Vec::new();
     diff_paths(&expected, &actual, "", &mut diffs);
@@ -391,7 +425,8 @@ fn legacy_single_page_flows_match_origin_main_snapshot() {
 #[test]
 fn agent_show_from_idle_matches_main_view_for_each_kind() {
     let _shows = viewer::shows_shared(); // the process's show table (viewer::SHOWS_TEST_LOCK)
-    let expected = load_snapshot()["flows"].clone();
+    let mut expected = load_snapshot()["flows"].clone();
+    strip_removed_commands_rail(&mut expected);
     let want = expected["agent_show_each_kind"].as_array().expect("agent_show_each_kind flow");
     let (_td, root, _rp, st) = fixture();
     // the desktop's show: the kind, and the part only for Mech (a tab-joined wire value, as main's `view`)
