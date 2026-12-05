@@ -6,8 +6,9 @@ import { t, trs } from "./i18n";
 import { renderMarkdown, type MarkdownFileLink } from "./md";
 import { parseProposal, ProposalModalController } from "./proposal-modal";
 import type { NoProviderNotice } from "./provider-notice";
-import type { ThreadItem } from "./sidebar";
+import { CHATS, type ThreadItem } from "./sidebar";
 import { splitUserModelRefs, type MessageRef } from "./user-refs";
+import { DeleteAsk, entryDeletable } from "./message-delete";
 
 export interface EntryTool { name: string; summary?: string; state?: string; }
 export interface EntryAsk {
@@ -29,6 +30,34 @@ export interface EntryAttachment {
   path?: string;
   previewUrl?: string;
 }
+import { attachedFileUrl, isVideoAttachment } from "./video-attach";
+
+export interface EntryAttachedFile {
+  name: string;
+  path: string;
+}
+export { attachedFileUrl, isVideoAttachment };
+export interface EntryPushItem {
+  kind: string;
+  badge: string;
+  tone: string;
+  title: string;
+  body?: string;
+  source?: string;
+  ref?: string;
+  refLabel?: string;
+  refUrl?: string;
+  checks?: string;
+  next?: string;
+  at?: number;
+}
+export interface EntryPush {
+  v?: number;
+  urgent?: boolean;
+  acked?: boolean;
+  summary?: string;
+  items: EntryPushItem[];
+}
 export interface EntryItem {
   id: string;
   h?: string;
@@ -43,10 +72,12 @@ export interface EntryItem {
   agentOnly?: boolean;
   tool?: EntryTool;
   ask?: EntryAsk;
+  push?: EntryPush;
   replyTo?: { id: string; quote: string };
   refs?: MessageRef[];
   images?: string[];
   attachments?: EntryAttachment[];
+  attached?: EntryAttachedFile[];
   files?: MarkdownFileLink[];
 }
 export interface ReviewBar { on?: boolean; text?: string; button?: string; }
@@ -63,10 +94,15 @@ export interface ChatCallbacks {
   onToggleReview: (nextOn: boolean) => void;
   onUnansweredAction: (action: string, value: string) => void;
   onReplyEntry: (entry: EntryItem) => void;
+  /** feature `delete`: the confirmed Delete of a message (the hub's `message.delete`); absent or false from `canDeleteEntries`: no trash is drawn */
+  onDeleteEntry?: (entry: EntryItem) => void;
+  canDeleteEntries?: () => boolean;
   onOpenAccounts?: () => void;
   /** a reply's quote: go to the message it answers, reading older pages until it is loaded */
   onGoToEntry?: (entryId: string) => void;
   onOpenLink?: (href: string, project?: string) => void;
+  onAckPush?: (id: string, acked: boolean) => void;
+  onAckAllPush?: (threadId: string) => void;
   onLoadImage: (entryId: string, path: string) => Promise<{ url?: string; mime?: string; data?: string } | null>;
 }
 
@@ -257,14 +293,168 @@ function isHiddenSystemNote(e: EntryItem): boolean {
   return false;
 }
 
+export interface VirtualWindow {
+  start: number;
+  end: number;
+  topPx: number;
+  bottomPx: number;
+  totalPx: number;
+}
+
+export const VIRTUAL_OVERSCAN_PX = 800;
+export const VIRTUAL_FALLBACK_WINDOW = 60;
+const ROW_CACHE_MAX = 256;
+
+/**
+ * Pure windowed-range calculator for virtualized chat timelines.
+ * Given per-row heights, computes the `[start, end]` inclusive slice covering
+ * `[scrollTop - overscanPx, scrollTop + viewportHeight + overscanPx]`, plus
+ * top/bottom spacer heights. When `viewportHeight <= 0` (e.g. headless DOM or
+ * hidden tab), bounds mounted rows to `fallbackWindow` around the tail (or
+ * `forceIncludeIdx` when jumping to an earlier entry).
+ */
+export function computeVirtualWindow(
+  heights: readonly number[],
+  scrollTop: number,
+  viewportHeight: number,
+  overscanPx = VIRTUAL_OVERSCAN_PX,
+  fallbackWindow = VIRTUAL_FALLBACK_WINDOW,
+  forceIncludeIdx = -1,
+): VirtualWindow {
+  const n = heights.length;
+  if (n === 0) return { start: 0, end: -1, topPx: 0, bottomPx: 0, totalPx: 0 };
+
+  const prefix = new Float64Array(n + 1);
+  for (let i = 0; i < n; i++) {
+    prefix[i + 1] = prefix[i] + (heights[i] > 0 ? heights[i] : 80);
+  }
+  const totalPx = prefix[n];
+
+  if (viewportHeight <= 0) {
+    const win = Math.max(1, fallbackWindow);
+    let start: number;
+    let end: number;
+    if (forceIncludeIdx >= 0 && forceIncludeIdx < n) {
+      const half = Math.floor(win / 2);
+      start = Math.max(0, Math.min(n - win, forceIncludeIdx - half));
+      end = Math.min(n - 1, start + win - 1);
+    } else {
+      start = Math.max(0, n - win);
+      end = n - 1;
+    }
+    return {
+      start,
+      end,
+      topPx: prefix[start],
+      bottomPx: Math.max(0, totalPx - prefix[end + 1]),
+      totalPx,
+    };
+  }
+
+  const loPx = Math.max(0, scrollTop - overscanPx);
+  const hiPx = Math.max(loPx, scrollTop + viewportHeight + overscanPx);
+
+  // Binary search first i where prefix[i + 1] > loPx
+  let lo = 0;
+  let hi = n - 1;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (prefix[mid + 1] <= loPx) lo = mid + 1;
+    else hi = mid;
+  }
+  let start = lo;
+
+  // Binary search last i where prefix[i] < hiPx
+  lo = start;
+  hi = n - 1;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >>> 1;
+    if (prefix[mid] < hiPx) lo = mid;
+    else hi = mid - 1;
+  }
+  let end = lo;
+
+  if (forceIncludeIdx >= 0 && forceIncludeIdx < n) {
+    if (forceIncludeIdx < start) start = forceIncludeIdx;
+    if (forceIncludeIdx > end) end = forceIncludeIdx;
+  }
+
+  return {
+    start,
+    end,
+    topPx: prefix[start],
+    bottomPx: Math.max(0, totalPx - prefix[end + 1]),
+    totalPx,
+  };
+}
+
+type DisplayRow =
+  | { kind: "fold"; key: string; firstId: string; run: EntryItem[] }
+  | { kind: "entry"; key: string; entry: EntryItem; prevUserAt?: number };
+
+interface CachedRow {
+  fp: string;
+  el: HTMLElement;
+  liveBody?: HTMLElement;
+}
+
+function fnv1a32(s: string): number {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return h >>> 0;
+}
+
+const entryTextHashCache = new WeakMap<EntryItem, string>();
+function entryTextDigest(entry: EntryItem): string {
+  if (entry.h && !entry.live) return entry.h;
+  if (!entry.live) {
+    const cached = entryTextHashCache.get(entry);
+    if (cached !== undefined) return cached;
+  }
+  const txt = entry.text || "";
+  const digest = `${txt.length}:${fnv1a32(txt).toString(36)}`;
+  if (!entry.live) entryTextHashCache.set(entry, digest);
+  return digest;
+}
+
+function estimateRowHeight(row: DisplayRow, isOpenFold: boolean): number {
+  if (row.kind === "fold") {
+    return isOpenFold ? Math.min(600, 44 + row.run.length * 28) : 40;
+  }
+  const e = row.entry;
+  if (e.kind === "ask") return 180;
+  const len = (e.text || "").length;
+  const imgExtra = ((e.images?.length ?? 0) + (e.attachments?.length ?? 0) + (e.attached?.length ?? 0)) * 180;
+  if (e.kind === "user") {
+    return Math.min(480, Math.max(64, 48 + Math.ceil(len / 60) * 20)) + imgExtra;
+  }
+  return Math.min(720, Math.max(84, 56 + Math.ceil(len / 72) * 20)) + imgExtra;
+}
+
 export class ChatView {
   private bannerEl: HTMLElement;
+  private pushBannerEl: HTMLElement;
+  private pushToastEl: HTMLElement;
+  private pushToastTimer = 0;
   private scrollEl: HTMLElement;
   private listEl: HTMLElement;
+  private topSpacerEl: HTMLElement;
+  private bottomSpacerEl: HTMLElement;
   private olderBtn: HTMLButtonElement;
   private cb: ChatCallbacks;
   private thread: ThreadItem | null = null;
   private entries: EntryItem[] = [];
+  private displayRows: DisplayRow[] = [];
+  private rowHeights = new Map<string, number>();
+  private rowCache = new Map<string, CachedRow>();
+  private lastWindow: VirtualWindow = { start: 0, end: -1, topPx: 0, bottomPx: 0, totalPx: 0 };
+  private scrollRafId = 0;
+  private liveRafId = 0;
+  private pendingLiveIds = new Set<string>();
+  private pendingLiveScrollBottom = false;
   private hasMore = false;
   private loadingOlder = false;
   private review: ReviewBar | null = null;
@@ -276,6 +466,7 @@ export class ChatView {
   private pinnedToBottom = true;
   private openFolds = new Set<string>();
   private planExpanded = new Set<string>();
+  private expandedPush = new Set<string>();
   private planRevisingId = "";
   private planReviseDrafts = new Map<string, string>();
   private proposalModal: ProposalModalController;
@@ -286,6 +477,12 @@ export class ChatView {
 
     this.bannerEl = document.createElement("div");
     this.bannerEl.className = "bp-thread-banners";
+
+    this.pushBannerEl = document.createElement("div");
+    this.pushBannerEl.className = "bp-push-summary-bar bp-hidden";
+
+    this.pushToastEl = document.createElement("div");
+    this.pushToastEl.className = "bp-push-toast bp-hidden";
 
     this.scrollEl = document.createElement("div");
     this.scrollEl.className = "bp-timeline-scroll";
@@ -303,23 +500,28 @@ export class ChatView {
       }
     });
 
-    // Load older messages automatically on scroll near top (matching desktop paging)
-    // and track whether the viewport is pinned to the latest message so resizes
-    // (e.g. narrow 390px layout or composer wrap) never clip the last entry under the composer.
+    // Load older messages automatically on scroll near top (matching desktop paging),
+    // coalesce virtual-window updates to 1/frame, and track whether the viewport is
+    // pinned to the latest message so resizes never clip the last entry under the composer.
     this.scrollEl.addEventListener("scroll", () => {
       this.pinnedToBottom = this.isNearBottom();
-      if (this.hasMore && !this.loadingOlder && this.scrollEl.scrollTop < 48) {
+      if (this.hasMore && !this.loadingOlder && this.scrollEl.scrollTop < 240) {
         this.loadingOlder = true;
         this.cb.onLoadOlder();
       }
-    });
+      this.scheduleScrollReconcile();
+    }, { passive: true });
 
     if (typeof ResizeObserver !== "undefined") {
       let lastHeight = 0;
       const ro = new ResizeObserver(() => {
         const h = this.scrollEl.clientHeight;
-        if (lastHeight > 0 && h !== lastHeight && this.pinnedToBottom) {
-          this.scrollToBottom();
+        if (lastHeight > 0 && h !== lastHeight) {
+          if (this.pinnedToBottom) {
+            this.reconcileWindow(true);
+          } else {
+            this.scheduleScrollReconcile();
+          }
         }
         lastHeight = h;
       });
@@ -329,9 +531,79 @@ export class ChatView {
     this.listEl = document.createElement("div");
     this.listEl.className = "bp-timeline-list";
 
+    this.topSpacerEl = document.createElement("div");
+    this.topSpacerEl.className = "bp-virtual-spacer";
+    this.topSpacerEl.setAttribute("aria-hidden", "true");
+    this.topSpacerEl.style.height = "0px";
+    this.topSpacerEl.style.flexShrink = "0";
+
+    this.bottomSpacerEl = document.createElement("div");
+    this.bottomSpacerEl.className = "bp-virtual-spacer";
+    this.bottomSpacerEl.setAttribute("aria-hidden", "true");
+    this.bottomSpacerEl.style.height = "0px";
+    this.bottomSpacerEl.style.flexShrink = "0";
+
     attachTimelineCopyHandler(this.scrollEl);
     this.scrollEl.append(this.olderBtn, this.listEl);
-    container.append(this.bannerEl, this.scrollEl);
+    container.append(this.bannerEl, this.pushBannerEl, this.pushToastEl, this.scrollEl);
+  }
+
+  private resetRowCaches(): void {
+    if (this.scrollRafId && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(this.scrollRafId);
+    }
+    this.scrollRafId = 0;
+    if (this.liveRafId && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(this.liveRafId);
+    }
+    this.liveRafId = 0;
+    this.pendingLiveIds.clear();
+    this.pendingLiveScrollBottom = false;
+    this.displayRows = [];
+    this.rowHeights.clear();
+    this.rowCache.clear();
+    this.liveNodes.clear();
+    this.lastWindow = { start: 0, end: -1, topPx: 0, bottomPx: 0, totalPx: 0 };
+  }
+
+  private scheduleScrollReconcile(): void {
+    if (this.displayRows.length === 0) return;
+    if (typeof requestAnimationFrame !== "function") {
+      this.reconcileWindow(false);
+      return;
+    }
+    if (this.scrollRafId) return;
+    this.scrollRafId = requestAnimationFrame(() => {
+      this.scrollRafId = 0;
+      if (this.displayRows.length > 0) this.reconcileWindow(false);
+    });
+  }
+
+  /** Diagnostic stats for tests and performance benchmarks. */
+  public getVirtualStats(): {
+    totalEntries: number;
+    totalRows: number;
+    mountedRows: number;
+    cacheSize: number;
+    windowStart: number;
+    windowEnd: number;
+  } {
+    const mounted = this.lastWindow.end >= this.lastWindow.start
+      ? this.lastWindow.end - this.lastWindow.start + 1
+      : 0;
+    return {
+      totalEntries: this.entries.length,
+      totalRows: this.displayRows.length,
+      mountedRows: mounted,
+      cacheSize: this.rowCache.size,
+      windowStart: this.lastWindow.start,
+      windowEnd: this.lastWindow.end,
+    };
+  }
+
+  private allowsRelativePaths(): boolean {
+    const p = this.thread?.project ?? "";
+    return Boolean(p && p !== CHATS && p !== "scratch");
   }
 
   public showProposalError(askId: string, msg: string): boolean {
@@ -346,7 +618,7 @@ export class ChatView {
     this.review = null;
     this.unanswered = null;
     this.btwNote = null;
-    this.liveNodes.clear();
+    this.resetRowCaches();
     this.openFolds.clear();
     this.planExpanded.clear();
     this.planRevisingId = "";
@@ -368,7 +640,7 @@ export class ChatView {
     this.review = null;
     this.unanswered = null;
     this.btwNote = null;
-    this.liveNodes.clear();
+    this.resetRowCaches();
     this.openFolds.clear();
     this.planExpanded.clear();
     this.planRevisingId = "";
@@ -397,6 +669,8 @@ export class ChatView {
     const savedScroll = this.scrollEl.scrollTop;
     this.olderBtn.textContent = t("android.load.earlier", "Load earlier");
     this.renderBanners();
+    this.rowCache.clear();
+    this.liveNodes.clear();
     if (this.thread && this.entries.length > 0) {
       this.renderEntries(false);
     }
@@ -410,7 +684,10 @@ export class ChatView {
     review: ReviewBar | null,
     unanswered: UnansweredNotice | null,
   ): void {
-    if ((this.thread?.id ?? "") !== (thread?.id ?? "")) {
+    const switching = (this.thread?.id ?? "") !== (thread?.id ?? "");
+    if (switching) {
+      this.resetRowCaches();
+      this.openFolds.clear();
       this.planExpanded.clear();
       this.planRevisingId = "";
       this.planReviseDrafts.clear();
@@ -453,13 +730,39 @@ export class ChatView {
 
   public prependEntries(older: EntryItem[], hasMore: boolean): void {
     this.loadingOlder = false;
-    const prevHeight = this.scrollEl.scrollHeight;
+    const prevScrollHeight = this.scrollEl.scrollHeight;
+    const prevScrollTop = this.scrollEl.scrollTop;
+    const prevRowCount = this.displayRows.length;
+    const prevFirstKey = this.displayRows[0]?.key ?? "";
     const seen = new Set(this.entries.map((e) => e.id));
     const add = older.filter((e) => !isHiddenSystemNote(e) && !seen.has(e.id));
     this.entries = [...add, ...this.entries];
     this.hasMore = hasMore;
-    this.renderEntries(false);
-    this.scrollEl.scrollTop += this.scrollEl.scrollHeight - prevHeight;
+
+    if (add.length === 0) {
+      this.olderBtn.classList.toggle("bp-hidden", !this.hasMore);
+      return;
+    }
+
+    this.rebuildDisplayRows();
+    this.renderPushSummaryBar();
+    const addedRows = prevFirstKey
+      ? Math.max(0, this.displayRows.findIndex((r) => r.key === prevFirstKey))
+      : Math.max(0, this.displayRows.length - prevRowCount);
+
+    let addedPx = 0;
+    for (let i = 0; i < addedRows; i++) {
+      addedPx += this.heightOf(this.displayRows[i]);
+    }
+
+    if (this.scrollEl.clientHeight > 0 && addedPx > 0) {
+      this.scrollEl.scrollTop = prevScrollTop + addedPx;
+      this.reconcileWindow(false);
+    } else {
+      this.reconcileWindow(false);
+      const delta = this.scrollEl.scrollHeight - prevScrollHeight;
+      if (delta > 0) this.scrollEl.scrollTop = prevScrollTop + delta;
+    }
   }
 
   public clearLoadingOlder(): void {
@@ -480,7 +783,24 @@ export class ChatView {
 
   /** Scroll to a message (a reply's quote) and flash it; false when it is not loaded. */
   public goTo(entryId: string): boolean {
-    const el = this.scrollEl.querySelector<HTMLElement>(`[data-entry-id="${CSS.escape(entryId)}"]`);
+    const idx = this.displayRows.findIndex(
+      (r) => r.key === entryId || (r.kind === "fold" && r.run.some((e) => e.id === entryId)),
+    );
+    if (idx < 0) return false;
+
+    const targetRow = this.displayRows[idx];
+    let el = this.scrollEl.querySelector<HTMLElement>(`[data-entry-id="${CSS.escape(entryId)}"]`)
+      ?? this.scrollEl.querySelector<HTMLElement>(`[data-entry-id="${CSS.escape(targetRow.key)}"]`);
+
+    if (!el) {
+      let offsetPx = 0;
+      for (let i = 0; i < idx; i++) offsetPx += this.heightOf(this.displayRows[i]);
+      const vh = this.scrollEl.clientHeight || 600;
+      this.scrollEl.scrollTop = Math.max(0, offsetPx - Math.floor(vh / 3));
+      this.reconcileWindow(false, idx);
+      el = this.scrollEl.querySelector<HTMLElement>(`[data-entry-id="${CSS.escape(entryId)}"]`)
+        ?? this.scrollEl.querySelector<HTMLElement>(`[data-entry-id="${CSS.escape(targetRow.key)}"]`);
+    }
     if (!el) return false;
     el.scrollIntoView({ block: "center", behavior: "smooth" });
     el.classList.remove("bp-entry-flash");
@@ -491,9 +811,12 @@ export class ChatView {
   }
 
   public removeEntry(entryId: string): void {
+    if (this.deleteAsk.asking === entryId) this.deleteAsk.clear();
     const next = this.entries.filter((e) => e.id !== entryId);
     if (next.length !== this.entries.length) {
       this.entries = next;
+      this.rowCache.delete(entryId);
+      this.rowHeights.delete(entryId);
       this.renderEntries(false);
     }
   }
@@ -511,11 +834,49 @@ export class ChatView {
     entry.live = true;
     const node = this.liveNodes.get(entryId);
     if (node) {
-      node.replaceChildren(renderMarkdown(entry.text, { onOpenLink: this.cb.onOpenLink, files: entry.files }));
-      if (atBottom) this.scrollToBottom();
+      this.pendingLiveIds.add(entryId);
+      if (atBottom) this.pendingLiveScrollBottom = true;
+      if (typeof requestAnimationFrame === "function") {
+        if (!this.liveRafId) {
+          this.liveRafId = requestAnimationFrame(() => {
+            this.liveRafId = 0;
+            this.flushPendingLiveText();
+          });
+        }
+      } else {
+        this.flushPendingLiveText();
+      }
     } else {
       this.renderEntries(atBottom);
     }
+  }
+
+  private flushPendingLiveText(): void {
+    if (this.pendingLiveIds.size === 0) return;
+    const ids = Array.from(this.pendingLiveIds);
+    const shouldScroll = this.pendingLiveScrollBottom;
+    this.pendingLiveIds.clear();
+    this.pendingLiveScrollBottom = false;
+
+    for (const entryId of ids) {
+      const entry = this.entries.find((e) => e.id === entryId);
+      const node = this.liveNodes.get(entryId);
+      if (!entry || !node) continue;
+      node.replaceChildren(
+        renderMarkdown(entry.text, {
+          onOpenLink: this.cb.onOpenLink,
+          files: entry.files,
+          allowRelativePaths: this.allowsRelativePaths(),
+        }),
+      );
+      const cached = this.rowCache.get(entryId);
+      if (cached) {
+        const row = this.displayRows.find((r) => r.key === entryId);
+        if (row) cached.fp = this.rowFingerprint(row);
+        if (cached.el.offsetHeight > 0) this.rowHeights.set(entryId, cached.el.offsetHeight);
+      }
+    }
+    if (shouldScroll) this.scrollToBottom();
   }
 
   private isNearBottom(): boolean {
@@ -613,7 +974,7 @@ export class ChatView {
       q.className = "bp-dim";
       q.textContent = `/btw ${this.btwNote.q}`;
       const a = document.createElement("div");
-      a.appendChild(renderMarkdown(this.btwNote.a, { onOpenLink: this.cb.onOpenLink }));
+      a.appendChild(renderMarkdown(this.btwNote.a, { onOpenLink: this.cb.onOpenLink, allowRelativePaths: this.allowsRelativePaths() }));
       body.append(q, a);
       const close = document.createElement("button");
       close.type = "button";
@@ -624,6 +985,51 @@ export class ChatView {
       frag.appendChild(box);
     }
     this.bannerEl.replaceChildren(frag);
+  }
+
+  /** The message whose Delete was pressed once (message-delete.ts): Delete and Cancel show in its slot. */
+  private readonly deleteAsk = new DeleteAsk();
+
+  /** Delete under a message: a trash shown while the pointer is on the row (always laid out, so nothing moves), then Delete / Cancel in place. */
+  private makeDeleteSlot(entry: EntryItem): HTMLElement | null {
+    if (!this.cb.onDeleteEntry || this.cb.canDeleteEntries?.() === false || !entryDeletable(entry)) return null;
+    if (this.deleteAsk.slot(entry.id) === "confirm") {
+      const box = document.createElement("span");
+      box.className = "bp-entry-del-ask";
+      box.setAttribute("data-testid", `entry-delete-ask-${entry.id}`);
+      const go = document.createElement("button");
+      go.type = "button";
+      go.className = "bp-entry-act bp-entry-del-go";
+      go.textContent = t("common.delete", "Delete");
+      go.addEventListener("click", () => {
+        this.deleteAsk.clear();
+        this.renderEntries(false);
+        this.cb.onDeleteEntry?.(entry);
+      });
+      const no = document.createElement("button");
+      no.type = "button";
+      no.className = "bp-entry-act";
+      no.textContent = t("common.cancel", "Cancel");
+      no.addEventListener("click", () => {
+        this.deleteAsk.clear();
+        this.renderEntries(false);
+      });
+      box.append(go, no);
+      return box;
+    }
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "bp-entry-act bp-entry-del";
+    const label = t("thread.msg.delete", "Delete message");
+    btn.title = label;
+    btn.setAttribute("aria-label", label);
+    btn.setAttribute("data-testid", `entry-delete-${entry.id}`);
+    btn.append(makeTinyIcon(["M3 6h18", "M8 6V4h8v2", "M19 6l-1 14H6L5 6", "M10 11v6", "M14 11v6"]));
+    btn.addEventListener("click", () => {
+      this.deleteAsk.press(entry.id);
+      this.renderEntries(false);
+    });
+    return btn;
   }
 
   private makeEntryActions(entry: EntryItem, isUser: boolean, prevUserAt?: number): HTMLElement {
@@ -660,12 +1066,14 @@ export class ChatView {
     // not yet on the hub (still sending, or streaming): nothing a reply could name
     const replyable = !entry.live && !entry.id.startsWith("local-") && !entry.id.startsWith("live:");
 
+    const delEl = this.makeDeleteSlot(entry);
+
     const timeEl = document.createElement("span");
     timeEl.className = "bp-entry-time";
     const ts = formatTime24(entry.at);
     if (isUser) {
       timeEl.textContent = ts;
-      foot.append(copyBtn, ...(replyable ? [replyBtn] : []), timeEl);
+      foot.append(...(delEl ? [delEl] : []), copyBtn, ...(replyable ? [replyBtn] : []), timeEl);
     } else {
       const dur = prevUserAt && entry.at ? formatDuration(toMs(entry.at) - toMs(prevUserAt)) : "";
       const finished = ts
@@ -674,7 +1082,7 @@ export class ChatView {
             : t("web.chat.finished", "Finished {time}", { time: ts }))
         : "";
       timeEl.textContent = entry.live ? t("web.chat.streaming", "Streaming…") : finished;
-      foot.append(timeEl, copyBtn, ...(replyable ? [replyBtn] : []));
+      foot.append(timeEl, copyBtn, ...(replyable ? [replyBtn] : []), ...(delEl ? [delEl] : []));
     }
     return foot;
   }
@@ -694,7 +1102,161 @@ export class ChatView {
     return true;
   }
 
+  private rebuildDisplayRows(): void {
+    const rows: DisplayRow[] = [];
+    let lastUserAt = 0;
+    for (let i = 0; i < this.entries.length; i++) {
+      const entry = this.entries[i];
+      if (entry.kind === "user" && entry.at) lastUserAt = entry.at;
+
+      if (isFoldableEntry(entry)) {
+        const run: EntryItem[] = [entry];
+        while (i + 1 < this.entries.length && isFoldableEntry(this.entries[i + 1])) {
+          run.push(this.entries[++i]);
+        }
+        const firstId = run[0]?.id || "fold";
+        rows.push({ kind: "fold", key: `fold:${firstId}`, firstId, run });
+        continue;
+      }
+
+      if (entry.kind === "ask" && entry.ask) {
+        if (entry.ask.state === "open" && parseProposal(entry.ask)) {
+          continue;
+        }
+        rows.push({ kind: "entry", key: entry.id, entry });
+        continue;
+      }
+
+      // Hub visibility rule: never draw an empty message bubble with no text, images, or attachments.
+      const hasBody = Boolean(entry.text && entry.text.trim().length > 0);
+      const hasImages = Boolean(entry.images && entry.images.length > 0);
+      const hasAtts = Boolean(entry.attachments && entry.attachments.length > 0);
+      const hasAttached = Boolean(entry.attached && entry.attached.length > 0);
+      if (!hasBody && !hasImages && !hasAtts && !hasAttached && !entry.live) continue;
+
+      rows.push({
+        kind: "entry",
+        key: entry.id,
+        entry,
+        prevUserAt: entry.kind === "assistant" ? lastUserAt : undefined,
+      });
+    }
+    this.displayRows = rows;
+  }
+
+  private heightOf(row: DisplayRow): number {
+    const measured = this.rowHeights.get(row.key);
+    if (measured !== undefined && measured > 0) return measured;
+    const isOpen = row.kind === "fold" ? this.openFolds.has(row.firstId) : false;
+    return estimateRowHeight(row, isOpen);
+  }
+
+  private rowFingerprint(row: DisplayRow): string {
+    if (row.kind === "fold") {
+      const isOpen = this.openFolds.has(row.firstId);
+      const last = row.run[row.run.length - 1];
+      if (!isOpen) {
+        return `fold|0|${row.run.length}|${last?.id ?? ""}|${formatFoldLabel(row.run)}`;
+      }
+      let h = row.run.length;
+      for (const item of row.run) {
+        h = (Math.imul(h, 31) + fnv1a32(item.id) + (item.text?.length ?? 0)) >>> 0;
+      }
+      return `fold|1|${row.run.length}|${last?.id ?? ""}|${h.toString(36)}`;
+    }
+    const e = row.entry;
+    const delState = this.deleteAsk.asking === e.id ? 1 : 0;
+    const canDel = this.cb.canDeleteEntries?.() === false ? 0 : 1;
+    if (e.kind === "ask" && e.ask) {
+      const ask = e.ask;
+      const exp = this.planExpanded.has(ask.id) ? 1 : 0;
+      const rev = this.planRevisingId === ask.id ? 1 : 0;
+      return `ask|${e.id}|${ask.state}|${ask.kind ?? ""}|${ask.answered ?? ""}|${exp}|${rev}|${ask.question.length}`;
+    }
+    return [
+      e.kind,
+      e.id,
+      entryTextDigest(e),
+      e.live ? 1 : 0,
+      e.at,
+      row.prevUserAt ?? 0,
+      e.images?.length ?? 0,
+      e.attachments?.length ?? 0,
+      e.attached?.length ?? 0,
+      e.files?.length ?? 0,
+      e.refs?.length ?? 0,
+      e.replyTo?.id ?? "",
+      e.push ? `push:${e.push.items.length}:${e.push.acked ? 1 : 0}:${this.expandedPush.has(e.id) ? 1 : 0}:${this.expandedPush.has(`acked:${e.id}`) ? 1 : 0}:${Array.from(this.expandedPush).filter((k) => k.startsWith(`${e.id}:`)).length}` : "",
+      delState,
+      canDel,
+      this.allowsRelativePaths() ? 1 : 0,
+    ].join("|");
+  }
+
+  private getOrBuildRow(row: DisplayRow): CachedRow {
+    const fp = this.rowFingerprint(row);
+    const existing = this.rowCache.get(row.key);
+    if (existing && existing.fp === fp) {
+      // Refresh LRU recency
+      this.rowCache.delete(row.key);
+      this.rowCache.set(row.key, existing);
+      return existing;
+    }
+
+    const built = row.kind === "fold"
+      ? { fp, el: this.renderFoldRun(row.run) }
+      : this.buildEntryRow(row.entry, row.prevUserAt, fp);
+
+    this.rowCache.delete(row.key);
+    this.rowCache.set(row.key, built);
+    while (this.rowCache.size > ROW_CACHE_MAX) {
+      const oldestKey = this.rowCache.keys().next().value;
+      if (oldestKey === undefined || oldestKey === row.key) break;
+      this.rowCache.delete(oldestKey);
+    }
+    return built;
+  }
+
   private renderEntries(scrollToBottom: boolean): void {
+    this.olderBtn.classList.toggle("bp-hidden", !this.hasMore);
+    if (!this.thread) {
+      this.resetRowCaches();
+      const empty = document.createElement("div");
+      empty.className = "bp-empty-state";
+      empty.textContent = t("web.chat.choose", "Choose a project thread on the left to begin.");
+      this.listEl.replaceChildren(empty);
+      return;
+    }
+    if (this.entries.length === 0) {
+      this.resetRowCaches();
+      const empty = document.createElement("div");
+      empty.className = "bp-empty-state";
+      empty.textContent = t("web.chat.empty", "No messages yet. Type below to start a turn.");
+      this.listEl.replaceChildren(empty);
+      this.proposalModal.sync([]);
+      return;
+    }
+    this.rebuildDisplayRows();
+    this.renderPushSummaryBar();
+    if (this.displayRows.length === 0) {
+      this.liveNodes.clear();
+      this.lastWindow = { start: 0, end: -1, topPx: 0, bottomPx: 0, totalPx: 0 };
+      const empty = document.createElement("div");
+      empty.className = "bp-empty-state";
+      empty.textContent = t("web.chat.empty", "No messages yet. Type below to start a turn.");
+      this.listEl.replaceChildren(empty);
+      this.proposalModal.sync(
+        this.entries.filter((e) => e.kind === "ask" && e.ask).map((e) => e.ask!),
+      );
+      return;
+    }
+    this.reconcileWindow(scrollToBottom);
+    this.proposalModal.sync(
+      this.entries.filter((e) => e.kind === "ask" && e.ask).map((e) => e.ask!),
+    );
+  }
+
+  private reconcileWindow(scrollToBottom: boolean, forceIncludeIdx = -1): void {
     let savedRevise: {
       askId: string;
       start: number | null;
@@ -703,6 +1265,7 @@ export class ChatView {
     } | null = null;
     const active = typeof document !== "undefined" ? document.activeElement : null;
     if (
+      typeof HTMLTextAreaElement !== "undefined" &&
       active instanceof HTMLTextAreaElement &&
       active.classList.contains("bp-plan-revise-input") &&
       this.listEl.contains(active) &&
@@ -717,261 +1280,80 @@ export class ChatView {
       };
     }
 
-    this.olderBtn.classList.toggle("bp-hidden", !this.hasMore);
-    this.liveNodes.clear();
-    const frag = document.createDocumentFragment();
-    if (!this.thread) {
-      const empty = document.createElement("div");
-      empty.className = "bp-empty-state";
-      empty.textContent = t("web.chat.choose", "Choose a project thread on the left to begin.");
-      frag.appendChild(empty);
-      this.listEl.replaceChildren(frag);
-      return;
+    const n = this.displayRows.length;
+    if (n === 0) return;
+
+    const heights = new Array<number>(n);
+    let totalEst = 0;
+    for (let i = 0; i < n; i++) {
+      const h = this.heightOf(this.displayRows[i]);
+      heights[i] = h;
+      totalEst += h;
     }
-    if (this.entries.length === 0) {
-      const empty = document.createElement("div");
-      empty.className = "bp-empty-state";
-      empty.textContent = t("web.chat.empty", "No messages yet. Type below to start a turn.");
-      frag.appendChild(empty);
-      this.listEl.replaceChildren(frag);
-      return;
-    }
-    let lastUserAt = 0;
-    for (let i = 0; i < this.entries.length; i++) {
-      const entry = this.entries[i];
-      if (entry.kind === "user" && entry.at) lastUserAt = entry.at;
 
-      if (isFoldableEntry(entry)) {
-        const run: EntryItem[] = [entry];
-        while (i + 1 < this.entries.length && isFoldableEntry(this.entries[i + 1])) {
-          run.push(this.entries[++i]);
-        }
-        frag.appendChild(this.renderFoldRun(run));
-        continue;
-      }
+    const vh = this.scrollEl.clientHeight;
+    const effectiveScrollTop = scrollToBottom && vh > 0
+      ? Math.max(0, totalEst - vh)
+      : this.scrollEl.scrollTop;
 
-      const row = document.createElement("article");
-      row.className = `bp-entry bp-entry-${entry.kind}` + (entry.live ? " is-live" : "");
-      row.setAttribute("data-entry-id", entry.id);
-
-      if (entry.kind === "ask" && entry.ask) {
-        const ask = entry.ask;
-        if (ask.state === "open" && parseProposal(ask)) {
-          continue;
-        }
-        if (ask.kind === "plan") {
-          row.appendChild(this.renderPlanAsk(ask));
-          frag.appendChild(row);
-          continue;
-        }
-        const card = document.createElement("div");
-        card.className = "bp-ask-card";
-        card.setAttribute("data-testid", `ask-${ask.id}`);
-        if (ask.head) {
-          const head = document.createElement("div");
-          head.className = "bp-ask-head";
-          head.textContent = trs(ask.head);
-          card.appendChild(head);
-        }
-        const q = document.createElement("div");
-        q.className = "bp-ask-q";
-        q.textContent = ask.question;
-        card.appendChild(q);
-        if (ask.state === "open") {
-          const opts = document.createElement("div");
-          opts.className = "bp-ask-opts";
-          const hasOptions = Boolean(ask.options && ask.options.length > 0);
-          const isMulti = Boolean(ask.multi && hasOptions);
-          const showOther = !hasOptions || ask.allowOther === true;
-          const selected = new Set<string>();
-          let otherInput: HTMLInputElement | null = null;
-
-          if (hasOptions && ask.options) {
-            for (const opt of ask.options) {
-              const btn = document.createElement("button");
-              btn.type = "button";
-              btn.className = "bp-ask-opt-btn";
-              const lbl = document.createElement("span");
-              lbl.className = "bp-ask-opt-label";
-              lbl.textContent = isMulti ? `○ ${opt.label}` : opt.label;
-              btn.appendChild(lbl);
-              if (opt.description) {
-                const desc = document.createElement("span");
-                desc.className = "bp-ask-opt-desc";
-                desc.textContent = opt.description;
-                btn.appendChild(desc);
-              }
-              if (isMulti) {
-                btn.setAttribute("aria-pressed", "false");
-                btn.addEventListener("click", () => {
-                  if (selected.has(opt.id)) {
-                    selected.delete(opt.id);
-                    btn.classList.remove("selected");
-                    btn.setAttribute("aria-pressed", "false");
-                    lbl.textContent = `○ ${opt.label}`;
-                  } else {
-                    selected.add(opt.id);
-                    btn.classList.add("selected");
-                    btn.setAttribute("aria-pressed", "true");
-                    lbl.textContent = `✓ ${opt.label}`;
-                  }
-                });
-              } else {
-                btn.addEventListener("click", () => this.cb.onAnswerAsk(ask.id, opt.id));
-              }
-              opts.appendChild(btn);
-            }
-          }
-          if (opts.childNodes.length > 0) card.appendChild(opts);
-
-          const submitMulti = () => {
-            const parts: string[] = [];
-            for (const opt of ask.options ?? []) {
-              if (selected.has(opt.id)) parts.push(opt.id);
-            }
-            const extra = otherInput?.value.trim() ?? "";
-            if (extra && !parts.includes(extra)) parts.push(extra);
-            if (parts.length > 0) this.cb.onAnswerAsk(ask.id, parts.join(", "));
-          };
-
-          if (showOther || isMulti) {
-            const otherRow = document.createElement("div");
-            otherRow.className = "bp-ask-other";
-            if (showOther) {
-              const inp = document.createElement("input");
-              inp.type = "text";
-              inp.className = "bp-input";
-              inp.placeholder = hasOptions
-                ? (isMulti ? trs("Or type another answer") : trs("Or type an answer"))
-                : t("web.chat.answer.placeholder", "Type answer…");
-              inp.addEventListener("keydown", (e) => {
-                if (e.key === "Enter") {
-                  e.preventDefault();
-                  if (isMulti) submitMulti();
-                  else if (inp.value.trim()) this.cb.onAnswerAsk(ask.id, inp.value.trim());
-                }
-              });
-              otherInput = inp;
-              otherRow.appendChild(inp);
-            }
-            const send = document.createElement("button");
-            send.type = "button";
-            send.className = "primary";
-            send.textContent = isMulti ? trs("Submit") : t("web.chat.answer.btn", "Answer");
-            send.addEventListener("click", () => {
-              if (isMulti) submitMulti();
-              else if (otherInput?.value.trim()) this.cb.onAnswerAsk(ask.id, otherInput.value.trim());
-            });
-            otherRow.appendChild(send);
-            if (ask.kind === "input") {
-              const dismiss = document.createElement("button");
-              dismiss.type = "button";
-              dismiss.textContent = trs("Dismiss");
-              dismiss.addEventListener("click", () => this.cb.onAnswerAsk(ask.id, ""));
-              otherRow.appendChild(dismiss);
-            }
-            card.appendChild(otherRow);
-          }
-        } else {
-          const ans = document.createElement("div");
-          ans.className = "bp-ask-answered";
-          ans.textContent = t("web.chat.answered", "Answered: {answer}", { answer: ask.answered ?? "" });
-          card.appendChild(ans);
-        }
-        row.appendChild(card);
-        frag.appendChild(row);
-        continue;
-      }
-
-      // Hub visibility rule: never draw an empty message bubble with no text, images, or attachments.
-      const hasBody = Boolean(entry.text && entry.text.trim().length > 0);
-      const hasImages = Boolean(entry.images && entry.images.length > 0);
-      const hasAtts = Boolean(entry.attachments && entry.attachments.length > 0);
-      if (!hasBody && !hasImages && !hasAtts && !entry.live) continue;
-
-      if (entry.replyTo?.quote) {
-        const rq = document.createElement("div");
-        rq.className = "bp-reply-quote";
-        rq.textContent = t("gpui.b.in.reply.to", "↩ In reply to: {quote}", { quote: entry.replyTo.quote });
-        // a tap goes to the message it answers (when it is loaded)
-        const to = entry.replyTo.id;
-        rq.setAttribute("role", "button");
-        rq.tabIndex = 0;
-        rq.setAttribute("data-testid", "entry-reply-quote");
-        const go = () => { if (this.cb.onGoToEntry) this.cb.onGoToEntry(to); else this.goTo(to); };
-        rq.addEventListener("click", go);
-        rq.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); go(); } });
-        row.appendChild(rq);
-      }
-
-      if (hasBody || entry.live) {
-        const body = document.createElement("div");
-        body.className = "bp-entry-body";
-        if (entry.kind === "user") {
-          body.appendChild(renderUserBody(entry.text || "", entry.refs));
-        } else {
-          body.appendChild(renderMarkdown(entry.text || "", { onOpenLink: this.cb.onOpenLink, files: entry.files }));
-        }
-        if (entry.live) this.liveNodes.set(entry.id, body);
-        row.appendChild(body);
-      }
-
-      if (hasAtts && entry.attachments) {
-        const atts = document.createElement("div");
-        atts.className = "bp-entry-images";
-        for (const a of entry.attachments) {
-          if (a.previewUrl) {
-            const img = document.createElement("img");
-            img.className = "bp-reply-img";
-            img.src = a.previewUrl;
-            img.alt = a.name || "attachment";
-            atts.appendChild(img);
-          } else if (a.path || a.name) {
-            const pill = document.createElement("span");
-            pill.className = "bp-tool-pill";
-            pill.textContent = a.name || a.path || "image";
-            atts.appendChild(pill);
-          }
-        }
-        if (atts.childElementCount > 0) row.appendChild(atts);
-      }
-
-      if (entry.images && entry.images.length > 0) {
-        const imgs = document.createElement("div");
-        imgs.className = "bp-entry-images";
-        for (const p of entry.images) {
-          const img = document.createElement("img");
-          img.className = "bp-reply-img";
-          img.alt = p;
-          const cacheKey = `${entry.id}|${p}`;
-          const cached = this.imageCache.get(cacheKey);
-          if (cached) img.src = cached;
-          else {
-            void this.cb.onLoadImage(entry.id, p).then((res) => {
-              if (!res) return;
-              const url = res.url ?? (res.mime && res.data ? `data:${res.mime};base64,${res.data}` : "");
-              if (!url) return;
-              this.imageCache.set(cacheKey, url);
-              img.src = url;
-            });
-          }
-          imgs.appendChild(img);
-        }
-        row.appendChild(imgs);
-      }
-
-      row.appendChild(this.makeEntryActions(entry, entry.kind === "user", entry.kind === "assistant" ? lastUserAt : undefined));
-      frag.appendChild(row);
-    }
-    this.listEl.replaceChildren(frag);
-    this.proposalModal.sync(
-      this.entries.filter((e) => e.kind === "ask" && e.ask).map((e) => e.ask!),
+    const win = computeVirtualWindow(
+      heights,
+      effectiveScrollTop,
+      vh,
+      VIRTUAL_OVERSCAN_PX,
+      VIRTUAL_FALLBACK_WINDOW,
+      forceIncludeIdx,
     );
+    this.lastWindow = win;
+
+    this.topSpacerEl.style.height = `${Math.round(win.topPx)}px`;
+    this.bottomSpacerEl.style.height = `${Math.round(win.bottomPx)}px`;
+
+    this.liveNodes.clear();
+    const desired: HTMLElement[] = [this.topSpacerEl];
+    const mountedRows: Array<{ key: string; el: HTMLElement }> = [];
+    for (let i = win.start; i <= win.end; i++) {
+      const row = this.displayRows[i];
+      const cached = this.getOrBuildRow(row);
+      if (cached.liveBody && row.kind === "entry") {
+        this.liveNodes.set(row.entry.id, cached.liveBody);
+      }
+      desired.push(cached.el);
+      mountedRows.push({ key: row.key, el: cached.el });
+    }
+    desired.push(this.bottomSpacerEl);
+
+    // Reconcile listEl children in-place so unchanged DOM nodes are never detached or rebuilt.
+    const desiredSet = new Set<Node>(desired);
+    let child = this.listEl.firstChild;
+    while (child) {
+      const next = child.nextSibling;
+      if (!desiredSet.has(child)) {
+        this.listEl.removeChild(child);
+      }
+      child = next;
+    }
+    for (let i = 0; i < desired.length; i++) {
+      const want = desired[i];
+      const cur = this.listEl.children[i] ?? null;
+      if (cur !== want) {
+        this.listEl.insertBefore(want, cur);
+      }
+    }
+
+    // Record real rendered heights for mounted rows when layout is available.
+    if (vh > 0) {
+      for (const m of mountedRows) {
+        const oh = m.el.offsetHeight;
+        if (oh > 0) this.rowHeights.set(m.key, oh);
+      }
+    }
+
     if (savedRevise && this.planRevisingId === savedRevise.askId) {
       const nextInp = this.listEl.querySelector<HTMLTextAreaElement>(
         `[data-testid="ask-${CSS.escape(savedRevise.askId)}"] .bp-plan-revise-input`,
       );
-      if (nextInp) {
+      if (nextInp && document.activeElement !== nextInp) {
         nextInp.focus({ preventScroll: true });
         if (savedRevise.start !== null && savedRevise.end !== null) {
           nextInp.setSelectionRange(savedRevise.start, savedRevise.end, savedRevise.dir ?? undefined);
@@ -979,6 +1361,272 @@ export class ChatView {
       }
     }
     if (scrollToBottom && !savedRevise) this.scrollToBottom();
+  }
+
+  private buildEntryRow(entry: EntryItem, prevUserAt: number | undefined, fp: string): CachedRow {
+    const row = document.createElement("article");
+    row.className = `bp-entry bp-entry-${entry.kind}` + (entry.live ? " is-live" : "");
+    row.setAttribute("data-entry-id", entry.id);
+
+    if (entry.kind === "ask" && entry.ask) {
+      const ask = entry.ask;
+      if (ask.kind === "plan") {
+        row.appendChild(this.renderPlanAsk(ask));
+        return { fp, el: row };
+      }
+      const card = document.createElement("div");
+      card.className = "bp-ask-card";
+      card.setAttribute("data-testid", `ask-${ask.id}`);
+      if (ask.head) {
+        const head = document.createElement("div");
+        head.className = "bp-ask-head";
+        head.textContent = trs(ask.head);
+        card.appendChild(head);
+      }
+      const q = document.createElement("div");
+      q.className = "bp-ask-q";
+      q.textContent = ask.question;
+      card.appendChild(q);
+      if (ask.state === "open") {
+        const opts = document.createElement("div");
+        opts.className = "bp-ask-opts";
+        const hasOptions = Boolean(ask.options && ask.options.length > 0);
+        const isMulti = Boolean(ask.multi && hasOptions);
+        const showOther = !hasOptions || ask.allowOther === true;
+        const selected = new Set<string>();
+        let otherInput: HTMLInputElement | null = null;
+
+        if (hasOptions && ask.options) {
+          for (const opt of ask.options) {
+            const btn = document.createElement("button");
+            btn.type = "button";
+            btn.className = "bp-ask-opt-btn";
+            const lbl = document.createElement("span");
+            lbl.className = "bp-ask-opt-label";
+            lbl.textContent = isMulti ? `○ ${opt.label}` : opt.label;
+            btn.appendChild(lbl);
+            if (opt.description) {
+              const desc = document.createElement("span");
+              desc.className = "bp-ask-opt-desc";
+              desc.textContent = opt.description;
+              btn.appendChild(desc);
+            }
+            if (isMulti) {
+              btn.setAttribute("aria-pressed", "false");
+              btn.addEventListener("click", () => {
+                if (selected.has(opt.id)) {
+                  selected.delete(opt.id);
+                  btn.classList.remove("selected");
+                  btn.setAttribute("aria-pressed", "false");
+                  lbl.textContent = `○ ${opt.label}`;
+                } else {
+                  selected.add(opt.id);
+                  btn.classList.add("selected");
+                  btn.setAttribute("aria-pressed", "true");
+                  lbl.textContent = `✓ ${opt.label}`;
+                }
+              });
+            } else {
+              btn.addEventListener("click", () => this.cb.onAnswerAsk(ask.id, opt.id));
+            }
+            opts.appendChild(btn);
+          }
+        }
+        if (opts.childNodes.length > 0) card.appendChild(opts);
+
+        const submitMulti = () => {
+          const parts: string[] = [];
+          for (const opt of ask.options ?? []) {
+            if (selected.has(opt.id)) parts.push(opt.id);
+          }
+          const extra = otherInput?.value.trim() ?? "";
+          if (extra && !parts.includes(extra)) parts.push(extra);
+          if (parts.length > 0) this.cb.onAnswerAsk(ask.id, parts.join(", "));
+        };
+
+        if (showOther || isMulti) {
+          const otherRow = document.createElement("div");
+          otherRow.className = "bp-ask-other";
+          if (showOther) {
+            const inp = document.createElement("input");
+            inp.type = "text";
+            inp.className = "bp-input";
+            inp.placeholder = hasOptions
+              ? (isMulti ? trs("Or type another answer") : trs("Or type an answer"))
+              : t("web.chat.answer.placeholder", "Type answer…");
+            inp.addEventListener("keydown", (e) => {
+              if (e.key === "Enter") {
+                e.preventDefault();
+                if (isMulti) submitMulti();
+                else if (inp.value.trim()) this.cb.onAnswerAsk(ask.id, inp.value.trim());
+              }
+            });
+            otherInput = inp;
+            otherRow.appendChild(inp);
+          }
+          const send = document.createElement("button");
+          send.type = "button";
+          send.className = "primary";
+          send.textContent = isMulti ? trs("Submit") : t("web.chat.answer.btn", "Answer");
+          send.addEventListener("click", () => {
+            if (isMulti) submitMulti();
+            else if (otherInput?.value.trim()) this.cb.onAnswerAsk(ask.id, otherInput.value.trim());
+          });
+          otherRow.appendChild(send);
+          if (ask.kind === "input") {
+            const dismiss = document.createElement("button");
+            dismiss.type = "button";
+            dismiss.textContent = trs("Dismiss");
+            dismiss.addEventListener("click", () => this.cb.onAnswerAsk(ask.id, ""));
+            otherRow.appendChild(dismiss);
+          }
+          card.appendChild(otherRow);
+        }
+      } else {
+        const ans = document.createElement("div");
+        ans.className = "bp-ask-answered";
+        ans.textContent = t("web.chat.answered", "Answered: {answer}", { answer: ask.answered ?? "" });
+        card.appendChild(ans);
+      }
+      row.appendChild(card);
+      return { fp, el: row };
+    }
+
+    if (entry.kind === "assistant" && entry.push && entry.push.items.length > 0) {
+      row.className = "bp-entry bp-entry-push" + (entry.push.urgent ? " is-urgent" : "");
+      row.appendChild(this.renderPushCard(entry, entry.push));
+      return { fp, el: row };
+    }
+
+    const hasBody = Boolean(entry.text && entry.text.trim().length > 0);
+    const hasAtts = Boolean(entry.attachments && entry.attachments.length > 0);
+    const hasAttached = Boolean(entry.attached && entry.attached.length > 0);
+
+    if (entry.replyTo?.quote) {
+      const rq = document.createElement("div");
+      rq.className = "bp-reply-quote";
+      rq.textContent = t("gpui.b.in.reply.to", "↩ In reply to: {quote}", { quote: entry.replyTo.quote });
+      const to = entry.replyTo.id;
+      rq.setAttribute("role", "button");
+      rq.tabIndex = 0;
+      rq.setAttribute("data-testid", "entry-reply-quote");
+      const go = () => { if (this.cb.onGoToEntry) this.cb.onGoToEntry(to); else this.goTo(to); };
+      rq.addEventListener("click", go);
+      rq.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); go(); } });
+      row.appendChild(rq);
+    }
+
+    let liveBody: HTMLElement | undefined;
+    if (hasBody || entry.live) {
+      const body = document.createElement("div");
+      body.className = "bp-entry-body";
+      if (entry.kind === "user") {
+        body.appendChild(renderUserBody(entry.text || "", entry.refs));
+      } else {
+        body.appendChild(renderMarkdown(entry.text || "", { onOpenLink: this.cb.onOpenLink, files: entry.files, allowRelativePaths: this.allowsRelativePaths() }));
+      }
+      if (entry.live) liveBody = body;
+      row.appendChild(body);
+    }
+
+    if (hasAtts && entry.attachments) {
+      const atts = document.createElement("div");
+      atts.className = "bp-entry-images";
+      for (const a of entry.attachments) {
+        const isVid = isVideoAttachment(a.mime, a.name || a.path);
+        if (isVid && a.previewUrl) {
+          const vid = document.createElement("video");
+          vid.className = "bp-reply-video";
+          vid.controls = true;
+          vid.playsInline = true;
+          vid.preload = "metadata";
+          vid.src = a.previewUrl;
+          vid.setAttribute("aria-label", a.name || "video");
+          atts.appendChild(vid);
+        } else if (isVid) {
+          const pill = document.createElement("span");
+          pill.className = "bp-tool-pill bp-video-pill";
+          pill.textContent = `▶ ${a.name || a.path || "video"}`;
+          atts.appendChild(pill);
+        } else if (a.previewUrl) {
+          const img = document.createElement("img");
+          img.className = "bp-reply-img";
+          img.loading = "lazy";
+          img.decoding = "async";
+          img.src = a.previewUrl;
+          img.alt = a.name || "attachment";
+          atts.appendChild(img);
+        } else if (a.path || a.name) {
+          const pill = document.createElement("span");
+          pill.className = "bp-tool-pill";
+          pill.textContent = a.name || a.path || "image";
+          atts.appendChild(pill);
+        }
+      }
+      if (atts.childElementCount > 0) row.appendChild(atts);
+    }
+
+    if (hasAttached && entry.attached) {
+      const filesWrap = document.createElement("div");
+      filesWrap.className = "bp-entry-images";
+      for (const f of entry.attached) {
+        if (isVideoAttachment(undefined, f.path || f.name)) {
+          const card = document.createElement("div");
+          card.className = "bp-video-card";
+          const vid = document.createElement("video");
+          vid.className = "bp-reply-video";
+          vid.controls = true;
+          vid.playsInline = true;
+          vid.preload = "metadata";
+          vid.src = attachedFileUrl(f.path, true);
+          vid.setAttribute("aria-label", f.name || "video");
+          const cap = document.createElement("a");
+          cap.className = "bp-tool-pill bp-video-pill";
+          cap.href = attachedFileUrl(f.path, false);
+          cap.download = f.name || "";
+          cap.textContent = f.name || f.path;
+          card.append(vid, cap);
+          filesWrap.appendChild(card);
+        } else {
+          const link = document.createElement("a");
+          link.className = "bp-tool-pill";
+          link.href = attachedFileUrl(f.path, false);
+          link.download = f.name || "";
+          link.textContent = f.name || f.path;
+          filesWrap.appendChild(link);
+        }
+      }
+      if (filesWrap.childElementCount > 0) row.appendChild(filesWrap);
+    }
+
+    if (entry.images && entry.images.length > 0) {
+      const imgs = document.createElement("div");
+      imgs.className = "bp-entry-images";
+      for (const p of entry.images) {
+        const img = document.createElement("img");
+        img.className = "bp-reply-img";
+        img.loading = "lazy";
+        img.decoding = "async";
+        img.alt = p;
+        const cacheKey = `${entry.id}|${p}`;
+        const cached = this.imageCache.get(cacheKey);
+        if (cached) img.src = cached;
+        else {
+          void this.cb.onLoadImage(entry.id, p).then((res) => {
+            if (!res) return;
+            const url = res.url ?? (res.mime && res.data ? `data:${res.mime};base64,${res.data}` : "");
+            if (!url) return;
+            this.imageCache.set(cacheKey, url);
+            img.src = url;
+          });
+        }
+        imgs.appendChild(img);
+      }
+      row.appendChild(imgs);
+    }
+
+    row.appendChild(this.makeEntryActions(entry, entry.kind === "user", prevUserAt));
+    return { fp, el: row, liveBody };
   }
 
   private renderFoldRun(run: EntryItem[]): HTMLElement {
@@ -1137,7 +1785,7 @@ export class ChatView {
     const body = document.createElement("div");
     body.className = "bp-plan-body" + (expanded ? " is-expanded" : "");
     body.setAttribute("data-testid", "plan-body");
-    body.appendChild(renderMarkdown(ask.question || "", { onOpenLink: this.cb.onOpenLink }));
+    body.appendChild(renderMarkdown(ask.question || "", { onOpenLink: this.cb.onOpenLink, allowRelativePaths: this.allowsRelativePaths() }));
     card.appendChild(body);
 
     if (ask.state === "open") {
@@ -1267,6 +1915,400 @@ export class ChatView {
       card.appendChild(ans);
     }
 
+    return card;
+  }
+
+  private renderPushSummaryBar(): void {
+    let unread = 0;
+    let needs = 0;
+    for (const e of this.entries) {
+      if (e.kind !== "assistant" || !e.push || e.push.acked) continue;
+      unread += e.push.items.length;
+      needs += e.push.items.filter((i) => i.kind === "needs_you").length;
+    }
+    if (unread === 0) {
+      this.pushBannerEl.classList.add("bp-hidden");
+      this.pushBannerEl.replaceChildren();
+      return;
+    }
+    this.pushBannerEl.classList.remove("bp-hidden");
+    this.pushBannerEl.classList.toggle("has-urgent", needs > 0);
+    this.pushBannerEl.replaceChildren();
+
+    const dot = document.createElement("span");
+    dot.className = "bp-push-dot " + (needs > 0 ? "tone-warn" : "tone-accent");
+    const lbl = document.createElement("span");
+    lbl.className = "bp-push-summary-lbl";
+    lbl.textContent = unread === 1 ? "1 unread notification" : `${unread} unread notifications`;
+    this.pushBannerEl.append(dot, lbl);
+
+    if (needs > 0) {
+      const badge = document.createElement("span");
+      badge.className = "bp-push-badge tone-warn";
+      badge.textContent = `${needs} NEEDS YOU`;
+      this.pushBannerEl.appendChild(badge);
+    }
+
+    const ackAll = document.createElement("button");
+    ackAll.type = "button";
+    ackAll.className = "bp-push-summary-act";
+    ackAll.textContent = "Mark all read ✓";
+    ackAll.addEventListener("click", () => {
+      for (const e of this.entries) {
+        if (e.push) e.push.acked = true;
+      }
+      if (this.thread) this.cb.onAckAllPush?.(this.thread.id);
+      this.renderEntries(false);
+    });
+    this.pushBannerEl.appendChild(ackAll);
+  }
+
+  public showPushToast(entry: EntryItem): void {
+    const push = entry.push;
+    if (!push || push.items.length === 0) return;
+    const first = push.items[0];
+    this.pushToastEl.className = "bp-push-toast" + (push.urgent ? " is-urgent" : "");
+    this.pushToastEl.replaceChildren();
+
+    const badge = document.createElement("span");
+    badge.className = "bp-push-badge " + (first.tone === "warn" ? "tone-warn" : first.tone === "ok" ? "tone-ok" : "tone-accent");
+    badge.textContent = first.badge || "UPDATE";
+    const title = document.createElement("span");
+    title.className = "bp-push-stack-title";
+    title.textContent = first.title;
+    const jump = document.createElement("button");
+    jump.type = "button";
+    jump.className = "bp-push-ack";
+    jump.textContent = "Jump ↓";
+    jump.addEventListener("click", () => {
+      this.pushToastEl.classList.add("bp-hidden");
+      this.scrollToBottom();
+    });
+    const close = document.createElement("button");
+    close.type = "button";
+    close.className = "bp-push-ack";
+    close.textContent = "✕";
+    close.addEventListener("click", () => this.pushToastEl.classList.add("bp-hidden"));
+
+    this.pushToastEl.append(badge, title, jump, close);
+    window.clearTimeout(this.pushToastTimer);
+    this.pushToastTimer = window.setTimeout(() => this.pushToastEl.classList.add("bp-hidden"), 6000);
+  }
+
+  private renderPushCard(entry: EntryItem, push: EntryPush): HTMLElement {
+    const items = push.items;
+    const acked = Boolean(push.acked);
+    const ackKey = `acked:${entry.id}`;
+    const ts = formatTime24(entry.at);
+
+    // Collapsed 1-line acknowledged receipt (click to expand full card).
+    if (acked && !this.expandedPush.has(ackKey)) {
+      const first = items[0];
+      const rcpt = document.createElement("div");
+      rcpt.className = "bp-push-receipt";
+      rcpt.setAttribute("data-testid", `push-rcpt-${entry.id}`);
+      rcpt.addEventListener("click", () => {
+        this.expandedPush.add(ackKey);
+        this.renderEntries(false);
+      });
+      const ok = document.createElement("span");
+      ok.className = "bp-push-receipt-ok";
+      ok.textContent = "✓";
+      const badge = document.createElement("span");
+      badge.className = "bp-push-receipt-badge";
+      badge.textContent = items.length === 1 ? (first.badge || "UPDATE") : `${items.length} UPDATES`;
+      const title = document.createElement("span");
+      title.className = "bp-push-receipt-title";
+      title.textContent = first.title;
+      rcpt.append(ok, badge, title);
+      if (first.refLabel && first.refUrl) {
+        const refBtn = document.createElement("button");
+        refBtn.type = "button";
+        refBtn.className = "bp-push-ref";
+        refBtn.textContent = `${first.refLabel} ↗`;
+        refBtn.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          this.cb.onOpenLink?.(first.refUrl!, this.thread?.project);
+        });
+        rcpt.appendChild(refBtn);
+      }
+      if (ts) {
+        const tm = document.createElement("span");
+        tm.className = "bp-push-time";
+        tm.textContent = ts;
+        rcpt.appendChild(tm);
+      }
+      return rcpt;
+    }
+
+    const makeAckBtn = (): HTMLButtonElement => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "bp-push-ack";
+      btn.title = acked ? "Mark unread" : "Dismiss notification";
+      btn.textContent = acked ? "Mark unread" : "✓";
+      btn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        const next = !acked;
+        push.acked = next;
+        if (next) this.expandedPush.delete(ackKey);
+        this.cb.onAckPush?.(entry.id, next);
+        this.renderEntries(false);
+      });
+      return btn;
+    };
+    const toneClass = (tone?: string) => {
+      switch (tone) {
+        case "warn": return "tone-warn";
+        case "ok": return "tone-ok";
+        case "accent": return "tone-accent";
+        case "bad": return "tone-bad";
+        default: return "tone-dim";
+      }
+    };
+    const makeRefBtn = (label: string, url: string, primary: boolean): HTMLButtonElement => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "bp-push-ref" + (primary ? " bp-push-ref-primary" : "");
+      btn.textContent = `${label} ↗`;
+      btn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        this.cb.onOpenLink?.(url, this.thread?.project);
+      });
+      return btn;
+    };
+    const makeMeta = (item: EntryPushItem): HTMLElement | null => {
+      if (!item.checks && !item.next) return null;
+      const meta = document.createElement("div");
+      meta.className = "bp-push-meta";
+      if (item.checks === "passed" || item.checks === "failed") {
+        const chk = document.createElement("span");
+        chk.className = "bp-push-checks " + (item.checks === "passed" ? "ok" : "bad");
+        chk.textContent = item.checks === "passed" ? "✓ checks passed" : "✕ checks failed";
+        meta.appendChild(chk);
+      }
+      if (item.next) {
+        const nxt = document.createElement("span");
+        nxt.className = "bp-push-next";
+        const lbl = document.createElement("span");
+        lbl.className = "bp-push-next-lbl";
+        lbl.textContent = "Next:";
+        const val = document.createElement("span");
+        val.textContent = item.next;
+        nxt.append(lbl, val);
+        meta.appendChild(nxt);
+      }
+      return meta;
+    };
+    const makeCompactActions = (): HTMLElement => {
+      const foot = document.createElement("div");
+      foot.className = "bp-entry-foot";
+      const copyBtn = document.createElement("button");
+      copyBtn.type = "button";
+      copyBtn.className = "bp-entry-act";
+      const copyLbl = t("common.copy", "Copy");
+      const copySpan = document.createElement("span");
+      copySpan.textContent = copyLbl;
+      copyBtn.append(
+        makeTinyIcon(["M9 9h11v11H9z", "M5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1"]),
+        copySpan,
+      );
+      copyBtn.addEventListener("click", () => {
+        navigator.clipboard?.writeText(entry.text || "").then(() => {
+          copySpan.textContent = "✓";
+          window.setTimeout(() => { copySpan.textContent = copyLbl; }, 1000);
+        }).catch(() => {});
+      });
+      const replyBtn = document.createElement("button");
+      replyBtn.type = "button";
+      replyBtn.className = "bp-entry-act";
+      const replySpan = document.createElement("span");
+      replySpan.textContent = t("reply.action", "Reply");
+      replyBtn.append(
+        makeTinyIcon(["M9 17l-5-5 5-5", "M20 18v-2a4 4 0 0 0-4-4H4"]),
+        replySpan,
+      );
+      replyBtn.addEventListener("click", () => this.cb.onReplyEntry(entry));
+      const delEl = this.makeDeleteSlot(entry);
+      foot.append(copyBtn, replyBtn, ...(delEl ? [delEl] : []));
+      return foot;
+    };
+
+    const card = document.createElement("div");
+    card.className = "bp-push-card" + (push.urgent ? " is-urgent" : "");
+    card.setAttribute("data-testid", `push-${entry.id}`);
+
+    if (items.length === 1) {
+      const item = items[0];
+      const bar = document.createElement("div");
+      bar.className = `bp-push-bar ${toneClass(item.tone)}`;
+      const inner = document.createElement("div");
+      inner.className = "bp-push-inner bp-push-single";
+
+      const top = document.createElement("div");
+      top.className = "bp-push-top";
+      if (!acked) {
+        const dot = document.createElement("span");
+        dot.className = `bp-push-dot ${toneClass(item.tone)}`;
+        top.appendChild(dot);
+      }
+      const badge = document.createElement("span");
+      badge.className = `bp-push-badge ${toneClass(item.tone)}`;
+      badge.textContent = item.badge || "UPDATE";
+      top.appendChild(badge);
+      if (item.source) {
+        const src = document.createElement("span");
+        src.className = "bp-push-src";
+        src.textContent = item.source;
+        top.appendChild(src);
+      }
+      if (ts) {
+        const tm = document.createElement("span");
+        tm.className = "bp-push-time";
+        tm.textContent = ts;
+        top.appendChild(tm);
+      }
+      top.appendChild(makeAckBtn());
+      inner.appendChild(top);
+
+      const title = document.createElement("div");
+      title.className = "bp-push-title";
+      title.textContent = item.title;
+      inner.appendChild(title);
+
+      if (item.body && item.body.trim()) {
+        const cleanBody = item.body.trim();
+        const lines = cleanBody.split("\n").map((l) => l.trim()).filter(Boolean);
+        const joined2 = lines.slice(0, 2).join("\n");
+        const truncated = lines.length > 2 || joined2.length > 180;
+        const open = this.expandedPush.has(entry.id);
+        const body = document.createElement("div");
+        body.className = "bp-push-body";
+        body.textContent = open || !truncated
+          ? cleanBody
+          : (joined2.length > 180 ? `${joined2.slice(0, 179).trimEnd()}…` : joined2);
+        inner.appendChild(body);
+        if (truncated) {
+          const more = document.createElement("button");
+          more.type = "button";
+          more.className = "bp-push-more";
+          more.textContent = open ? "Show less" : "Show more";
+          more.addEventListener("click", () => {
+            if (this.expandedPush.has(entry.id)) this.expandedPush.delete(entry.id);
+            else this.expandedPush.add(entry.id);
+            this.renderEntries(false);
+          });
+          inner.appendChild(more);
+        }
+      }
+
+      const meta = makeMeta(item);
+      if (meta) inner.appendChild(meta);
+
+      const foot = document.createElement("div");
+      foot.className = "bp-push-foot";
+      if (item.refLabel && item.refUrl) {
+        foot.appendChild(makeRefBtn(item.refLabel, item.refUrl, true));
+      }
+      foot.appendChild(makeCompactActions());
+      inner.appendChild(foot);
+
+      card.append(bar, inner);
+      return card;
+    }
+
+    // Grouped burst stack (2+ items)
+    const needsCount = items.filter((i) => i.kind === "needs_you").length;
+    const stackTone = push.urgent ? "tone-warn" : toneClass(items[0].tone);
+    const bar = document.createElement("div");
+    bar.className = `bp-push-bar ${stackTone}`;
+    const inner = document.createElement("div");
+    inner.className = "bp-push-inner";
+
+    const head = document.createElement("div");
+    head.className = `bp-push-stack-head ${stackTone}`;
+    const countSpan = document.createElement("span");
+    countSpan.textContent = `${items.length} UPDATES`;
+    head.appendChild(countSpan);
+    if (needsCount > 0) {
+      const urg = document.createElement("span");
+      urg.className = "bp-push-badge tone-warn";
+      urg.textContent = `${needsCount} NEEDS YOU`;
+      head.appendChild(urg);
+    }
+    if (ts) {
+      const tm = document.createElement("span");
+      tm.className = "bp-push-time";
+      tm.textContent = ts;
+      head.appendChild(tm);
+    }
+    head.appendChild(makeAckBtn());
+    inner.appendChild(head);
+
+    const allOpen = this.expandedPush.has(entry.id);
+    items.forEach((item, idx) => {
+      const isUrg = item.kind === "needs_you";
+      const rowKey = `${entry.id}:${idx}`;
+      const hasDetail = Boolean((item.body && item.body.trim()) || item.checks || item.next);
+      const rowOpen = allOpen || isUrg || this.expandedPush.has(rowKey);
+
+      const row = document.createElement("div");
+      row.className = "bp-push-stack-row" + (hasDetail && !isUrg ? " expandable" : "");
+      if (hasDetail && !isUrg) {
+        row.addEventListener("click", () => {
+          if (this.expandedPush.has(rowKey)) this.expandedPush.delete(rowKey);
+          else this.expandedPush.add(rowKey);
+          this.renderEntries(false);
+        });
+      }
+
+      const top = document.createElement("div");
+      top.className = "bp-push-stack-top";
+      const dot = document.createElement("span");
+      dot.className = `bp-push-dot ${toneClass(item.tone)}`;
+      const badge = document.createElement("span");
+      badge.className = `bp-push-badge ${toneClass(item.tone)}`;
+      badge.textContent = item.badge || "UPDATE";
+      const title = document.createElement("span");
+      title.className = "bp-push-stack-title" + (isUrg ? " urgent" : "");
+      title.textContent = item.title;
+      top.append(dot, badge, title);
+      if (item.refLabel && item.refUrl) {
+        top.appendChild(makeRefBtn(item.refLabel, item.refUrl, isUrg));
+      }
+      row.appendChild(top);
+
+      if (rowOpen && hasDetail) {
+        const detail = document.createElement("div");
+        detail.className = "bp-push-stack-detail";
+        if (item.body && item.body.trim()) {
+          const body = document.createElement("div");
+          body.className = "bp-push-body";
+          body.textContent = item.body.trim();
+          detail.appendChild(body);
+        }
+        const meta = makeMeta(item);
+        if (meta) detail.appendChild(meta);
+        row.appendChild(detail);
+      }
+      inner.appendChild(row);
+    });
+
+    const foot = document.createElement("div");
+    foot.className = "bp-push-stack-foot";
+    const toggle = document.createElement("button");
+    toggle.type = "button";
+    toggle.className = "bp-push-more";
+    toggle.textContent = allOpen ? "Collapse all" : "Expand all";
+    toggle.addEventListener("click", () => {
+      if (this.expandedPush.has(entry.id)) this.expandedPush.delete(entry.id);
+      else this.expandedPush.add(entry.id);
+      this.renderEntries(false);
+    });
+    foot.append(toggle, makeCompactActions());
+    inner.appendChild(foot);
+
+    card.append(bar, inner);
     return card;
   }
 }

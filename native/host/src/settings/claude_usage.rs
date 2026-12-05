@@ -56,6 +56,44 @@ fn curl_at(url: &'static str) -> Get {
         answer(&buf)
     }))
 }
+/// A gateway account's models list (accounts_io.rs `GATEWAY`): its base URL and API key in, (HTTP status, body) out. Read-only (`GET <base>/v1/models`, OpenRouter's
+/// and the Anthropic API's shape both): no model is called and no credit spent.
+pub type GatewayGet = Arc<dyn Fn(String, String) -> Pin<Box<dyn Future<Output = Result<(u16, Value), String>> + Send>> + Send + Sync>;
+/// A models list this large is cut off (OpenRouter's whole catalog is well under it).
+const GATEWAY_MAX: usize = 4 << 20;
+/// The real gateway request, through curl (Kind::Net, so a copy of a hub never makes it). The key goes in on stdin as curl's config, never as an argument; http only
+/// to this machine (accounts_io.rs `gateway_url` keeps every other base on https).
+pub fn curl_gateway() -> GatewayGet { Arc::new(|base: String, key: String| Box::pin(curl_models_list(base, Some(key)))) }
+/// `GET <base>/v1/models` through curl: (HTTP status, body). `key` None sends no key at all (OpenRouter's public list, which agents/prices.rs reads for its rates);
+/// Some sends it as a gateway account does, on stdin.
+pub async fn curl_models_list(base: String, key: Option<String>) -> Result<(u16, Value), String> {
+    const NO: &str = "curl could not be started to read the gateway's models.";
+    let url = format!("{}/v1/models", base.trim_end_matches('/'));
+    let protos = if url.starts_with("https://") { "=https" } else { "=http,https" };
+    let mut c = crate::proc::tokio_cmd(crate::proc::Kind::Net, "curl");
+    c.args(["-sS", "--proto", protos, "--max-time", "15", "--max-filesize", &GATEWAY_MAX.to_string(), "-K", "-"]);
+    c.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).kill_on_drop(true);
+    let mut child = c.spawn().map_err(|_| NO.to_string())?;
+    let cfg = models_list_cfg(&url, key.as_deref());
+    drop(key);
+    { let mut stdin = child.stdin.take().ok_or(NO)?; stdin.write_all(cfg.as_bytes()).await.map_err(|_| "curl closed before the request.".to_string())?; }
+    drop(cfg);
+    let mut out = child.stdout.take().ok_or(NO)?;
+    let mut buf = Vec::new();
+    let read = tokio::time::timeout(Duration::from_secs(20), async { let mut chunk = [0u8; 8192]; loop { let n = out.read(&mut chunk).await.map_err(|_| ())?; if n == 0 { break } buf.extend_from_slice(&chunk[..n]); if buf.len() > GATEWAY_MAX + 64 { return Err(()) } } Ok::<(), ()>(()) }).await;
+    let _ = child.wait().await;
+    if !matches!(read, Ok(Ok(()))) { return Err("The gateway did not list its models within 20 seconds.".into()) }
+    answer(&buf).map_err(|_| "The gateway could not be reached.".to_string())
+}
+/// curl's config for a models list: the key's headers only when there is one.
+fn models_list_cfg(url: &str, key: Option<&str>) -> String {
+    let auth = match key { Some(k) => format!("header = \"Authorization: Bearer {k}\"\nheader = \"x-api-key: {k}\"\nheader = \"anthropic-version: 2023-06-01\"\n"), None => String::new() };
+    format!("url = \"{url}\"\n{auth}header = \"User-Agent: backplane-hub\"\nwrite-out = \"\\n%{{http_code}}\"\n")
+}
+/// What a gateway's refusal of its models list says (no key in it).
+pub fn gateway_refusal(code: u16) -> String {
+    match code { 401 | 403 => format!("The gateway refused this API key (status code {code})."), c => format!("The gateway answered {c} when asked for its models.") }
+}
 /// curl's output: the body, then a line with the status (`write-out`). No status: no answer.
 pub fn answer(out: &[u8]) -> Result<(u16, Value), String> {
     let s = String::from_utf8_lossy(out);
@@ -128,6 +166,12 @@ pub fn extra(body: &Value) -> Option<Value> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    #[test] fn a_models_list_sends_a_key_only_when_given_one() {
+        let open = models_list_cfg("https://openrouter.ai/api/v1/models", None);
+        assert!(!open.contains("Authorization") && !open.contains("x-api-key") && open.contains("url = \"https://openrouter.ai/api/v1/models\""), "the price list asks with no key: {open}");
+        let gw = models_list_cfg("https://openrouter.ai/api/v1/models", Some("sk-or-v1-KEY"));
+        assert!(gw.contains("Authorization: Bearer sk-or-v1-KEY") && gw.contains("x-api-key: sk-or-v1-KEY"));
+    }
     /// The endpoint's answer for a Max account on Nov 8 2026, as recorded (no token in it; the codenamed keys it also sends were null and are kept so the reader is
     /// shown ignoring them).
     pub const RECORDED: &str = r#"{"five_hour":null,"seven_day":{"utilization":64.0,"resets_at":"2026-11-11T17:00:00.229000+00:00","limit_dollars":null,"used_dollars":null,"remaining_dollars":null,"locked_reason":null},

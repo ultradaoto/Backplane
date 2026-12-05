@@ -47,10 +47,13 @@ fn memory_pages(sizes: impl Iterator<Item = usize>) -> Vec<usize> {
     starts
 }
 /// BU.ago, in words short enough for a row
-/// A mailroom row's sender as the person knows it: a bot by its name, a thread by its title (the address, `bot:<id>` / `thread:<id>`, when neither is known).
+/// A mailroom row's sender as the person knows it: a bot by its name, a thread by its title, or a clean label without internal prefixes.
 pub(crate) fn mail_who(w: &super::world::World, addr: &str, title: &dyn Fn(&str) -> Option<String>) -> String {
     if let Some(id) = addr.strip_prefix("bot:") { if let Some(b) = w.bot(id) { return b.name.clone() } }
     if let Some(th) = addr.strip_prefix("thread:") { if let Some(t) = thread_name(w, th, title) { return t } }
+    if let Some(r) = addr.strip_prefix("room:") { return format!("#{r}") }
+    if let Some(r) = addr.strip_prefix("routine:") { return r.to_string() }
+    if let Some(h) = addr.strip_prefix("hook:") { return h.to_string() }
     addr.to_string()
 }
 /// A thread as the person knows it: the bot whose chat it is, else its title.
@@ -126,7 +129,13 @@ pub async fn page_from(hub: &Arc<Hub>, bot: &str, tab: &str, now: u64, from: usi
         "mail" => {
             let l = super::mail::requests::list(&w, &json!({"bot":bot,"n":40}));
             let title = |th: &str| crate::statehost::policies().and_then(|p| p.with_state(|st| st.threads.get(th).map(|t| t.title.clone()))).flatten().filter(|t| !t.is_empty());
-            let rows: Vec<Value> = l["convs"].as_array().map(|a| a.iter().map(|c| json!({"id":c["id"],"subject":c["subject"],"from":mail_who(&w, c["from"].as_str().unwrap_or(""), &title),"head":mail_head(&w, c["head"].as_str().unwrap_or(""), &title),"n":c["n"],"unread":c["unread"],"status":c["status"],"ago":ago(now, c["last"].as_u64().unwrap_or(0))})).collect()).unwrap_or_default();
+            let rows: Vec<Value> = l["convs"].as_array().map(|a| a.iter().map(|c| {
+                let id = c["id"].as_str().unwrap_or("");
+                let kind = c["kind"].as_str().filter(|k| !k.is_empty()).unwrap_or_else(|| id.split(':').next().unwrap_or("system"));
+                let thread = id.strip_prefix("launch:").unwrap_or("");
+                let want = w.mail.headers(id).first().map(|h| h.want.as_str()).unwrap_or("");
+                json!({"id":c["id"],"kind":kind,"thread":thread,"want":want,"subject":c["subject"],"from":mail_who(&w, c["from"].as_str().unwrap_or(""), &title),"head":mail_head(&w, c["head"].as_str().unwrap_or(""), &title),"n":c["n"],"unread":c["unread"],"status":c["status"],"ago":ago(now, c["last"].as_u64().unwrap_or(0))})
+            }).collect()).unwrap_or_default();
             v["mail"] = Value::Array(rows); v["mailTotal"] = l["total"].clone();
         }
         "tasks" => { if let Some(d) = crate::term::driver::get(hub) { let t = d.tasks_view(bot).await; v["tasks"] = t["items"].clone(); v["taskRuns"] = t["runs"].clone(); } }
@@ -228,7 +237,9 @@ pub fn rows_of(w: &super::world::World, uber: &str, mark: &Value) -> (Vec<Value>
 /// A post as a room's page shows it, with its Markdown blocks and code to copy (md/copy.rs: `copy`, [{text, cmd}]) when it has any.
 fn post_json(p: &Value, from: &str, now: u64) -> Value {
     let txt = p["text"].as_str().unwrap_or("");
-    let mut o = json!({"id":p["id"],"from":from,"text":p["text"],"ago":ago(now, p["at"].as_u64().unwrap_or(0)),"mine":from == "you","blocks":crate::present::thread::md_blocks(txt)});
+    let mut blocks = crate::present::thread::md_blocks(txt);
+    crate::md::links::filter_file_links(&mut blocks, &|_| false);
+    let mut o = json!({"id":p["id"],"from":from,"text":p["text"],"ago":ago(now, p["at"].as_u64().unwrap_or(0)),"mine":from == "you","blocks":blocks});
     let c = crate::md::copy::spans(txt); if !c.is_empty() { o["copy"] = json!(c) }
     o
 }
@@ -244,7 +255,7 @@ pub async fn room_page(hub: &Arc<Hub>, room: &str, now: u64) -> Option<Value> {
         return Some(json!({"kind":"room","id":room,"name":name,"title":name,"members":members.join(", "),"posts":posts,"mark":mark,"ephemeral":life.0,"closed":life.1,"keep":false}))
     }
     let b = of(hub)?;
-    let (name, members, life, swarm) = { let w = b.world().await; let r = w.room(room).filter(|r| !r.deleted)?; (r.name.clone(), super::swarm::names(&w, r).into_iter().map(|x| x.1).collect::<Vec<_>>(), (r.ephemeral, r.closed), r.swarm()) };
+    let (name, members, life, swarm, proj_root) = { let w = b.world().await; let r = w.room(room).filter(|r| !r.deleted)?; let pr = w.projects.get(&r.project).filter(|(_, root, rem)| !rem && !root.is_empty()).map(|(_, root, _)| root.clone()).unwrap_or_default(); (r.name.clone(), super::swarm::names(&w, r).into_iter().map(|x| x.1).collect::<Vec<_>>(), (r.ephemeral, r.closed), r.swarm(), pr) };
     let posts: Vec<Value> = if swarm { vec![] } else {
         room_posts(hub, room, 200).await?.into_iter().map(|p| { let from = p["from"].as_str().unwrap_or("").to_string();
             post_json(&p, &from, now) }).collect()
@@ -267,7 +278,16 @@ pub async fn room_page(hub: &Arc<Hub>, room: &str, now: u64) -> Option<Value> {
             if !guard {
                 let text = p["text"].as_str().unwrap_or("").to_string();
                 let id = p["id"].as_str().unwrap_or("").to_string();
-                if !p["blocks"].is_array() { p["blocks"] = json!(crate::present::thread::md_blocks(&text)); }
+                if !p["blocks"].is_array() {
+                    let mut blocks = crate::present::thread::md_blocks(&text);
+                    if proj_root.is_empty() {
+                        crate::md::links::filter_file_links(&mut blocks, &|_| false);
+                    } else if !room.contains('~') {
+                        let roots = [proj_root.as_str()];
+                        crate::md::links::filter_file_links(&mut blocks, &|href| crate::present::filelink::rel_exists_in_roots(&roots, href));
+                    }
+                    p["blocks"] = json!(blocks);
+                }
                 if i + 30 >= n_posts && crate::files::mimg::may(&text) {
                     let imgs = crate::present::thread::images(&id, &text);
                     if !imgs.is_empty() { p["images"] = json!(imgs); }
@@ -284,6 +304,13 @@ pub async fn room_page(hub: &Arc<Hub>, room: &str, now: u64) -> Option<Value> {
 pub async fn room_deletable(hub: &Arc<Hub>, room: &str) -> bool {
     if room.is_empty() || room.contains('~') || room.starts_with("dm:") { return false }
     let Some(b) = of(hub) else { return false }; let w = b.world().await; w.room(room).map_or(false, |r| r.listed() && !r.swarm())
+}
+/// What a room link opens (`link.resolve`): any room that is not deleted (a listed room, a bots' exchange, a swarm), here or in a linked machine's mirror,
+/// as `(swarm, name)`. Not the directory: that one lists neither swarms nor exchanges, and a link to a swarm Bub wrote opened nothing (Dec 2026).
+pub async fn room_link(hub: &Arc<Hub>, room: &str) -> Option<(bool, String)> {
+    if room.is_empty() || crate::net::far::local(room).starts_with("dm:") { return None }
+    if room.contains('~') { let mut got = None; on_far(hub, &crate::net::far::link(room), |_, w| got = w.room(room).filter(|r| !r.deleted).map(|r| (r.swarm(), r.name.clone()))); return got }
+    let b = of(hub)?; let w = b.world().await; w.room(room).filter(|r| !r.deleted).map(|r| (r.swarm(), r.name.clone()))
 }
 pub async fn room_life(hub: &Arc<Hub>, room: &str) -> Option<(bool, bool)> {
     if room.contains('~') { let mut life = None; on_far(hub, &crate::net::far::link(room), |_, w| life = w.room(room).map(|r| (r.ephemeral, r.closed))); return life }

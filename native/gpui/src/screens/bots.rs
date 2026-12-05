@@ -313,18 +313,87 @@ fn status_page(light: bool, bot: &Value) -> AnyElement {
 
 /// A mailroom row's second line: who wrote last and its first words ("Scout: Bot report…"); a conversation with nothing in it yet draws nothing (it drew ":").
 fn mail_line(from: &str, head: &str) -> String { if from.is_empty() || head.is_empty() { format!("{from}{head}") } else { format!("{from}: {head}") /* i18n-ok: a name and the hub's words */ } }
-fn mail_page(light: bool, bot: &Value) -> AnyElement {
+fn mail_kind_badge(kind: &str) -> (&'static str, &'static str) {
+    match kind {
+        "ask" => ("ASK", "warn"), /* i18n-ok: mailroom badge */
+        "launch" => ("THREAD", "accent"), /* i18n-ok: mailroom badge */
+        "wake" => ("WAKE", "accent"), /* i18n-ok: mailroom badge */
+        "routine" => ("ROUTINE", "dim"), /* i18n-ok: mailroom badge */
+        "hook" => ("HOOK", "warn"), /* i18n-ok: mailroom badge */
+        "room" => ("ROOM", "ok"), /* i18n-ok: mailroom badge */
+        "pair" => ("DM", "accent"), /* i18n-ok: mailroom badge */
+        _ => ("MAIL", "dim"), /* i18n-ok: mailroom badge */
+    }
+}
+/// Active filter for the Mailroom tab ("all" | "unread" | "act").
+static MAIL_FILTER: std::sync::Mutex<&'static str> = std::sync::Mutex::new("all");
+fn mail_page(cx: &mut Context<Backplane>, light: bool, bot: &Value) -> AnyElement {
     let c = |n: &str| theme::color(light, n);
     let items: Vec<&Value> = arr(bot, "mail").collect();
     if items.is_empty() { return note(light, &trs("No mail.")); }
     let total = bot["mailTotal"].as_u64().unwrap_or(0);
-    div().flex().flex_col().children(items.iter().map(|m| {
-        let unread = m["unread"] == true;
-        div().flex().flex_col().gap_1().px_3().py_2().border_b_1().border_color(c("line"))
-            .child(div().flex().gap_2().child(div().when(unread, |d| d.font_weight(FontWeight::BOLD)).child(string(m, "subject")))
-                .child(div().flex_1()).child(div().text_size(crate::scale::tpx(11.)).text_color(c("faint")).child(format!("{} · {}", m["n"], string(m, "ago")))))
-            .child(div().text_size(crate::scale::tpx(12.)).text_color(c("dim")).child(mail_line(&string(m, "from"), &string(m, "head")))).into_any_element()
-    }).collect::<Vec<_>>()).children((total as usize > items.len()).then(|| div().p_3().text_size(crate::scale::tpx(11.)).text_color(c("dim")).child(tf("gpui.bots.mail.older", &[("n", (total as usize - items.len()).into())])))).into_any_element()
+    let unread_n = items.iter().filter(|m| m["unread"] == true).count();
+    let act_n = items.iter().filter(|m| m["want"] == "act" && m["status"] != "done").count();
+    let cur = *MAIL_FILTER.lock().unwrap();
+    let filtered: Vec<&Value> = items.iter().copied().filter(|m| match cur {
+        "unread" => m["unread"] == true,
+        "act" => m["want"] == "act" && m["status"] != "done",
+        _ => true,
+    }).collect();
+
+    let chip = |cx: &mut Context<Backplane>, id: &'static str, label: String| {
+        let on = cur == id;
+        div().id(SharedString::from(format!("mail-flt-{id}"))).px_2().py(px(2.)).border_1()
+            .font(crate::art::mono_font()).text_size(crate::scale::tpx(11.)).cursor_pointer()
+            .border_color(if on { c("accent") } else { c("line") })
+            .bg(if on { c("accent") } else { c("panel") })
+            .text_color(if on { c("on-accent") } else { c("dim") })
+            .child(label)
+            .on_click(cx.listener(move |_, _, _, cx| { *MAIL_FILTER.lock().unwrap() = id; cx.notify(); }))
+    };
+
+    let bar = div().flex().items_center().gap_2().px_3().py_2().border_b_1().border_color(c("line")).bg(c("panel"))
+        .child(chip(cx, "all", format!("All ({})", items.len()))) /* i18n-ok: mailroom filter */
+        .child(chip(cx, "unread", format!("Unread ({unread_n})"))) /* i18n-ok: mailroom filter */
+        .child(chip(cx, "act", format!("Needs action ({act_n})"))); /* i18n-ok: mailroom filter */
+
+    let mut list_el = div().flex().flex_col();
+    if filtered.is_empty() {
+        list_el = list_el.child(note(light, "No matching mail.")); /* i18n-ok: mailroom filter */
+    } else {
+        for (idx, m) in filtered.iter().enumerate() {
+            let unread = m["unread"] == true;
+            let (klabel, ktone) = mail_kind_badge(&string(m, "kind"));
+            let status = string(m, "status");
+            let conv_id = string(m, "id");
+            let thread = string(m, "thread");
+            let is_act = m["want"] == "act" && status != "done";
+            let mut row_top = div().flex().items_center().gap_2()
+                .child(div().px(px(4.)).py(px(1.)).border_1().border_color(c(ktone)).font(crate::art::mono_font()).text_size(crate::scale::tpx(10.)).font_weight(FontWeight::BOLD).text_color(c(ktone)).child(klabel))
+                .children(is_act.then(|| div().px(px(4.)).py(px(1.)).border_1().border_color(c("warn")).font(crate::art::mono_font()).text_size(crate::scale::tpx(10.)).font_weight(FontWeight::BOLD).text_color(c("warn")).child("ACTION"))) /* i18n-ok: mailroom badge */
+                .child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().when(unread, |d| d.font_weight(FontWeight::BOLD)).child(string(m, "subject")))
+                .children((status == "snoozed").then(|| div().font(crate::art::mono_font()).text_size(crate::scale::tpx(10.)).text_color(c("warn")).child("SNOOZED"))) /* i18n-ok: mailroom badge */
+                .child(div().flex_1())
+                .child(div().font(crate::art::mono_font()).text_size(crate::scale::tpx(11.)).text_color(c("faint")).child(format!("{} · {}", m["n"], string(m, "ago"))));
+            if !thread.is_empty() {
+                let u = format!("backplane://thread/{thread}");
+                row_top = row_top.child(div().id(SharedString::from(format!("mail-open-{idx}"))).px(px(6.)).py(px(1.)).border_1().border_color(c("accent")).bg(c("panel")).font(crate::art::mono_font()).text_size(crate::scale::tpx(10.5)).text_color(c("accent")).cursor_pointer().hover(|s| s.bg(c("accent")).text_color(c("on-accent"))).child("Open ↗").on_click(cx.listener(move |this, _, _, cx| { this.go("link-open", u.clone(), cx); }))); /* i18n-ok: mailroom action */
+            }
+            if status != "done" && !conv_id.is_empty() {
+                let cid = conv_id.clone();
+                row_top = row_top.child(div().id(SharedString::from(format!("mail-done-{idx}"))).px(px(6.)).py(px(1.)).border_1().border_color(c("line")).bg(c("panel")).font(crate::art::mono_font()).text_size(crate::scale::tpx(10.5)).text_color(c("dim")).cursor_pointer().hover(|s| s.border_color(c("ok")).text_color(c("ok"))).child("Done ✓").on_click(cx.listener(move |this, _, _, cx| { let _ = this.tx.try_send(act("mail-done", &cid)); cx.notify(); }))); /* i18n-ok: mailroom action */
+            }
+            list_el = list_el.child(
+                div().flex().gap_2().px_3().py_2().border_b_1().border_color(c("line")).when(unread, |d| d.bg(c("raise")))
+                    .child(div().pt(px(5.)).child(div().size(px(6.)).bg(if unread { c("accent") } else { c("line") })))
+                    .child(div().flex_1().min_w_0().flex().flex_col().gap_1()
+                        .child(row_top)
+                        .child(div().text_size(crate::scale::tpx(12.)).text_color(c("dim")).child(mail_line(&string(m, "from"), &string(m, "head")))))
+            );
+        }
+    }
+    div().flex().flex_col().child(bar).child(list_el)
+        .children((total as usize > items.len()).then(|| div().p_3().text_size(crate::scale::tpx(11.)).text_color(c("dim")).child(tf("gpui.bots.mail.older", &[("n", (total as usize - items.len()).into())])))).into_any_element()
 }
 
 fn space_block(cx: &mut Context<Backplane>, light: bool, fields: &HashMap<String, FieldSlot>, b: &Value, key: String) -> AnyElement {
@@ -552,9 +621,11 @@ fn hooks_page(cx: &mut Context<Backplane>, light: bool, fields: &HashMap<String,
     }).collect::<Vec<_>>()).into_any_element()
 }
 
-fn talk_page(cx: &mut Context<Backplane>, light: bool, fields: &HashMap<String, FieldSlot>, bot: &Value, field: &'static str, action: &'static str, reg: &super::timeline::Reg, parsed: &mut super::timeline::ParseCache) -> AnyElement {
+fn talk_page(cx: &mut Context<Backplane>, light: bool, fields: &HashMap<String, FieldSlot>, bot: &Value, field: &'static str, action: &'static str, reg: &super::timeline::Reg, parsed: &mut super::timeline::ParseCache, imgs: &super::images::Images, target: Option<&super::attach::Target>, ask: &str) -> AnyElement {
     let c = |n: &str| theme::color(light, n);
     let ps = posts(bot);
+    // Delete on a room's posts (msgdel.rs): the person's and the bots', in a room of this machine
+    let room = if bot["kind"] == "room" { string(bot, "id") } else { String::new() };
     let mut list = div().id("posts").flex_1().min_h_0().overflow_y_scroll().flex().flex_col().gap_2().p_3()
         .on_mouse_down(MouseButton::Left, cx.listener(|this, e, w, cx| this.timeline_down(e, w, cx)))
         .on_mouse_down(MouseButton::Right, cx.listener(|this, e, w, cx| this.timeline_down(e, w, cx)))
@@ -569,10 +640,13 @@ fn talk_page(cx: &mut Context<Backplane>, light: bool, fields: &HashMap<String, 
         reg.borrow_mut().enter(i, &pid);
         let blocks_rc = match raw_posts.get(i).and_then(|x| x["blocks"].as_array()) {
             Some(b) if !b.is_empty() => parsed.get(&pid, &p.text, b),
-            _ => std::rc::Rc::new(super::md::plain_fallback(&p.text)),
+            _ => std::rc::Rc::new(super::md::plain_fallback_scoped(&p.text, false)),
         };
-        let body_els = super::timeline::blocks(cx, reg, light, &blocks_rc, &pid);
-        list = list.child(div().flex().flex_col().gap_1().child(div().flex().gap_2().child(div().font_weight(FontWeight::BOLD).child(who)).child(div().text_size(crate::scale::tpx(11.)).text_color(c("faint")).child(p.ago.clone()))).child(div().flex().flex_col().gap_1().children(body_els)));
+        let body_els = super::timeline::chat_blocks(cx, reg, light, &blocks_rc, &pid, imgs, target);
+        let post_id = raw_posts.get(i).map(|x| string(x, "id")).unwrap_or_default();
+        let group = SharedString::from(format!("post-{i}"));
+        let del = super::msgdel::post_deletable(&room, &post_id, &p.from).then(|| crate::ui::delete_tool(cx, light, ask, super::msgdel::Target::Post { room: room.clone(), id: post_id.clone() }, group.clone()));
+        list = list.child(div().group(group).flex().flex_col().gap_1().child(div().flex().items_center().gap_2().child(div().font_weight(FontWeight::BOLD).child(who)).child(div().text_size(crate::scale::tpx(11.)).text_color(c("faint")).child(p.ago.clone())).children(del)).child(div().flex().flex_col().gap_1().children(body_els)));
     }
     let hover = reg.borrow().hover.clone();
     let feed = div().flex_1().min_h_0().relative().flex().flex_col().child(list)
@@ -584,7 +658,7 @@ fn talk_page(cx: &mut Context<Backplane>, light: bool, fields: &HashMap<String, 
 }
 
 /// The page under a bot's tab strip, or a room's or remote bot's whole page; None for a bot's chat (the thread view) and for no bot.
-pub fn page(cx: &mut Context<Backplane>, light: bool, fields: &HashMap<String, FieldSlot>, bot: &Value, browser: Option<&Entity<crate::viewers::browser::BrowserPage>>, reg: &super::timeline::Reg, parsed: &mut super::timeline::ParseCache) -> Option<AnyElement> {
+pub fn page(cx: &mut Context<Backplane>, light: bool, fields: &HashMap<String, FieldSlot>, bot: &Value, browser: Option<&Entity<crate::viewers::browser::BrowserPage>>, reg: &super::timeline::Reg, parsed: &mut super::timeline::ParseCache, imgs: &super::images::Images, target: Option<&super::attach::Target>, ask: &str) -> Option<AnyElement> {
     let c = |n: &str| theme::color(light, n);
     let kind = bot["kind"].as_str().unwrap_or("");
     let header = |t: String| div().h(crate::scale::tpx(36.)).flex_shrink_0().px_3().flex().items_center().border_b_1().border_color(c("line")).font_weight(FontWeight::BOLD).child(t);
@@ -596,9 +670,10 @@ pub fn page(cx: &mut Context<Backplane>, light: bool, fields: &HashMap<String, F
             // a bots' exchange opened by its id: Keep this room makes it permanent (`roomPage.keep`); a closed one says so
             let keep = (bot["keep"] == true).then(|| div().ml_auto().font_weight(FontWeight::NORMAL).child(btn(cx, light, "room-keep".into(), trs("Keep this room"), false, keep_room, string(bot, "id"))));
             let closed = (bot["closed"] == true).then(|| div().px_3().py_1().text_size(crate::scale::tpx(12.)).text_color(c("dim")).border_b_1().border_color(c("line")).child(trs("This exchange between bots is over. It is kept for reference.")));
-            Some(div().id("room-page").absolute().inset_0().occlude().bg(c("bg")).flex().flex_col().child(header(bot["title"].as_str().map(str::to_string).unwrap_or_else(|| string(bot, "name"))).gap_2().children(super::badge::place(light, &bot["mark"], "", "room-head")).children(keep)).children(closed).child(div().flex_1().min_h_0().child(talk_page(cx, light, fields, bot, "rpost", "room-post", reg, parsed))).into_any_element())
+            // (the header's right end is the rail's Terminal button on this page, ui.rs `rail_tools_only`: the header's controls stop before it)
+            Some(div().id("room-page").absolute().inset_0().occlude().bg(c("bg")).flex().flex_col().child(header(bot["title"].as_str().map(str::to_string).unwrap_or_else(|| string(bot, "name"))).pr(crate::scale::tpx(crate::ui::RAIL_TOOL_ROOM)).gap_2().children(super::badge::place(light, &bot["mark"], "", "room-head")).children(keep)).children(closed).child(div().flex_1().min_h_0().child(talk_page(cx, light, fields, bot, "rpost", "room-post", reg, parsed, imgs, target, ask))).into_any_element())
         }
-        "remote" => Some(div().id("remote-page").absolute().inset_0().occlude().bg(c("bg")).flex().flex_col().child(header(bot["title"].as_str().map(str::to_string).unwrap_or_else(|| string(bot, "name")))).child(div().flex_1().min_h_0().child(talk_page(cx, light, fields, bot, "rtext", "remote-send", reg, parsed))).into_any_element()),
+        "remote" => Some(div().id("remote-page").absolute().inset_0().occlude().bg(c("bg")).flex().flex_col().child(header(bot["title"].as_str().map(str::to_string).unwrap_or_else(|| string(bot, "name"))).pr(crate::scale::tpx(crate::ui::RAIL_TOOL_ROOM))).child(div().flex_1().min_h_0().child(talk_page(cx, light, fields, bot, "rtext", "remote-send", reg, parsed, imgs, target, ask))).into_any_element()),
         "bot" => {
             let tab = bot["tab"].as_str().unwrap_or("chat");
             let inner = match tab {
@@ -607,7 +682,7 @@ pub fn page(cx: &mut Context<Backplane>, light: bool, fields: &HashMap<String, F
                 "routines" => routines_page(cx, light, fields, bot),
                 "hooks" => hooks_page(cx, light, fields, bot),
                 "status" => status_page(light, bot),
-                "mail" => mail_page(light, bot),
+                "mail" => mail_page(cx, light, bot),
                 "space" => space_page(cx, light, fields, bot),
                 "settings" => settings_page(cx, light, fields, bot),
                 // the bot's page as the hub last drew it (a picture, polled while shown); the person's clicks and keys into it, teach mode and the task runs are not here yet
