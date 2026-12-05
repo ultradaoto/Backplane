@@ -23,15 +23,32 @@ impl Agents {
     /// (Bots, which name a project of their own, are not in the Rust hub yet.)
     pub async fn tool_delegate(self: &Arc<Self>, thread: &str, a: &Value) -> (bool, Value) {
         let prompt = s(a, "prompt").to_string();
-        let (t, depth) = { let w = self.world().await; let Some(t) = w.threads.get(thread).cloned() else { return fail("unknown thread") }; (t, w.depth(thread)) };
+        let (t, depth, default_task_effort) = {
+            let w = self.world().await;
+            let Some(t) = w.threads.get(thread).cloned() else { return fail("unknown thread") };
+            (t, w.depth(thread), w.setting(super::quota::TASK_EFFORT_KEY).to_string())
+        };
         if depth >= MAX_DEPTH { return fail("delegation depth limit reached: finish this task yourself") }
         if prompt.trim().is_empty() { return fail("prompt is required") }
         let asked = if s(a, "provider").is_empty() { if a.get("account").is_some() && !s(a, "account").eq_ignore_ascii_case("default") { String::new() } else { t.provider.clone() } } else { s(a, "provider").to_string() };
         let chosen = match self.account_arg(a, &asked).await { Ok(c) => c, Err(e) => return fail(&e) };
         let provider = chosen.as_ref().map(|c| c.provider.clone()).unwrap_or(if asked.is_empty() { t.provider.clone() } else { asked });
         let raw_model = if !s(a, "model").is_empty() { s(a, "model").to_string() } else if provider == t.provider { t.model.clone() } else { String::new() };
-        let model = crate::settings::models::sanitize_model_now(&provider, &raw_model);
         if provider != "claude" && super::providers::driver(&provider).is_none() { return fail(&format!("{provider} threads are not run by the Rust hub yet")) }
+        // a model named loosely ("sol6.2medium") is the one exact id it matches, its trailing word the effort (settings/model_find.rs)
+        let models_info = crate::settings::models::info_value();
+        let (raw_model, mut effort) = if s(a, "model").is_empty() && s(a, "effort").is_empty() { (raw_model, String::new()) } else {
+            match crate::settings::model_find::resolve(&models_info, &provider, if s(a, "model").is_empty() { "" } else { &raw_model }, s(a, "effort")) {
+                Ok(f) => (if s(a, "model").is_empty() { raw_model } else { f.model }, f.effort), Err(e) => return fail(&e) } };
+        if effort.is_empty() {
+            let candidate = super::quota::resolve_delegated_effort("", &default_task_effort);
+            if !candidate.is_empty() {
+                if let Ok(f) = crate::settings::model_find::resolve(&models_info, &provider, "", &candidate) {
+                    effort = f.effort;
+                }
+            }
+        }
+        let model = crate::settings::models::sanitize_model_now(&provider, &raw_model);
         let (now, seq) = (now_s(), self.seq_n());
         let (task, child, depth1) = (hub_id("k", now, seq), hub_id("t", now, seq + 1), depth + 1);
         let title = if s(a, "title").is_empty() { rules::title_of(&prompt) } else { s(a, "title").to_string() };
@@ -44,14 +61,14 @@ impl Agents {
             // the child sits under its parent in the sidebar, the parent's children open (as thread_launch does)
             json!({"$":"ThreadParentSet","id":child,"parent":thread,"at":now}),
             json!({"$":"SettingSet","key":format!("thread.tree.{thread}"),"value":"1","at":now}),
-        ]).collect::<Vec<Value>>();
+        ]).chain((!effort.is_empty()).then(|| json!({"$":"SettingSet","key":format!("effort.{child}"),"value":effort,"at":now}))).collect::<Vec<Value>>();
         self.commit_events(ev).await;
         if let Err(e) = self.deliver_as("user", &child, &hub_id("m", now, seq + 2), &prompt, None, vec![]).await {
             self.commit_events(vec![json!({"$":"TaskStateSet","task":task,"state":"failed","summary":format!("could not start the child: {e}"),"at":now_s()})]).await; // never left running with no turn
             return fail(&format!("could not start the child: {e}"))
         }
-        (true, json!({"taskId":task,"childThreadId":child,"state":"running","provider":provider,"model":model,"account":chosen.map(|c| c.label),"depth":depth1,
-            "note":"The result will arrive in this thread as a message when the child finishes. End your turn instead of polling."}))
+        { let mut v = json!({"taskId":task,"childThreadId":child,"state":"running","provider":provider,"model":model,"account":chosen.map(|c| c.label),"depth":depth1,
+            "note":"The result will arrive in this thread as a message when the child finishes. End your turn instead of polling."}); if !effort.is_empty() { v["effort"] = json!(effort) } (true, v) }
     }
     /// The tool task_status {taskId}: only a task this thread delegated.
     pub async fn tool_task_status(self: &Arc<Self>, thread: &str, a: &Value) -> (bool, Value) {

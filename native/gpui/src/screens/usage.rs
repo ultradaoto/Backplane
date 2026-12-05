@@ -29,8 +29,8 @@ pub fn spark_heights(v: &[f64], h: f32) -> Vec<f32> { v.iter().map(|x| ((*x as f
 
 /// What a press in the panel asks for.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Act { Compact, Model, Accounts }
-pub fn act_of(id: &str) -> Option<Act> { match id { "compact" => Some(Act::Compact), "model" => Some(Act::Model), "accounts" => Some(Act::Accounts), _ => None } }
+pub enum Act { Compact, Model, Accounts, Guardrails }
+pub fn act_of(id: &str) -> Option<Act> { match id { "compact" => Some(Act::Compact), "model" => Some(Act::Model), "accounts" => Some(Act::Accounts), "guardrails" => Some(Act::Guardrails), _ => None } }
 
 /// The panel, anchored over the composer's box at the chip's right edge (`chip`, `top`: their bounds as last drawn), or None while shut.
 pub fn view(cx: &mut Context<Backplane>, light: bool, this: &Backplane, chip: &Rc<Cell<Bounds<Pixels>>>, top: &Rc<Cell<Bounds<Pixels>>>, win: (f32, f32)) -> Option<AnyElement> {
@@ -130,14 +130,26 @@ pub fn view(cx: &mut Context<Backplane>, light: bool, this: &Backplane, chip: &R
                     .child(div().w_full().min_w_0().overflow_hidden().flex().items_baseline().gap(z(4.))
                         .child(div().flex_shrink_0().whitespace_nowrap().text_size(z(16.)).font_weight(FontWeight::BOLD).text_color(c("text")).child(tokens.clone()))
                         .when(!tokens.is_empty(), |d| d.child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().text_size(z(11.5)).text_color(c("dim")).child(trs("tokens")))))
-                    .when(!cost.is_empty(), |d| d.child(div().w_full().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().text_size(z(12.5)).text_color(c("text")).child(cost))))
+                    .when(!cost.is_empty(), |d| d.child(div().w_full().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().text_size(z(12.5)).text_color(c("text")).child(trs(&cost)))))
                 .when(!sub.is_empty(), |d| d.child(div().w_full().min_w_0().overflow_hidden().text_size(z(11.)).text_color(c("faint")).child(trs(&sub))))
                 .when(!spark.is_empty(), |d| d.child(tip(format!("usage-spark-{i}"), div().w_full().min_w_0().overflow_hidden().h(z(18.)).flex().items_end().gap(px(2.)), &string(t, "sparkTip"))
                     .children(spark.into_iter().map(|h| div().flex_1().max_w(z(7.)).h(px(h)).bg(c("accent")).opacity(0.6)))))
         };
         let mut row = div().w_full().min_w_0().flex().gap(z(totals_gap(tots.len())));
         for (i, t) in tots.iter().enumerate() { if i > 0 { row = row.child(div().w(px(1.)).flex_shrink_0().bg(c("line"))) } row = row.child(tile(i, t)) }
-        card = card.child(rule()).child(sect().child(row));
+        // the models nobody priced: their tokens are in the totals, their cost is not ("No cost data for gpt-6-luna")
+        let unpriced: Vec<String> = u["unpriced"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
+        card = card.child(rule()).child(sect().child(row).children(unpriced.iter().map(|l| div().text_size(z(11.)).text_color(c("faint")).child(trs(l)))));
+    }
+
+    // more than one agent ran this thread: each one's share of its totals
+    let agents = u["agents"].as_array().cloned().unwrap_or_default();
+    if !agents.is_empty() {
+        card = card.child(rule()).child(sect().child(head(trs("This thread by agent"))).children(agents.iter().enumerate().map(|(i, m)|
+            tip(format!("usage-agent-{i}"), div().flex().gap(z(8.)).text_size(z(12.)), &string(m, "tip"))
+                .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().text_color(c("dim")).child(string(m, "name")))
+                .child(div().flex_shrink_0().whitespace_nowrap().text_color(c("text")).child(string(m, "tokens")))
+                .child(div().min_w(z(62.)).flex_shrink_0().whitespace_nowrap().flex().justify_end().text_color(c("dim")).child(trs(&string(m, "cost")))))));
     }
 
     // a bot's lanes today, each with its account
@@ -233,6 +245,7 @@ fn act(this: &mut Backplane, what: Act, window: &mut Window, cx: &mut Context<Ba
         /* i18n-ok: Claude's own command, sent as the person would type it */ Act::Compact => { let _ = this.tx.try_send(crate::hub::Command::Send("/compact".into())); }
         Act::Model => this.combo_model(window, cx),
         Act::Accounts => { this.want_focus = true; this.open_settings(cx); this.screens.settings_ui.keys = false; this.screens.settings_ui.hubs = false; this.screens.settings_ui.accounts = true; super::accounts::open_page(this, cx); }
+        Act::Guardrails => { this.want_focus = true; this.open_settings(cx); super::settings::go_page(this, "usage"); }
     }
     cx.notify();
 }
@@ -245,7 +258,7 @@ mod tests {
         assert_eq!(part_color("input"), "input"); assert_eq!(part_color("cread"), "accent"); assert_eq!(part_color("cwrite"), "queued"); assert_eq!(part_color("output"), "ok");
         assert_eq!(tone_color(""), "accent"); assert_eq!(tone_color("warn"), "warn"); assert_eq!(tone_color("bad"), "bad");
         assert_eq!(spark_heights(&[0., 0.5, 1., 2.], 10.), vec![1., 5., 10., 10.]);
-        assert_eq!(act_of("compact"), Some(Act::Compact)); assert_eq!(act_of("model"), Some(Act::Model)); assert_eq!(act_of("accounts"), Some(Act::Accounts)); assert_eq!(act_of("x"), None);
+        assert_eq!(act_of("compact"), Some(Act::Compact)); assert_eq!(act_of("model"), Some(Act::Model)); assert_eq!(act_of("accounts"), Some(Act::Accounts)); assert_eq!(act_of("guardrails"), Some(Act::Guardrails)); assert_eq!(act_of("x"), None);
     }
     #[test]
     fn panel_width_and_totals_gap_scale_and_clamp() {

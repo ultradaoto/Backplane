@@ -88,6 +88,13 @@ fn files_kind(kind: &str) -> bool { matches!(kind, "files" | "image" | "pdf" | "
 
 /// Ui.root: the thread's worktree, else its project's folder; a hardware project's design is
 /// always shown from its main checkout (kicad/canonical.rs `design_root`), whichever worktree the thread has
+/// The tab the rail's Review opens on: Checks while its badge counts failing checks (the press follows the signal), else the tab
+/// it was left on (`@rp.last`, session/pages.rs), else the BOM.
+fn review_page(session: &Value, sel: &str, root: &str) -> &'static str {
+    if !sel.contains('~') && crate::files::kicad::checkrun::open_findings(root).0 > 0 { return "checks" }
+    review_tab(s(&session["drafts"], &format!("@rp.last:{sel}")))
+}
+fn review_tab(last: &str) -> &'static str { match last { "checks" => "checks", "comments" => "comments", "release" => "release", _ => "bom" } }
 fn root_of(st: &State, sel: &str) -> String {
     let Some(t) = st.threads.get(sel) else { return String::new() };
     if !t.worktree.is_empty() { return crate::files::kicad::canonical::design_root(&t.worktree) }
@@ -133,6 +140,24 @@ fn board_file(kind: &str, root: &str, rel: &str) -> String {
     if rel.is_empty() || root.is_empty() { return String::new() }
     let abs = format!("{root}/{rel}");
     match kind { "schematic" => schematic_for_board(&abs), "board" | "3d" | "split" => abs, _ => String::new() }
+}
+/// The root schematic for a `kicad.watch` `tree` field: the selected non-default board's schematic when one is picked,
+/// else the owning top-level schematic of `file` when it belongs to another board's hierarchy ("" for the project's default board).
+fn watch_tree(kind: &str, root: &str, chosen: &str, file: &str, linked: bool) -> String {
+    if !matches!(kind, "schematic" | "split") { return String::new() }
+    if !chosen.is_empty() { return board_file("schematic", root, chosen) }
+    if !linked && !file.is_empty() {
+        let mut rel = super::layout::sanitize_rel(root, file);
+        if rel.is_empty() {
+            if let Ok(canon) = std::fs::canonicalize(root) {
+                let s = canon.to_string_lossy();
+                let clean = s.strip_prefix(r"\\?\").unwrap_or(&s);
+                rel = super::layout::sanitize_rel(clean, file);
+            }
+        }
+        return owning_top(root, &rel);
+    }
+    String::new()
 }
 
 /// Minimum interval (ms) between accepted `"retry"` actions in one session (1 s spam guard).
@@ -324,7 +349,8 @@ fn legacy_view_inner(st: &State, hub: &str, session: &Value, kind: &str, now_ms:
     if !(shows(kind) || kind.is_empty() || kind == "review") { return None }
     if kind == "review" {
         if sel.is_empty() || sel.contains('~') || sel.starts_with("project-home-") || sel.starts_with('@') || !st.threads.contains_key(sel) || !s(&session["drafts"], &format!("@view.file:{sel}")).is_empty() { return None }
-        let (patch, before) = pages::open_review(session, hub, sel, "bom", has_management(&root_of(st, sel)));
+        let root = root_of(st, sel);
+        let (patch, before) = pages::open_review(session, hub, sel, review_page(session, sel, &root), has_management(&root));
         return Some(ViewOut { patch, before, boards_look: false });
     }
     if !simple(st, session, sel) { return None }
@@ -339,6 +365,7 @@ fn legacy_view_inner(st: &State, hub: &str, session: &Value, kind: &str, now_ms:
     let part = if kind == "mech" && part.is_empty() { kept_part.as_str() } else { part };
     let kept_sheet = if force_retry { s(d, &format!("@view.sheet:{sel}")).to_string() } else { String::new() };
     // (a board picked in the Boards menu stays the one shown on Board, Schematic, 3D and Split: its file is the source)
+    let chosen = chosen_board(d, sel, &root);
     let mut gerbers_no_board = false;
     let picked = if gerbers {
         use crate::files::kicad::gerber as g;
@@ -355,7 +382,7 @@ fn legacy_view_inner(st: &State, hub: &str, session: &Value, kind: &str, now_ms:
             None => String::new(),
         }
     }
-        else if matches!(kind, "board" | "schematic" | "3d" | "split") { board_file(kind, &root, &chosen_board(d, sel, &root)) } else { String::new() };
+        else if matches!(kind, "board" | "schematic" | "3d" | "split") { board_file(kind, &root, &chosen) } else { String::new() };
     let (want, wkind, wpath, board) = if kind == "mech" { let part = rel_in(&root, part); let ps = parts_of(&root, sel, &part); let (w, a) = mech_want(&root, &ps, &part); let k = if w.is_empty() { "" } else { "3d" }; (w, k.to_string(), a, String::new()) }
         else if gerbers && (picked.is_empty() || gerbers_no_board) { (String::new(), String::new(), String::new(), String::new()) }
         else { let base = key(kind, &root);
@@ -392,7 +419,8 @@ fn legacy_view_inner(st: &State, hub: &str, session: &Value, kind: &str, now_ms:
         let on = if sel.contains('~') { format!(",\"on\":{}", jstr(sel.split('~').next().unwrap_or(""))) } else { String::new() };
         let bd = if board.is_empty() { String::new() } else { format!(",\"board\":{}", jstr(&board)) };
         let fc = if force_retry { ",\"force\":true" } else { "" };
-        let p = format!("{{\"kind\":{},\"root\":{},\"path\":{},\"tree\":\"\"{bd}{on}{fc}}}", jstr(if want.is_empty() { "" } else { &wkind }), jstr(&root), jstr(&wpath));
+        let tree = if want.is_empty() { String::new() } else { watch_tree(&wkind, &root, &chosen, &wpath, sel.contains('~')) };
+        let p = format!("{{\"kind\":{},\"root\":{},\"path\":{},\"tree\":{}{bd}{on}{fc}}}", jstr(if want.is_empty() { "" } else { &wkind }), jstr(&root), jstr(&wpath), jstr(&tree));
         before.push(json!({"type": "send", "hub": hub, "text": format!("{{\"id\":{rid},\"m\":\"kicad.watch\",\"p\":{p}}}")}));
         rid += 1; drafts.insert("@view.at".into(), json!(want));
         if force_retry && now_ms > 0 { drafts.insert("@view.retry.at".into(), json!(now_ms.to_string())); }
@@ -584,8 +612,9 @@ pub fn board_action_for(st: &State, hub: &str, session: &Value, client_id: Optio
     drafts.insert(format!("@view.file:{sel}"), json!(if kind == "split" { "" } else { file.as_str() })); drafts.insert(format!("@view.sheet:{sel}"), json!(""));
     for k in ["@pick", "@card", "@pick.rid"] { drafts.insert(k.into(), json!("")); }
     if want != s(d, "@view.at") {
-        let p = if kind == "split" { format!("{{\"kind\":\"split\",\"root\":{},\"path\":\"\",\"tree\":\"\",\"board\":{}}}", jstr(&root), jstr(&file)) }
-            else { format!("{{\"kind\":{},\"root\":{},\"path\":{},\"tree\":\"\"}}", jstr(kind), jstr(&root), jstr(&file)) };
+        let tree = watch_tree(kind, &root, if own { "" } else { rel }, &file, sel.contains('~'));
+        let p = if kind == "split" { format!("{{\"kind\":\"split\",\"root\":{},\"path\":\"\",\"tree\":{},\"board\":{}}}", jstr(&root), jstr(&tree), jstr(&file)) }
+            else { format!("{{\"kind\":{},\"root\":{},\"path\":{},\"tree\":{}}}", jstr(kind), jstr(&root), jstr(&file), jstr(&tree)) };
         before.push(json!({"type": "send", "hub": hub, "text": format!("{{\"id\":{rid},\"m\":\"kicad.watch\",\"p\":{p}}}")}));
         rid += 1; drafts.insert("@view.at".into(), json!(want));
     }
@@ -760,8 +789,9 @@ pub fn sheet_action_for(st: &State, hub: &str, session: &Value, client_id: Optio
     drafts.insert(format!("@view.sheet:{sel}"), json!(file));
     for k in ["@pick", "@card", "@pick.rid"] { drafts.insert(k.into(), json!("")); }
     if want != s(d, "@view.at") {
-        let p = if kind == "split" { let bd = if board.is_empty() { String::new() } else { format!(",\"board\":{}", jstr(&board)) }; format!("{{\"kind\":\"split\",\"root\":{},\"path\":{},\"tree\":\"\"{bd}}}", jstr(&root), jstr(file)) }
-            else { format!("{{\"kind\":\"schematic\",\"root\":{},\"path\":{},\"tree\":\"\"}}", jstr(&root), jstr(file)) };
+        let tree = watch_tree(kind, &root, &picked_board, file, sel.contains('~'));
+        let p = if kind == "split" { let bd = if board.is_empty() { String::new() } else { format!(",\"board\":{}", jstr(&board)) }; format!("{{\"kind\":\"split\",\"root\":{},\"path\":{},\"tree\":{}{bd}}}", jstr(&root), jstr(file), jstr(&tree)) }
+            else { format!("{{\"kind\":\"schematic\",\"root\":{},\"path\":{},\"tree\":{}}}", jstr(&root), jstr(file), jstr(&tree)) };
         before.push(json!({"type": "send", "hub": hub, "text": format!("{{\"id\":{rid},\"m\":\"kicad.watch\",\"p\":{p}}}")}));
         rid += 1; drafts.insert("@view.at".into(), json!(want));
     }
@@ -1045,7 +1075,8 @@ pub fn files_action(st: &State, hub: &str, session: &Value, action: &str, value:
     for k in ["@pick", "@card", "@pick.rid"] { drafts.insert(k.into(), json!("")); }
     if want != at {
         let on = if sel.contains('~') { format!(",\"on\":{}", jstr(sel.split('~').next().unwrap_or(""))) } else { String::new() };
-        let p = format!("{{\"kind\":{},\"root\":{},\"path\":{},\"tree\":\"\"{on}}}", jstr(wkind), jstr(&root), jstr(&file));
+        let tree = watch_tree(wkind, &root, "", &file, sel.contains('~'));
+        let p = format!("{{\"kind\":{},\"root\":{},\"path\":{},\"tree\":{}{on}}}", jstr(wkind), jstr(&root), jstr(&file), jstr(&tree));
         before.push(json!({"type": "send", "hub": hub, "text": format!("{{\"id\":{rid},\"m\":\"kicad.watch\",\"p\":{p}}}")}));
         rid += 1; drafts.insert("@view.at".into(), json!(want));
     }
@@ -1314,6 +1345,7 @@ pub fn viewer_json(st: &State, template: &Value, session: &Value) -> Option<Valu
             simulation: !no_project && v["simFrame"].is_string(), altium: !no_project && sources.altium,
             no_project, page, diff: !no_project && pages::diff_on(session, sel),
             present: &present,
+            findings: if !no_project && (sources.board || sources.schematic) { crate::files::kicad::checkrun::open_findings(&root) } else { (0, false) },
         };
         let has = json!({"board":input.board, "schematic":input.schematic, "mech":input.mech, "gerbers":input.gerbers});
         let rail_val = rail::rail(input);
@@ -2059,7 +2091,7 @@ fn hierarchy_of(top: &str, root: &str) -> std::collections::BTreeSet<String> {
 }
 /// The top-level schematic whose hierarchy holds `rel` (a root-relative sheet): "" when it is the project's own hierarchy (the default sheet menu), else the
 /// absolute top-level file: the sheet itself when a board stands beside it, else another top-level of the project that names it.
-fn owning_top(root: &str, rel: &str) -> String {
+pub(crate) fn owning_top(root: &str, rel: &str) -> String {
     if rel.is_empty() || root.is_empty() { return String::new() }
     let abs = lexical(&format!("{}/{rel}", root.trim_end_matches(['/', '\\'])));
     let own = lexical(&crate::files::kicad::project::read(root).sch);
@@ -2075,7 +2107,7 @@ fn owning_top(root: &str, rel: &str) -> String {
             looked += 1; if looked > 400 { return String::new() }
             let name = e.file_name().to_string_lossy().into_owned();
             let path = lexical(&format!("{dir}/{name}"));
-            if e.file_type().is_ok_and(|t| t.is_dir()) { if depth < 3 && !name.starts_with('.') { stack.push((path, depth + 1)); } continue }
+            if e.file_type().is_ok_and(|t| t.is_dir()) { if depth < 3 && !name.starts_with('.') && !crate::plat::tcc_protected_dir(std::path::Path::new(&path)) { stack.push((path, depth + 1)); } continue }
             if name.ends_with(".kicad_sch") && beside(&path) && path != own && hierarchy_of(&path, root).contains(&abs) { return path }
         }
     }
@@ -2225,7 +2257,10 @@ fn commit_layout_core(
         if want != at {
             let on = if sel.contains('~') { format!(",\"on\":{}", jstr(sel.split('~').next().unwrap_or(""))) } else { String::new() };
             let bd = if board_abs.is_empty() { String::new() } else { format!(",\"board\":{}", jstr(&board_abs)) };
-            let p = format!("{{\"kind\":{},\"root\":{},\"path\":{},\"tree\":\"\"{bd}{on}}}", jstr(if want.is_empty() { "" } else { "split" }), jstr(root), jstr(&sheet_abs));
+            let own = s(&session["info"], &format!("fab.board:{sel}")) == pcb_t.source;
+            let chosen_split = if pcb_t.explicit && !pcb_t.source.is_empty() && !own { pcb_t.source.as_str() } else { "" };
+            let tree = watch_tree("split", root, chosen_split, &sheet_abs, sel.contains('~'));
+            let p = format!("{{\"kind\":{},\"root\":{},\"path\":{},\"tree\":{}{bd}{on}}}", jstr(if want.is_empty() { "" } else { "split" }), jstr(root), jstr(&sheet_abs), jstr(&tree));
             before.push(json!({"type": "send", "hub": hub, "text": format!("{{\"id\":{rid},\"m\":\"kicad.watch\",\"p\":{p}}}")}));
             rid += 1;
             drafts.insert("@view.at".into(), json!(want));
@@ -2242,7 +2277,7 @@ fn commit_layout_core(
     // 2. Review & Diff pages (pages.rs state) enter through the same writer with at most ONE watch stop
     // and clear any stale file/sheet/Gerber drafts.
     if ft.kind == PageKind::Review {
-        let (mut p_rev, rev_cmds) = pages::open_review(session, hub, sel, "bom", !sel.contains('~') && has_management(root));
+        let (mut p_rev, rev_cmds) = pages::open_review(session, hub, sel, review_page(session, sel, root), !sel.contains('~') && has_management(root));
         if let Some(pd) = p_rev["drafts"].as_object_mut() {
             pd.insert(format!("@view.file:{sel}"), json!(""));
             pd.insert(format!("@view.sheet:{sel}"), json!(""));
@@ -2307,7 +2342,8 @@ fn commit_layout_core(
         if want != at || (force && !want.is_empty()) {
             let on = if sel.contains('~') { format!(",\"on\":{}", jstr(sel.split('~').next().unwrap_or(""))) } else { String::new() };
             let fc = if force { ",\"force\":true" } else { "" };
-            let p = format!("{{\"kind\":{},\"root\":{},\"path\":{},\"tree\":\"\"{on}{fc}}}", jstr(if want.is_empty() { "" } else { wkind }), jstr(root), jstr(&wpath));
+            let tree = if want.is_empty() { String::new() } else { watch_tree(wkind, root, "", &abs(&ft.source), sel.contains('~')) };
+            let p = format!("{{\"kind\":{},\"root\":{},\"path\":{},\"tree\":{}{on}{fc}}}", jstr(if want.is_empty() { "" } else { wkind }), jstr(root), jstr(&wpath), jstr(&tree));
             before.push(json!({"type": "send", "hub": hub, "text": format!("{{\"id\":{rid},\"m\":\"kicad.watch\",\"p\":{p}}}")}));
             rid += 1;
             drafts.insert("@view.at".into(), json!(want));
@@ -2420,7 +2456,8 @@ fn commit_layout_core(
     let at = s(d, "@view.at");
     if want != at {
         let on = if sel.contains('~') { format!(",\"on\":{}", jstr(sel.split('~').next().unwrap_or(""))) } else { String::new() };
-        let p = format!("{{\"kind\":{},\"root\":{},\"path\":{},\"tree\":\"\"{on}}}", jstr(if want.is_empty() { "" } else { wkind }), jstr(root), jstr(&wpath));
+        let tree = if want.is_empty() { String::new() } else { watch_tree(wkind, root, "", &abs(&ft.source), sel.contains('~')) };
+        let p = format!("{{\"kind\":{},\"root\":{},\"path\":{},\"tree\":{}{on}}}", jstr(if want.is_empty() { "" } else { wkind }), jstr(root), jstr(&wpath), jstr(&tree));
         before.push(json!({"type": "send", "hub": hub, "text": format!("{{\"id\":{rid},\"m\":\"kicad.watch\",\"p\":{p}}}")}));
         rid += 1;
         drafts.insert("@view.at".into(), json!(want));
@@ -4331,5 +4368,86 @@ mod tests {
         assert_eq!(toggled["off"], json!(1 << 14));
         // Existing phones sending kind="board" continue to work unchanged.
         assert!(layer_reply("board", present, 0, "", "", "").is_some());
+    }
+
+    #[test]
+    fn multiboard_schematic_and_split_watches_carry_selected_board_tree() {
+        let d = crate::plat::tmp::dir("mb-sheets-1882");
+        let root = d.to_string_lossy().into_owned();
+        std::fs::create_dir_all(d.join("main_b")).unwrap();
+        std::fs::create_dir_all(d.join("front")).unwrap();
+        std::fs::write(d.join(".backplane.json"), r#"{"project":"main_b/main_b.kicad_pro"}"#).unwrap();
+        std::fs::write(d.join("main_b/main_b.kicad_pro"), "{}").unwrap();
+        std::fs::write(d.join("main_b/main_b.kicad_pcb"), "(kicad_pcb)").unwrap();
+        std::fs::write(d.join("main_b/main_b.kicad_sch"), "(kicad_sch)").unwrap();
+        std::fs::write(d.join("front/front.kicad_pro"), "{}").unwrap();
+        std::fs::write(d.join("front/front.kicad_pcb"), "(kicad_pcb)").unwrap();
+        std::fs::write(d.join("front/front.kicad_sch"), "(kicad_sch (sheet (property \"Sheetname\" \"Power\") (property \"Sheetfile\" \"power.kicad_sch\")))").unwrap();
+        std::fs::write(d.join("front/power.kicad_sch"), "(kicad_sch)").unwrap();
+
+        let mut st = State::new();
+        st.apply_line(&json!({"$":"ProjectCreated","id":"p1","title":"P","root":root,"at":1}).to_string());
+        st.apply_line(&json!({"$":"ThreadCreated","id":"t1","project":"p1","title":"T","env":"local","branch":"","worktree":"","provider":"claude","model":"","at":2}).to_string());
+
+        let front_sch = format!("{root}/front/front.kicad_sch");
+        let front_power = format!("{root}/front/power.kicad_sch");
+        let mut s1 = json!({
+            "sel": "t1", "rid": 1, "drafts": {}, "panel": false,
+            "info": {"fab.board:t1": "main_b/main_b.kicad_pcb", "fab.boards:t1": "main_b/main_b.kicad_pcb\nfront/front.kicad_pcb"}
+        });
+
+        // 1. Open schematic on default board -> tree is ""
+        let o = view_action(&st, "h", &s1, "schematic").unwrap();
+        assert_eq!(sent(&o.before[0])["tree"].as_str(), Some(""));
+        crate::session::patch::merge(&mut s1, &o.patch);
+
+        // 2. Switch to non-default board while on schematic -> tree is front.kicad_sch
+        let o = board_action(&st, "h", &s1, "front/front.kicad_pcb").unwrap();
+        assert_eq!(sent(&o.before[0])["path"].as_str(), Some(front_sch.as_str()));
+        assert_eq!(sent(&o.before[0])["tree"].as_str(), Some(front_sch.as_str()));
+        crate::session::patch::merge(&mut s1, &o.patch);
+
+        // 3. Click a sub-sheet of the non-default board -> tree stays front.kicad_sch
+        let o = sheet_action(&st, "h", &s1, &front_power).unwrap();
+        assert_eq!(sent(&o.before[0])["path"].as_str(), Some(front_power.as_str()));
+        assert_eq!(sent(&o.before[0])["tree"].as_str(), Some(front_sch.as_str()));
+        crate::session::patch::merge(&mut s1, &o.patch);
+
+        // 4. Retry keeps both the sub-sheet and front.kicad_sch tree
+        let o = view_action_at(&st, "h", &s1, "retry", 10_000).unwrap();
+        assert_eq!(sent(&o.before[0])["path"].as_str(), Some(front_power.as_str()));
+        assert_eq!(sent(&o.before[0])["tree"].as_str(), Some(front_sch.as_str()));
+
+        // 5. Switch to Split while front is selected -> tree is front.kicad_sch
+        let o = view_action(&st, "h", &s1, "split").unwrap();
+        assert_eq!(sent(&o.before[0])["kind"].as_str(), Some("split"));
+        assert_eq!(sent(&o.before[0])["tree"].as_str(), Some(front_sch.as_str()));
+        crate::session::patch::merge(&mut s1, &o.patch);
+
+        // 6. Click sub-sheet in Split -> tree stays front.kicad_sch
+        let o = sheet_action(&st, "h", &s1, &front_power).unwrap();
+        assert_eq!(sent(&o.before[0])["path"].as_str(), Some(front_power.as_str()));
+        assert_eq!(sent(&o.before[0])["tree"].as_str(), Some(front_sch.as_str()));
+        crate::session::patch::merge(&mut s1, &o.patch);
+
+        // 7. Switch back to default board on Split -> tree is ""
+        let o = board_action(&st, "h", &s1, "main_b/main_b.kicad_pcb").unwrap();
+        assert_eq!(sent(&o.before[0])["tree"].as_str(), Some(""));
+        crate::session::patch::merge(&mut s1, &o.patch);
+
+        // 8. Close and reopen Schematic after picking front on Board -> tree is front.kicad_sch
+        let o = view_action(&st, "h", &s1, "board").unwrap(); crate::session::patch::merge(&mut s1, &o.patch);
+        let o = board_action(&st, "h", &s1, "front/front.kicad_pcb").unwrap(); crate::session::patch::merge(&mut s1, &o.patch);
+        let o = view_action(&st, "h", &s1, "schematic").unwrap();
+        assert_eq!(sent(&o.before[0])["path"].as_str(), Some(front_sch.as_str()));
+        assert_eq!(sent(&o.before[0])["tree"].as_str(), Some(front_sch.as_str()));
+        crate::session::patch::merge(&mut s1, &o.patch);
+
+        // 9. Opening a non-default board's schematic from Files tab sets tree to that board's root schematic
+        let o = view_action(&st, "h", &s1, "").unwrap(); crate::session::patch::merge(&mut s1, &o.patch);
+        let o = files_action(&st, "h", &s1, "fm-open", "front/power.kicad_sch").unwrap();
+        assert_eq!(sent(&o.before[0])["tree"].as_str(), Some(front_sch.as_str()));
+
+        let _ = std::fs::remove_dir_all(&d);
     }
 }
