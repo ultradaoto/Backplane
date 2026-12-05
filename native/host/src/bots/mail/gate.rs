@@ -11,10 +11,10 @@
 use super::{escalate::private_told_key, route::{jshow, Ctx, Step}};
 use serde_json::{json, Value};
 
-/// Gate.batch: seconds material tells are collected before they go out, and the least time between two collected messages
-pub const BATCH: u64 = 1800;
-/// Gate.gap: the least time between any two tells, a `needs_you` one included
-pub const GAP: u64 = 60;
+/// Gate.batch: seconds material tells are micro-coalesced before they push out, and the least time between two bursts
+pub const BATCH: u64 = 15;
+/// Gate.gap: burst guard in seconds between consecutive urgent `needs_you` pushes (first goes immediately)
+pub const GAP: u64 = 10;
 fn set(k: String, v: &str, at: u64) -> Value { json!({"$":"SettingSet","key":k,"value":v,"at":at}) }
 pub fn batch_key(bot: &str) -> String { format!("mail.private.tell.batch.{bot}") }
 pub fn due_key(bot: &str) -> String { format!("mail.private.tell.due.{bot}") }
@@ -300,15 +300,31 @@ impl<'a> Ctx<'a> {
         let t = |i: &Value| i["text"].as_str().unwrap_or("").trim().to_string();
         // the urgent ones first
         let mut xs = xs; xs.sort_by_key(|i| i["kind"] != "needs_you");
-        let text = match xs.as_slice() { [one] => t(one), _ => xs.iter().map(|i| format!("- {}", t(i).replace('\n', " "))).collect::<Vec<_>>().join("\n") };
+        let texts: Vec<String> = xs.iter().map(t).collect();
+        let text = format_tell_batch(&texts);
+        let push = crate::present::mailpush::from_batch(&xs, |th| self.th(th).title, self.now);
         let key = format!("tell-batch:{}", self.id("tb"));
-        let told = self.private_tell_as(bot, &lane, &text, &key);
+        let told = self.private_tell_as_with_push(bot, &lane, &text, &key, Some(push));
         Step { cs, outs: vec![] }.cat(told)
     }
     /// the owner with a tell batch whose time has come
     pub fn tell_due(&self) -> Vec<String> {
         let ub = self.w.uber_bot(); let due = num(self.setting(&due_key(&ub), ""));
         if ub.is_empty() || due == 0 || self.now < due { vec![] } else { vec![ub] }
+    }
+}
+
+/// Format one or more batched tells into a single chat message.
+/// Single-line batches stay compact (`- a\n- b`); any batch containing a multi-line tell
+/// separates items with a horizontal rule (`\n\n---\n\n`) so headings, sub-bullets and
+/// paragraphs keep their markdown structure instead of collapsing into a wall of text.
+pub(crate) fn format_tell_batch(texts: &[String]) -> String {
+    let items: Vec<String> = texts.iter().map(|s| s.replace("\r\n", "\n").trim().to_string()).filter(|s| !s.is_empty()).collect();
+    match items.as_slice() {
+        [] => String::new(),
+        [one] => one.clone(),
+        many if many.iter().any(|s| s.contains('\n')) => many.join("\n\n---\n\n"),
+        many => many.iter().map(|s| format!("- {s}")).collect::<Vec<_>>().join("\n"),
     }
 }
 
@@ -501,5 +517,22 @@ mod laws {
         assert!(quiet_report("The Follow lane's fix build is written, compiled for Windows, and queued with Carbon. No results yet."));
         assert!(!quiet_report("Landed 1a2b3c4 on main: KiCad opens inside the Board tab."));
         assert!(!quiet_report("Nothing landed, but the bp.13.x licence decision needs your answer."));
+    }
+    #[test] fn tell_batch_preserves_multiline_markdown_structure() {
+        // Single-line items stay compact bulleted list.
+        assert_eq!(
+            format_tell_batch(&["PR #101 landed on main.".into(), "PR #102 landed on main.".into()]),
+            "- PR #101 landed on main.\n- PR #102 landed on main."
+        );
+        // Multi-line tell (e.g. Morning Summary with headings & bullets) keeps its newlines and blocks.
+        let summary = "## Morning Summary\n- Overnight: all checks green\n- Next: review #103";
+        let other = "PR #101 landed on main.";
+        let out = format_tell_batch(&[other.into(), summary.into()]);
+        assert_eq!(out, format!("{other}\n\n---\n\n{summary}"));
+        assert!(out.contains("\n- Overnight: all checks green\n- Next: review #103"));
+        // Verify the hub's markdown renderer produces real blocks (p, hr, h4, ul) rather than a flattened paragraph.
+        let nodes = crate::md::render(&out);
+        let tags: Vec<&str> = nodes.iter().filter_map(|n| match n { crate::md::Node::El { tag, .. } => Some(*tag), _ => None }).collect();
+        assert_eq!(tags, vec!["p", "hr", "h4", "ul"]);
     }
 }

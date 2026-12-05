@@ -27,6 +27,90 @@ impl Row {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Page { pub ids: Vec<String>, pub below: u64, pub above: u64, pub rows: Vec<Row> }
 
+/// In-memory selection of entries for a page, computed under the `Model` lock in O(log N)
+/// and hydrated from `Store` / `RowCache` without holding the `Model` lock.
+#[derive(Debug, Clone)]
+pub struct PagePicks { pub picks: Vec<Ent>, pub below: u64, pub above: u64, pub ids: Vec<String> }
+
+#[derive(Deserialize)]
+struct RowEv<'a> {
+    #[serde(rename = "$", borrow)] t: Cow<'a, str>,
+    #[serde(borrow)] thread: Option<Cow<'a, str>>,
+    #[serde(borrow)] msg: Option<Cow<'a, str>>,
+    #[serde(borrow)] act: Option<Cow<'a, str>>,
+    #[serde(borrow)] id: Option<Cow<'a, str>>,
+    #[serde(borrow)] role: Option<Cow<'a, str>>,
+    #[serde(borrow)] tone: Option<Cow<'a, str>>,
+    #[serde(borrow)] kind: Option<Cow<'a, str>>,
+    #[serde(borrow)] text: Option<Cow<'a, str>>,
+    #[serde(borrow)] summary: Option<Cow<'a, str>>,
+    #[serde(default)] push: Option<Value>,
+    at: Option<u64>,
+}
+
+fn parse_row(ent: Ent, line: &str, cut: bool) -> Result<Row> {
+    if let Ok(e) = serde_json::from_str::<RowEv<'_>>(line) {
+        let s = |o: Option<Cow<'_, str>>| o.map(Cow::into_owned).unwrap_or_default();
+        let at = e.at.unwrap_or(0);
+        let (id, kind, role, akind, text) = match &*e.t {
+            "MessagePosted" => {
+                let p = e.push.filter(|v| v.is_object()).map(|v| format!("push{v}")).unwrap_or_default();
+                (s(e.msg), "msg", s(e.role), p, s(e.text))
+            }
+            "ActivityLogged" => (s(e.act), "act", s(e.tone), s(e.kind), s(e.summary)),
+            _ => (format!("remind:{}:{}", s(e.id), at), "act", "remind".into(), "reminder".into(), s(e.text)),
+        };
+        let text = if cut && kind == "act" && role != "handoff" { text.chars().take(513).collect() } else { text };
+        let (text, akind) = match (kind, voice_mark::split(&text)) { ("msg", (t, Some(m))) => (t, format!("voice{}", m.json())), (_, _) => (text, akind) };
+        let th = s(e.thread);
+        let src = { let f = link_from(&id); if !f.is_empty() && f != th { f.to_string() } else { String::new() } };
+        return Ok(Row { seq: ent.seq as u64, ord: ent.ord as u64, id, thread: th, src, kind, role, akind, text, at });
+    }
+    let v: Value = serde_json::from_str(line)?;
+    let s = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+    let at = v.get("at").and_then(Value::as_u64).unwrap_or(0);
+    let (id, kind, role, akind, text) = match v["$"].as_str().unwrap_or("") {
+        "MessagePosted" => {
+            let p = v.get("push").filter(|x| x.is_object()).map(|x| format!("push{x}")).unwrap_or_default();
+            (s("msg"), "msg", s("role"), p, s("text"))
+        }
+        "ActivityLogged" => (s("act"), "act", s("tone"), s("kind"), s("summary")),
+        _ => (format!("remind:{}:{}", s("id"), at), "act", "remind".into(), "reminder".into(), s("text")),
+    };
+    let text = if cut && kind == "act" && role != "handoff" /* a handoff's card is its text, whole */ { text.chars().take(513).collect() } else { text };
+    // a spoken message (voice/mark.rs): its words alone; what its wrapper said rides in `akind` ("voice{...}"), which a message has no other use for
+    let (text, akind) = match (kind, voice_mark::split(&text)) { ("msg", (t, Some(m))) => (t, format!("voice{}", m.json())), (_, _) => (text, akind) };
+    let th = s("thread");
+    let src = { let f = link_from(&id).to_string(); if !f.is_empty() && f != th { f } else { String::new() } };
+    Ok(Row { seq: ent.seq as u64, ord: ent.ord as u64, id, thread: th, src, kind, role, akind, text, at })
+}
+
+/// Hydrate a slice of `Ent`s into `Row`s using `Store`'s bounded row cache and batched `get_many` for misses.
+pub fn hydrate_rows(store: &Store, ents: &[Ent], cut: bool) -> Result<Vec<Row>> {
+    if ents.is_empty() { return Ok(Vec::new()) }
+    let mut out: Vec<Option<Row>> = vec![None; ents.len()];
+    let mut misses: Vec<(usize, Ent)> = Vec::new();
+    for (i, &e) in ents.iter().enumerate() {
+        if let Some(cached) = store.cached_row(e.seq, cut) {
+            let mut r = (*cached).clone();
+            r.ord = e.ord as u64;
+            out[i] = Some(r);
+        } else {
+            misses.push((i, e));
+        }
+    }
+    if !misses.is_empty() {
+        let lines_idx: Vec<usize> = misses.iter().map(|(_, e)| e.seq as usize - 1).collect();
+        let raw = store.get_many(&lines_idx)?;
+        for ((pos, e), line) in misses.into_iter().zip(raw) {
+            let row = parse_row(e, &line, cut)?;
+            store.cache_row(e.seq, cut, std::sync::Arc::new(row.clone()));
+            out[pos] = Some(row);
+        }
+    }
+    Ok(out.into_iter().map(Option::unwrap).collect())
+}
+
 #[derive(Deserialize)]
 struct Ev<'a> {
     #[serde(rename = "$", borrow)] t: Cow<'a, str>,
@@ -47,7 +131,9 @@ pub fn link_from(id: &str) -> &str {
 /// What the hub needs to know of a thread without reading its entries (agents: where to run; views: its state).
 #[derive(Default, Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct ThreadMeta { pub project: String, pub title: String, pub env: String, pub branch: String, pub worktree: String, pub provider: String, pub model: String,
-    pub session: String, pub last_user_msg: String, pub last_entry: String, pub turn: String, pub pending: u64, pub created: u64, pub activity: u64, pub archived: bool, pub deleted: bool }
+    pub session: String, pub last_user_msg: String, pub last_entry: String, pub turn: String, pub pending: u64, pub created: u64, pub activity: u64, pub archived: bool, pub deleted: bool,
+    /// the log line (1-based) of the thread's newest TurnChanged; 0 before its first turn. What `message.delete` reads to tell the messages of a running turn.
+    #[serde(default)] pub turn_seq: u32 }
 #[derive(Default, Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct ProjectMeta { pub title: String, pub root: String, pub removed: bool }
 
@@ -64,6 +150,41 @@ pub struct Model {
     /// setting key -> the 1-based log line of its latest value (an empty value removes the key). Bounded by the
     /// number of distinct keys, not by events; the value is read from the log on demand (Hub::setting).
     settings: std::collections::BTreeMap<String, u32>,
+    /// `MessageDeleted` lines not yet taken out of the indexes: (thread, message id, the delete's own log line). The index holds no ids, so the
+    /// message's lines are found in the log (`settle`, right after the lines are applied: every caller that applies lines has the store). Never saved:
+    /// a model with one waiting is not checkpointed.
+    dead: Vec<(String, String, u32)>,
+}
+
+/// Pre-serialized model snapshot built under the `Model` read lock and written to disk outside the lock.
+pub struct ModelSave {
+    pub lines: u32,
+    next_ord: u32,
+    all_len: usize,
+    meta: Vec<u8>,
+    bin: Vec<u8>,
+    own_counts: Vec<(String, usize)>,
+    sent_counts: Vec<(String, usize)>,
+}
+impl ModelSave {
+    /// Fingerprint, checksum (zero-copy streaming FNV) and atomically write `ckpt/model.bin`.
+    pub fn write(self, store: &Store) -> Result<bool> {
+        let sum = crate::ckpt::fnv_parts(&[&self.meta[..], &self.bin[..]]);
+        let header = serde_json::to_vec(&json!({
+            "v": crate::ckpt::VERSION,
+            "stamp": crate::ckpt::stamps::MODEL,
+            "lines": self.lines,
+            "fp": crate::ckpt::fingerprint(store, self.lines as usize),
+            "next_ord": self.next_ord,
+            "meta": self.meta.len(),
+            "all": self.all_len,
+            "own": self.own_counts.iter().map(|(k, n)| json!([k, n])).collect::<Vec<_>>(),
+            "sent": self.sent_counts.iter().map(|(k, n)| json!([k, n])).collect::<Vec<_>>(),
+            "sum": sum,
+        }))?;
+        crate::ckpt::write_atomic(&Model::path(store), &[&header, b"\n", &self.meta, &self.bin])?;
+        Ok(true)
+    }
 }
 
 fn before_seq(v: &[Ent], s: u64) -> usize { v.partition_point(|e| (e.seq as u64) < s) }
@@ -74,7 +195,7 @@ impl Model {
     pub fn open(store: &Store) -> Result<Model> {
         // a checkpoint is only ever a shortcut: one that cannot be read, however badly, is one that is not there
         let from = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Self::load(store))).unwrap_or_else(|_| { eprintln!("model: the checkpoint broke its reader: folding the log"); None });
-        if from.is_some() { crate::startup::mark(&format!("model checkpoint loaded ({} lines)", from.as_ref().map_or(0, |m| m.lines))); }
+        if let Some(m) = from.as_ref() { crate::ckpt::saved("model", m.lines as usize); crate::startup::mark(&format!("model checkpoint loaded ({} lines)", m.lines)); }
         let loaded = from.is_some();
         let m = Self::fold_from(from.unwrap_or_default(), store)?;
         if loaded && crate::ckpt::check_on() { let s = store.clone(); let a = m.digest(); std::thread::spawn(move || { if let Ok(b) = Self::build(&s) { crate::ckpt::check("model", a, b.digest()) } }); }
@@ -91,25 +212,28 @@ impl Model {
         let from = m.lines as usize;
         for a in (from..store.len()).step_by(4096) {
             for (i, l) in store.range(a, a + 4096)?.iter().enumerate() { store.fold(a + i, l, |l| m.apply_line((a + i + 1) as u32, l)); }
+            m.settle(store);
         }
         Ok(m)
     }
     fn path(store: &Store) -> std::path::PathBuf { crate::ckpt::dir(store.path()).join("model.bin") }
-    /// File: a JSON header line {v, lines, fp, next_ord, meta, all, own:[[thread, n]...], sent:[...]}, `meta` bytes of JSON (threads, projects, settings),
-    /// then `all` as u32 LE, then every own and sent entry as (seq, ord) u32 LE pairs, in the header's order.
-    pub fn save(&self, store: &Store) -> Result<bool> {
-        if self.lines as usize != store.len() { return Ok(false) } // a write is between the log and the model: the next round
+    /// Snapshot the model's bytes in memory so the lock can be dropped before fingerprinting, hashing and disk I/O (`ModelSave::write`).
+    pub fn prepare_save(&self, store_len: usize) -> Result<Option<ModelSave>> {
+        if self.lines as usize != store_len || !self.dead.is_empty() { return Ok(None) } // a write is between the log and the model: the next round
         let meta = serde_json::to_vec(&json!({"threads": self.threads, "projects": self.projects, "settings": self.settings}))?;
         let mut own: Vec<(&String, &Vec<Ent>)> = self.own.iter().collect(); own.sort_by(|a, b| a.0.cmp(b.0));
         let mut sent: Vec<(&String, &Vec<Ent>)> = self.sent.iter().collect(); sent.sort_by(|a, b| a.0.cmp(b.0));
-        let header = serde_json::to_vec(&json!({"v": crate::ckpt::VERSION, "stamp": crate::ckpt::stamps::MODEL, "lines": self.lines, "fp": crate::ckpt::fingerprint(store, self.lines as usize), "next_ord": self.next_ord,
-            "meta": meta.len(), "all": self.all.len(), "own": own.iter().map(|(k, v)| json!([k, v.len()])).collect::<Vec<_>>(), "sent": sent.iter().map(|(k, v)| json!([k, v.len()])).collect::<Vec<_>>()}))?;
         let mut bin = Vec::with_capacity(self.all.len() * 4 + (self.own.values().chain(self.sent.values()).map(Vec::len).sum::<usize>()) * 8);
         for s in &self.all { bin.extend(s.to_le_bytes()); }
         for (_, v) in own.iter().chain(sent.iter()) { for e in v.iter() { bin.extend(e.seq.to_le_bytes()); bin.extend(e.ord.to_le_bytes()); } }
-        let mut header: Value = serde_json::from_slice(&header)?; header["sum"] = json!(crate::ckpt::fnv(&[&meta[..], &bin[..]].concat())); let header = serde_json::to_vec(&header)?;
-        crate::ckpt::write_atomic(&Self::path(store), &[&header, b"\n", &meta, &bin])?;
-        Ok(true)
+        let own_counts = own.into_iter().map(|(k, v)| (k.clone(), v.len())).collect();
+        let sent_counts = sent.into_iter().map(|(k, v)| (k.clone(), v.len())).collect();
+        Ok(Some(ModelSave { lines: self.lines, next_ord: self.next_ord, all_len: self.all.len(), meta, bin, own_counts, sent_counts }))
+    }
+    /// File: a JSON header line {v, lines, fp, next_ord, meta, all, own:[[thread, n]...], sent:[...]}, `meta` bytes of JSON (threads, projects, settings),
+    /// then `all` as u32 LE, then every own and sent entry as (seq, ord) u32 LE pairs, in the header's order.
+    pub fn save(&self, store: &Store) -> Result<bool> {
+        match self.prepare_save(store.len())? { Some(snap) => snap.write(store), None => Ok(false) }
     }
     fn load(store: &Store) -> Option<Model> {
         let raw = std::fs::read(Self::path(store)).ok()?;
@@ -138,7 +262,7 @@ impl Model {
         let (own, sent) = (read(&h["own"])?, read(&h["sent"])?);
         if at != bin.len() { return None }
         Some(Model { next_ord: h["next_ord"].as_u64()? as u32, lines: lines as u32, all, own, sent,
-            threads: meta.threads, projects: meta.projects, settings: meta.settings })
+            threads: meta.threads, projects: meta.projects, settings: meta.settings, dead: vec![] })
     }
     pub fn apply_line(&mut self, seq: u32, line: &str) { self.lines = self.lines.max(seq); if let Ok(e) = serde_json::from_str::<Ev>(line) { self.apply(seq, &e) } }
 
@@ -155,7 +279,7 @@ impl Model {
                 provider: t(&e.provider), model: t(&e.model), turn: "idle".into(), created: e.at.unwrap_or(0), activity: e.at.unwrap_or(0), ..Default::default() }); return }
             "ThreadRenamed" => { if let Some(th) = self.threads.get_mut(&t(&e.id)) { th.title = t(&e.title) } return }
             "ThreadProjectSet" => { if let Some(th) = self.threads.get_mut(&t(&e.id)) { th.project = t(&e.project); th.env = "local".into(); th.branch.clear(); th.worktree.clear(); } return }
-            "TurnChanged" => { if let Some(th) = self.threads.get_mut(&t(&e.thread)) { th.turn = t(&e.state); th.activity = e.at.unwrap_or(th.activity) } return }
+            "TurnChanged" => { if let Some(th) = self.threads.get_mut(&t(&e.thread)) { th.turn = t(&e.state); th.activity = e.at.unwrap_or(th.activity); th.turn_seq = seq } return }
             "PendingChanged" => { if let Some(th) = self.threads.get_mut(&t(&e.thread)) { th.pending = e.count.unwrap_or(0) } return }
             "SessionSet" => { if let Some(th) = self.threads.get_mut(&t(&e.id)) { th.session = t(&e.session) } return }
             "WorktreeSet" => { if let Some(th) = self.threads.get_mut(&t(&e.id)) { th.branch = t(&e.branch); th.worktree = t(&e.worktree) } return }
@@ -163,6 +287,8 @@ impl Model {
             // an archive is read as a settle (state/mod.rs says why): the thread stays listed
             "ThreadArchived" => return,
             "ThreadDeleted" => { if let Some(th) = self.threads.get_mut(&t(&e.id)) { th.deleted = true } return }
+            // a message the person deleted (session/msgdel.rs): its entries leave the thread's pages at `settle`
+            "MessageDeleted" => { let (th, msg) = (t(&e.thread), t(&e.msg)); if !th.is_empty() && !msg.is_empty() { self.dead.push((th, msg, seq)) } return }
             _ => return,
         };
         if let Some(th) = self.threads.get_mut(&thread) {
@@ -177,27 +303,63 @@ impl Model {
         if !from.is_empty() && from != thread { self.sent.entry(from).or_default().push(ent); }
     }
 
-    /// The full row of an entry (text not cut).
-    pub fn row(&self, store: &Store, ent: Ent, thread: &str, cut: bool) -> Result<Row> {
-        let v: Value = serde_json::from_str(&store.get(ent.seq as usize - 1)?)?;
-        let s = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").to_string();
-        let at = v.get("at").and_then(Value::as_u64).unwrap_or(0);
-        let (id, kind, role, akind, text) = match v["$"].as_str().unwrap_or("") {
-            "MessagePosted" => (s("msg"), "msg", s("role"), String::new(), s("text")),
-            "ActivityLogged" => (s("act"), "act", s("tone"), s("kind"), s("summary")),
-            _ => (format!("remind:{}:{}", s("id"), at), "act", "remind".into(), "reminder".into(), s("text")),
-        };
-        let text = if cut && kind == "act" && role != "handoff" /* a handoff's card is its text, whole */ { text.chars().take(513).collect() } else { text };
-        // a spoken message (voice/mark.rs): its words alone; what its wrapper said rides in `akind` ("voice{...}"), which a message has no other use for
-        let (text, akind) = match (kind, voice_mark::split(&text)) { ("msg", (t, Some(m))) => (t, format!("voice{}", m.json())), (_, _) => (text, akind) };
-        let _ = thread; let th = s("thread");
-        let src = { let f = link_from(&id).to_string(); if !f.is_empty() && f != th { f } else { String::new() } };
-        Ok(Row { seq: ent.seq as u64, ord: ent.ord as u64, id, thread: th, src, kind, role, akind, text, at })
+    /// Takes every waiting `MessageDeleted` out of the indexes: the thread's `MessagePosted` lines of that id logged before the delete (a message
+    /// posted again under the same id afterwards is a new message and stays). Ordinals are never reused or renumbered, so the cursors and counts of
+    /// pages already handed out stay right; the lines stay in the log (events are never rewritten), only no page, tail or context holds them.
+    /// Call it after applying lines, with the store those lines are in.
+    pub fn settle(&mut self, store: &Store) {
+        if self.dead.is_empty() { return }
+        for (thread, msg, at) in std::mem::take(&mut self.dead) {
+            let needle = serde_json::to_string(&msg).unwrap_or_default();
+            let is = |seq: u32| -> bool {
+                let Ok(l) = store.get(seq as usize - 1) else { return false };
+                if !l.contains(&needle) { return false }
+                serde_json::from_str::<Ev>(&l).map_or(false, |v| &*v.t == "MessagePosted" && v.msg.as_deref() == Some(msg.as_str()))
+            };
+            let gone: Vec<u32> = self.own.get(&thread).map_or(vec![], |own| own.iter().take_while(|e| e.seq < at).filter(|e| is(e.seq)).map(|e| e.seq).collect());
+            if gone.is_empty() { continue }
+            if let Some(own) = self.own.get_mut(&thread) { own.retain(|e| !gone.contains(&e.seq)) }
+            let from = link_from(&msg);
+            if !from.is_empty() && from != thread { if let Some(sent) = self.sent.get_mut(from) { sent.retain(|e| !gone.contains(&e.seq)) } }
+            // the thread's newest entry and the person's newest message, when the deleted one was either
+            let (was_last, was_user) = self.threads.get(&thread).map_or((false, false), |th| (th.last_entry == msg, th.last_user_msg == msg));
+            if was_last || was_user {
+                let own = self.own.get(&thread).map(Vec::as_slice).unwrap_or(&[]);
+                let id_of = |seq: u32| -> String { store.get(seq as usize - 1).ok().and_then(|l| serde_json::from_str::<Ev>(&l).ok().map(|v| match &*v.t {
+                    "MessagePosted" => v.msg.as_deref().unwrap_or("").to_string(), "ActivityLogged" => v.act.as_deref().unwrap_or("").to_string(),
+                    _ => format!("remind:{}:{}", v.id.as_deref().unwrap_or(""), v.at.unwrap_or(0)) })).unwrap_or_default() };
+                let last = if was_last { Some(own.last().map_or(String::new(), |e| id_of(e.seq))) } else { None };
+                let user = if was_user { Some(own.iter().rev().find(|e| store.get(e.seq as usize - 1).ok().map_or(false, |l| serde_json::from_str::<Ev>(&l).map_or(false, |v| &*v.t == "MessagePosted" && v.role.as_deref() == Some("user")))).map_or(String::new(), |e| id_of(e.seq))) } else { None };
+                if let Some(th) = self.threads.get_mut(&thread) { if let Some(l) = last { th.last_entry = l } if let Some(u) = user { th.last_user_msg = u } }
+            }
+        }
+    }
+    /// The log lines (1-based, oldest first) and role of a thread's message by its id: what `message.delete` checks before it writes the delete.
+    pub fn message_lines(&self, store: &Store, thread: &str, msg: &str) -> Vec<(u32, String)> {
+        let needle = serde_json::to_string(msg).unwrap_or_default();
+        self.own.get(thread).map_or(vec![], |own| own.iter().filter_map(|e| {
+            let l = store.get(e.seq as usize - 1).ok()?; if !l.contains(&needle) { return None }
+            let v = serde_json::from_str::<Ev>(&l).ok()?;
+            (&*v.t == "MessagePosted" && v.msg.as_deref() == Some(msg)).then(|| (e.seq, v.role.as_deref().unwrap_or("").to_string()))
+        }).collect())
     }
 
-    /// ts.page / Ts.page: the thread's rows older than ordinal `before` (0: newest), `limit` capped at 32
-    /// plus the 17-row lookahead, with the counts below and above.
-    pub fn page(&self, store: &Store, thread: &str, before: u64, limit: usize) -> Result<Page> {
+    /// The full row of an entry (text not cut).
+    pub fn row(&self, store: &Store, ent: Ent, _thread: &str, cut: bool) -> Result<Row> {
+        if let Some(cached) = store.cached_row(ent.seq, cut) {
+            let mut r = (*cached).clone();
+            r.ord = ent.ord as u64;
+            return Ok(r);
+        }
+        let line = store.get(ent.seq as usize - 1)?;
+        let row = parse_row(ent, &line, cut)?;
+        store.cache_row(ent.seq, cut, std::sync::Arc::new(row.clone()));
+        Ok(row)
+    }
+
+    /// Pure in-memory selection for `page`: O(log N) binary search, no disk I/O.
+    /// Pair with `Model::hydrate_page(store, picks)` outside the `Model` lock.
+    pub fn page_picks(&self, thread: &str, before: u64, limit: usize) -> PagePicks {
         let cap = limit.min(32);
         let lim = cap + LOOKAHEAD;
         let bound = if before == 0 { TOP } else { before };
@@ -206,12 +368,23 @@ impl Model {
         let (a, b) = (before_seq(own, seq_at), before_seq(sent, seq_at));
         let mut picks: Vec<Ent> = own[a.saturating_sub(lim)..a].iter().chain(sent[b.saturating_sub(lim)..b].iter()).copied().collect();
         picks.sort_by(|x, y| y.seq.cmp(&x.seq)); picks.truncate(lim);
-        let rows = picks.iter().map(|e| self.row(store, *e, thread, true)).collect::<Result<Vec<_>>>()?;
-        let below = if rows.len() == lim { let l = rows.last().unwrap().seq; (before_seq(own, l) + before_seq(sent, l)) as u64 } else { 0 };
+        let below = if picks.len() == lim { let l = picks.last().unwrap().seq as u64; (before_seq(own, l) + before_seq(sent, l)) as u64 } else { 0 };
         let above = if before != 0 { ((own.len() - a) + (sent.len() - b)) as u64 } else { 0 };
-        let mut ords: Vec<u64> = rows.iter().map(|r| r.ord).collect(); ords.sort_unstable_by(|x, y| y.cmp(x)); ords.dedup();
+        let mut ords: Vec<u64> = picks.iter().map(|e| e.ord as u64).collect(); ords.sort_unstable_by(|x, y| y.cmp(x)); ords.dedup();
         let ids = ords.into_iter().filter(|n| before == 0 || *n < before).take(cap).map(|n| n.to_string()).collect();
-        Ok(Page { ids, below, above, rows })
+        PagePicks { picks, below, above, ids }
+    }
+
+    /// Hydrate `PagePicks` from `Store` / `RowCache` without holding the `Model` lock.
+    pub fn hydrate_page(store: &Store, p: PagePicks) -> Result<Page> {
+        let rows = hydrate_rows(store, &p.picks, true)?;
+        Ok(Page { ids: p.ids, below: p.below, above: p.above, rows })
+    }
+
+    /// ts.page / Ts.page: the thread's rows older than ordinal `before` (0: newest), `limit` capped at 32
+    /// plus the 17-row lookahead, with the counts below and above.
+    pub fn page(&self, store: &Store, thread: &str, before: u64, limit: usize) -> Result<Page> {
+        Self::hydrate_page(store, self.page_picks(thread, before, limit))
     }
     /// How many entries a thread (or a log such as `@sub:<thread>`) holds.
     pub fn count(&self, thread: &str) -> usize { self.own.get(thread).map_or(0, Vec::len) }
@@ -224,19 +397,64 @@ impl Model {
     /// A thread's (or a log's) newest `n` entries, newest first, their text whole.
     pub fn tail(&self, store: &Store, thread: &str, n: usize) -> Vec<Row> {
         let own = self.own.get(thread).map(Vec::as_slice).unwrap_or(&[]);
-        own.iter().rev().take(n).filter_map(|e| self.row(store, *e, thread, false).ok()).collect()
+        let ents: Vec<Ent> = own.iter().rev().take(n).copied().collect();
+        hydrate_rows(store, &ents, false).unwrap_or_default()
+    }
+    /// Snapshot the thread's `own` and `sent` tails (newest-first merged up to `max_ents`) for lock-free context hydration.
+    pub fn latest_context_ents(&self, thread: &str, max_ents: usize) -> Vec<Ent> {
+        let (own, sent) = (self.own.get(thread).map(Vec::as_slice).unwrap_or(&[]), self.sent.get(thread).map(Vec::as_slice).unwrap_or(&[]));
+        let (mut i, mut j) = (own.len(), sent.len());
+        let mut out = Vec::with_capacity(max_ents.min(own.len() + sent.len()));
+        while out.len() < max_ents && (i > 0 || j > 0) {
+            let take_own = match (i > 0, j > 0) {
+                (true, true) => own[i - 1].seq >= sent[j - 1].seq,
+                (true, false) => true,
+                (false, true) => false,
+                (false, false) => break,
+            };
+            if take_own { i -= 1; out.push(own[i]); } else { j -= 1; out.push(sent[j]); }
+        }
+        out
+    }
+    /// Hydrate `latest_context` from newest-first `ents` in small batches without scanning the whole thread.
+    pub fn hydrate_latest_context(store: &Store, ents: &[Ent]) -> Result<Vec<Row>> {
+        let (mut human, mut agent, mut out) = (false, false, Vec::new());
+        for chunk in ents.chunks(16) {
+            let rows = hydrate_rows(store, chunk, true)?;
+            for r in rows {
+                if human && agent { return Ok(out) }
+                if r.kind == "msg" && r.role == "user" { human = true }
+                else if r.kind == "msg" && r.role == "assistant" && !r.text.trim().is_empty() { agent = true }
+                out.push(r);
+            }
+            if human && agent { break }
+        }
+        Ok(out)
     }
     /// The thread's newest entries, newest first, up to the latest human prompt and the latest assistant text.
+    /// O(k) two-pointer reverse merge over `own` and `sent` instead of cloning and sorting all entries.
     pub fn latest_context(&self, store: &Store, thread: &str) -> Result<Vec<Row>> {
         let (own, sent) = (self.own.get(thread).map(Vec::as_slice).unwrap_or(&[]), self.sent.get(thread).map(Vec::as_slice).unwrap_or(&[]));
-        let mut all: Vec<Ent> = own.iter().chain(sent.iter()).copied().collect();
-        all.sort_by(|a, b| b.seq.cmp(&a.seq));
-        let (mut human, mut agent, mut out) = (false, false, vec![]);
-        for e in all {
-            if human && agent { break }
-            let r = self.row(store, e, thread, true)?;
-            if r.kind == "msg" && r.role == "user" { human = true } else if r.kind == "msg" && r.role == "assistant" && !r.text.trim().is_empty() { agent = true }
-            out.push(r);
+        let (mut i, mut j) = (own.len(), sent.len());
+        let (mut human, mut agent, mut out) = (false, false, Vec::new());
+        let mut batch: Vec<Ent> = Vec::with_capacity(16);
+        while !(human && agent) && (i > 0 || j > 0) {
+            batch.clear();
+            while batch.len() < 16 && (i > 0 || j > 0) {
+                let take_own = match (i > 0, j > 0) {
+                    (true, true) => own[i - 1].seq >= sent[j - 1].seq,
+                    (true, false) => true,
+                    (false, true) => false,
+                    (false, false) => break,
+                };
+                if take_own { i -= 1; batch.push(own[i]); } else { j -= 1; batch.push(sent[j]); }
+            }
+            for r in hydrate_rows(store, &batch, true)? {
+                if human && agent { return Ok(out) }
+                if r.kind == "msg" && r.role == "user" { human = true }
+                else if r.kind == "msg" && r.role == "assistant" && !r.text.trim().is_empty() { agent = true }
+                out.push(r);
+            }
         }
         Ok(out)
     }
@@ -268,6 +486,25 @@ mod tests {
     }
     #[test] fn link_from_matches() {
         assert_eq!(link_from("t:t3:c0"), "t3"); assert_eq!(link_from("t:t3"), ""); assert_eq!(link_from("m1"), ""); assert_eq!(link_from("tu1:2"), ""); assert_eq!(link_from("t:"), "");
+    }
+    #[test] fn latest_context_reverse_merge_stops_early_and_matches_lock_free_hydration() {
+        let p = crate::plat::tmp::file("model", "ctx.jsonl");
+        let mut log = String::new();
+        log.push_str("{\"$\":\"ThreadCreated\",\"id\":\"t1\",\"project\":\"p1\",\"title\":\"T\",\"at\":1}\n");
+        for i in 0..200 {
+            log.push_str(&format!("{{\"$\":\"MessagePosted\",\"thread\":\"t1\",\"msg\":\"u{i}\",\"role\":\"user\",\"text\":\"q{i}\",\"at\":{}}}\n", 10 + i * 3));
+            log.push_str(&format!("{{\"$\":\"ActivityLogged\",\"thread\":\"t1\",\"act\":\"a{i}\",\"tone\":\"tool\",\"kind\":\"Bash\",\"summary\":\"cmd {i}\",\"at\":{}}}\n", 11 + i * 3));
+            log.push_str(&format!("{{\"$\":\"MessagePosted\",\"thread\":\"t1\",\"msg\":\"r{i}\",\"role\":\"assistant\",\"text\":\"ans {i}\",\"at\":{}}}\n", 12 + i * 3));
+        }
+        std::fs::write(&p, log).unwrap();
+        let s = Store::open(&p).unwrap();
+        let m = Model::build(&s).unwrap();
+        let ctx = m.latest_context(&s, "t1").unwrap();
+        assert_eq!(ctx.len(), 3, "stops immediately after newest assistant + tool + user");
+        assert_eq!((ctx[0].id.as_str(), ctx[2].id.as_str()), ("r199", "u199"));
+        let ents = m.latest_context_ents("t1", 128);
+        let ctx2 = Model::hydrate_latest_context(&s, &ents).unwrap();
+        assert_eq!(ctx, ctx2);
     }
     // same log, same entries: every row of the JS hub's store.db (seq, ord, id, thread, src, kind, role, akind, text, at)
     #[test] fn history_entries_match_the_store_db() {

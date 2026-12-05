@@ -19,6 +19,9 @@ export interface HomeInfo {
   queuedCount: number;
   canMoveHere: boolean;
   moving?: HomeMoving;
+  /** The Machines page's checklist and list, read-only, when the hub sends them (settings-model.ts machinesView). */
+  steps?: Array<{ label: string; note?: string; step?: string; tone?: string; intro?: boolean }>;
+  machines?: Array<{ name: string; kind?: string; note?: string; tone?: string }>;
 }
 
 export interface HelloFrame {
@@ -35,6 +38,7 @@ export interface HelloFrame {
   commands?: Array<{ word: string; label: string; desc: string }>;
   theme?: string;
   locale?: string;
+  notifySound?: boolean;
   favoriteModels?: string[];
   notice?: unknown;
   noProvider?: NoProviderNotice | null;
@@ -227,7 +231,7 @@ export class HubClient {
           if (raw.length > 0 && raw[0] === 0x7b) {
             handleJson(this.textDecoder.decode(raw));
           } else {
-            const copy = raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength);
+            const copy = new Uint8Array(raw).buffer;
             for (const fn of this.binaryListeners) fn(copy);
           }
           return;

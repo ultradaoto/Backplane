@@ -13,9 +13,11 @@ class DataActivity : ComponentActivity() {
         AppSettings.init(this)
         // the system's language (a change of it makes the activity anew): Automatic follows it (Tr.kt)
         Tr.system = resources.configuration.locales[0].language
+        EnterpriseAuth.init(this)
         DataClient.init(this)
         DataClient.channels()
         intent?.data?.let { route(it) }
+        handleShare(intent)
         // alerts are not asked for at start: AlertsBanner says why first, and its Allow alerts shows the system's question (Android 13+); after its Not now, a week later
         DataClient.alertsAsk = android.os.Build.VERSION.SDK_INT >= 33 && checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED && alertsDue(System.currentTimeMillis(), AppSettings.alertsLaterAt())
         // a check without hands (debug builds): --es thread <id> --es vtab 3D opens that thread's viewer on that tab
@@ -35,11 +37,42 @@ class DataActivity : ComponentActivity() {
         intent.getStringExtra("thread")?.takeIf(String::isNotEmpty)?.let { DataClient.openFromIntent = it; DataClient.pendingAsk = intent.getStringExtra("ask") ?: "" }
         linked(intent)
         intent.data?.let { route(it) }
+        handleShare(intent)
+    }
+    @Suppress("DEPRECATION")
+    private fun handleShare(i: android.content.Intent?) {
+        val action = i?.action ?: return
+        val uris: List<android.net.Uri> = when (action) {
+            android.content.Intent.ACTION_SEND -> listOfNotNull(i.getParcelableExtra(android.content.Intent.EXTRA_STREAM))
+            android.content.Intent.ACTION_SEND_MULTIPLE -> i.getParcelableArrayListExtra<android.net.Uri>(android.content.Intent.EXTRA_STREAM).orEmpty()
+            else -> return
+        }
+        if (uris.isEmpty()) return
+        val appCtx = applicationContext
+        val intentType = i.type
+        Thread {
+            val imgs = mutableListOf<ByteArray>()
+            val vids = mutableListOf<android.net.Uri>()
+            for (u in uris) {
+                val isVid = VideoMedia.isVideoUri(appCtx, u) || VideoMedia.isVideoMime(intentType)
+                if (isVid) {
+                    VideoMedia.stageSharedVideo(appCtx, u)?.let { vids.add(it) }
+                } else {
+                    DataClient.prepared(appCtx, u)?.let { imgs.add(it) }
+                }
+            }
+            if (imgs.isEmpty() && vids.isEmpty()) return@Thread
+            runOnUiThread {
+                DataClient.incomingImages.addAll(imgs)
+                DataClient.incomingVideos.addAll(vids)
+            }
+        }.start()
     }
     // an alert's link: "account:<id>" opens that account's sign-in (an expired sign-in's alert) instead of the thread
     private fun linked(i: android.content.Intent?) { i?.getStringExtra("hub")?.takeIf(String::isNotEmpty)?.let { DataClient.openHub(it) }; i?.getStringExtra("link")?.takeIf { it.startsWith("account:") }?.let { DataClient.openAccount = it.removePrefix("account:"); DataClient.openFromIntent = null } }
-    // backplane://thread/<id> opens that thread, backplane://account/<id> that account's sign-in; any other link of this app's scheme asks before it pairs
+    // backplane://enterprise/callback finishes Enterprise sign-in; backplane://thread/<id> opens that thread, backplane://account/<id> that account's sign-in; any other link of this app's scheme asks before it pairs
     private fun route(u: android.net.Uri) {
+        if (EnterpriseLogic.isCallbackUri(u.toString())) { EnterpriseAuth.handleCallback(u.toString()); return }
         if (u.scheme != BuildConfig.URL_SCHEME || u.host == "google") return
         // debug builds only: bpgpui://unpair forgets the hub in this process (a test's fresh start without pm clear or force-stop: on the emulator,
         // every app process that draws and then dies leaves its rendering memory behind on the host; scripts/android-emu.sh fresh)

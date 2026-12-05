@@ -185,11 +185,21 @@ function buildCss(): string {
   if (existsSync(usageCss)) {
     parts.push(readFileSync(usageCss, "utf8"));
   }
+  const lifecycleCss = join(SRC_DIR, "sidebar-lifecycle.css");
+  if (existsSync(lifecycleCss)) {
+    parts.push(readFileSync(lifecycleCss, "utf8"));
+  }
   const respCss = join(SRC_DIR, "viewers/responsive.css");
   if (existsSync(respCss)) {
     parts.push(readFileSync(respCss, "utf8"));
   }
-  return parts.join("\n\n") + "\n";
+  return parts
+    .join("\n")
+    .replace(/\/\*[\s\S]*?\*\//g, "")
+    .replace(/\s*\n\s*/g, "")
+    .replace(/\s*([{};,])\s*/g, "$1")
+    .replace(/:\s+/g, ":")
+    .replace(/;}/g, "}") + "\n";
 }
 
 async function buildInto(outDir: string): Promise<void> {
@@ -310,6 +320,8 @@ async function buildInto(outDir: string): Promise<void> {
     const src = join(ROOT, "assets/web", icon);
     if (existsSync(src)) writeFileSync(join(assetsDir, icon), readFileSync(src));
   }
+  const notifyMp3 = join(ROOT, "assets/sounds/notify.mp3");
+  if (existsSync(notifyMp3)) writeFileSync(join(assetsDir, "notify.mp3"), readFileSync(notifyMp3));
 
   // Compute deterministic manifest of outputs and inputs
   const inputs: Record<string, string> = {};
@@ -320,6 +332,7 @@ async function buildInto(outDir: string): Promise<void> {
     ...PROVIDER_MARK_NAMES.map((n) => join(PROVIDERS_DIR, `${n}.svg`)),
     join(ROOT, "assets/web/favicon.svg"),
     join(ROOT, "assets/web/favicon-light.svg"),
+    join(ROOT, "assets/sounds/notify.mp3"),
   ]) {
     if (existsSync(f)) inputs[relative(ROOT, f).replace(/\\/g, "/")] = sha256(readFileSync(f));
   }
