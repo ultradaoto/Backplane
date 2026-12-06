@@ -24,7 +24,7 @@ pub const GROUPS: &[(&str, &[&str])] = &[("General", &["appearance", "notificati
 /// were regrouped by topic. A page not listed has none.
 const AKA: &[(&str, &[&str])] = &[("notifications", &["Time zone", "Webhook", "Quiet hours", "Do not disturb", "DND", "Sleep", "Mute", "Alerts"]),
     ("threads", &["Threads", "Projects and git", "Git", "Worktrees", "Attachments", "Budget", "Spend limit", "Cost cap", "Quota", "Usage reserve"]),
-    ("agents", &["Writing", "Model", "Provider", "Failover", "Thinking", "Titles and commit messages"]),
+    ("agents", &["Writing", "Model", "Provider", "Failover", "Thinking", "Titles and commit messages", "Mission mode", "Missions"]),
     ("usage", &["Usage", "Budget", "Spend", "Cost", "Tokens", "Credits", "OpenRouter", "Bot monitor", "Billing", "Top up", "Missions", "Mission spend"]),
     ("keys", &["API keys", "API key", "Token", "Secret", "Secrets", "Credentials", "Environment variable"]),
     ("skills", &["Custom skills", "SKILL.md", "Bundled skills", "Workflows"]),
@@ -375,6 +375,7 @@ fn agents(st: &State, info: &Value) -> Vec<Value> {
     ].into_iter().chain(updates).chain([
         row("Bots: infinite context (beta)", "Each bot turn starts fresh with the whole conversation as a tree of summaries the bot can zoom into, written by a cheaper model in the background. A long history takes hours of model calls to summarize.", chips(&["on", "off"], onoff(set(st, "recall.bots", "off") == "on"), "recall.bots")),
         row("Show thinking", "Ask agents for their thinking and show it in the thread, folded (Claude, Codex and Pi; a Claude session restarts to take it)", chips(&["on", "off"], set(st, "agent.thinking", "off"), "agent.thinking")),
+        row("Mission mode", "Multi-agent mission orchestration (contracts, milestones, worker threads, validators). Off: normal single-agent threads by default — type /mission in any thread to opt in.", chips(&["on", "off"], onoff(set(st, "missions.enabled", "off") == "on"), "missions.enabled")),
     ]).collect()
 }
 /// Settings > Agents: a row for each installed agent CLI older than Backplane supports (settings/agent_versions.rs), with its Update button (the CLI's own updater,
@@ -2795,6 +2796,16 @@ mod tests {
         let r = page_rows(&st(&[("agent.provider", "codex"), ("agent.model", "opus")]), "agents", json!({}));
         assert!(r[3]["note"].as_str().unwrap().starts_with("default:"), "mismatched agent.model sanitized on display: {}", r[3]);
         assert!(!r[3]["buttons"].as_array().unwrap().iter().any(|b| b["label"] == "opus"), "no bogus opus chip under codex");
+    }
+    #[test] fn mission_mode_setting_defaults_off_in_agents() {
+        let r = page_rows(&st(&[]), "agents", json!({}));
+        let row = r.iter().find(|x| x["label"] == "Mission mode").expect("Mission mode row exists");
+        let on: Vec<&str> = row["buttons"].as_array().unwrap().iter().filter(|b| b["on"] == true).map(|b| b["value"].as_str().unwrap()).collect();
+        assert_eq!(on, ["missions.enabled=off"], "defaults off so normal single-agent threads stay clean");
+        let r2 = page_rows(&st(&[("missions.enabled", "on")]), "agents", json!({}));
+        let row2 = r2.iter().find(|x| x["label"] == "Mission mode").expect("Mission mode row exists");
+        let on2: Vec<&str> = row2["buttons"].as_array().unwrap().iter().filter(|b| b["on"] == true).map(|b| b["value"].as_str().unwrap()).collect();
+        assert_eq!(on2, ["missions.enabled=on"]);
     }
 
     #[test] fn the_boat_hub_rows_show_its_cost_and_warn_before_the_plan_runs_out() {

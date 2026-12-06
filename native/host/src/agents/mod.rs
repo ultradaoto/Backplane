@@ -182,8 +182,10 @@ impl Agents {
     async fn prompt_context(&self, th: &str, cwd: &str, provider: &str, model: &str, isolated: bool) -> context::Prompt {
         let bot_prompt = match self.mailroom() { Some(m) => m.prompt(th).await, None => String::new() };
         let goal = self.hub.setting(&format!("goal.{th}")).await.unwrap_or_default();
+        let mmode = self.hub.setting(&crate::missions::mode_key(th)).await.unwrap_or_default();
         let scratch = guardrails::scratch_prompt(cwd);
         let base = crate::agents::prompt_text::with_goal(&format!("{}{bot_prompt}{scratch}", self.prompt_base(th, cwd).await), &goal);
+        let base = crate::agents::prompt_text::with_mission_mode(&base, &mmode);
         let (project, bot_id) = {
             let w = self.world().await;
             (
@@ -573,7 +575,7 @@ impl Agents {
 
 struct Rpc(Arc<Agents>);
 impl RpcHandler for Rpc {
-    fn methods(&self) -> &'static [&'static str] { &["turn.start", "turn.interrupt", "ask.answer", "thread.retitle", "thread.btw", "thread.halt", "thread.budget", "thread.quota", "thread.restore", "thread.review", "lock.release", "lock.cancel", "work.cancel", "task.stop", "mission.control", "mission.spend", "text.write", "thread.hand", "thread.deliver", "thread.context", "thread.context.mcp", "finetune.export", "finetune.status"] }
+    fn methods(&self) -> &'static [&'static str] { &["turn.start", "turn.interrupt", "ask.answer", "thread.retitle", "thread.btw", "thread.halt", "thread.budget", "thread.quota", "thread.restore", "thread.review", "lock.release", "lock.cancel", "work.cancel", "task.stop", "mission.control", "mission.spend", "thread.mission", "text.write", "thread.hand", "thread.deliver", "thread.context", "thread.context.mcp", "finetune.export", "finetune.status"] }
     fn call<'a>(&'a self, hub: &'a Arc<Hub>, who: &'a Caller, id: &'a Value, method: &'a str, p: &'a Value) -> Fut<'a, Vec<Value>> {
         Box::pin(async move {
             // the hub's own requests (`/give`, from commands/give.rs): a connection (client 1 and up) could say anything there, so it is never heard
@@ -719,6 +721,11 @@ impl RpcHandler for Rpc {
             if method == "mission.control" { // the thread's panel: the person's own controls of the mission this thread leads (agents/mission.rs `mission_person`). No agent's tool reaches it
                 let g = |k: &str| p.get(k).and_then(Value::as_str).unwrap_or("").to_string();
                 return vec![match self.0.mission_person(th, &g("action"), &g("value")).await { Ok(()) => ok(id), Err(e) => err(id, &e) }]
+            }
+            if method == "thread.mission" { // per-thread `/mission` opt-in toggle (agents/mission.rs `mission_mode_set`)
+                let on = p.get("on").and_then(Value::as_bool).unwrap_or(true);
+                let text = p.get("text").and_then(Value::as_str).unwrap_or("");
+                return vec![match self.0.mission_mode_set(th, on, text).await { Ok(()) => ok(id), Err(e) => err(id, &e) }]
             }
             if matches!(method, "lock.release" | "lock.cancel" | "work.cancel") { // the thread's panel: what the agent's own tool would do, for the person
                 let (ok_, b) = match method { "lock.release" => self.0.tool_lock_release(th, p).await, "lock.cancel" => self.0.tool_lock_cancel(th, p).await, _ => self.0.tool_work_cancel(th, p).await };
@@ -1380,7 +1387,11 @@ impl Actor {
         let resumed_session = session.clone();
         let orig_text = text.to_string();
         let text = if fresh { let v = self.ag.recall_view(&th).await; if v.is_empty() { text.to_string() } else { format!("{v}\n\n{text}") } } else { text.to_string() };
-        let text = if !session.is_empty() { let g = self.ag.hub.setting(&format!("goal.{th}")).await.unwrap_or_default(); crate::agents::prompt_text::goal_prefix(&g, &text) } else { text };
+        let text = if !session.is_empty() {
+            let g = self.ag.hub.setting(&format!("goal.{th}")).await.unwrap_or_default();
+            let mm = self.ag.hub.setting(&crate::missions::mode_key(&th)).await.unwrap_or_default();
+            crate::agents::prompt_text::mission_mode_prefix(&mm, &crate::agents::prompt_text::goal_prefix(&g, &text))
+        } else { text };
         let url = self.ag.mcp.get().map(|m| m.url(&th, &gen)).unwrap_or_default();
         let (host, cwd2, text2, prov2, model2) = (self.ag.host.clone(), cwd.to_string(), text.to_string(), t.provider.clone(), model.clone());
         let (project2, bot2) = { let w = self.ag.world().await; (t.project.clone(), w.bot(&th).to_string()) };
@@ -1546,8 +1557,10 @@ impl Actor {
         let model = crate::settings::models::sanitize_model_now("claude", &t.model);
         let want = self.ag.world().await.setting(&format!("speed.{th}")).to_string(); let tier = speed::effective(&speed::info_now(), "claude", &model, &want);
         let goal_key = self.ag.hub.setting(&format!("goal.{th}")).await.unwrap_or_default();
-        let key = format!("{}|speed:{tier}|mcp:{}|skills:{}{}|goal:{}|cli:{}", rules::agent_key(&model, &t.runtime, &t.interaction, self.cx.think), crate::mcpx::svc::fingerprint(&th, "claude", &cwd).await, crate::skillx::svc::fingerprint(&th, "claude").await, if self.ag.in_review(&th).await { "|review" } else { "" }, // a review runs with deny rules for design files (snapguard.rs): a change of mode starts Claude again
+        let mission_key = format!("{}|{}", self.ag.hub.setting(&crate::missions::mode_key(&th)).await.unwrap_or_default(), self.ag.hub.setting(crate::missions::MODE_SETTING).await.unwrap_or_default());
+        let key = format!("{}|speed:{tier}|mcp:{}|skills:{}{}|goal:{}|mission:{}|cli:{}", rules::agent_key(&model, &t.runtime, &t.interaction, self.cx.think), crate::mcpx::svc::fingerprint(&th, "claude", &cwd).await, crate::skillx::svc::fingerprint(&th, "claude").await, if self.ag.in_review(&th).await { "|review" } else { "" }, // a review runs with deny rules for design files (snapguard.rs): a change of mode starts Claude again
             crate::files::kicad::watch::fnv(&goal_key),
+            crate::files::kicad::watch::fnv(&mission_key),
             if self.person { self.person_prog("claude").map(|p| proc::path_stamp(&p)).unwrap_or_default() } else { self.ag.cli.cli_stamp("claude") }); // a CLI updated while the hub runs starts again at its next turn
         self.tier_set(&th, tier, now).await; self.cx.tier_want = tier.to_string(); self.cx.tier = tier.to_string();
         // a live process with a command still open (a turn in flight) is never replaced for a changed model/mode key: the message goes on its input (the CLI queues it) and the new key applies from the next process

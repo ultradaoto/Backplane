@@ -1320,6 +1320,7 @@ def main() -> int:
         ws.rpc("thread.modes", {"thread": tid, "runtime": "full-access"})
         ws.rpc("thread.pin", {"thread": tid, "pinned": True})
         r_goal = ws.rpc("thread.goal", {"thread": tid, "text": target_goal})
+        ws.rpc("thread.mission", {"thread": tid, "on": True})
         r_turn = ws.rpc(
             "turn.start",
             {

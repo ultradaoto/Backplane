@@ -46,6 +46,27 @@ pub fn goal_prefix(goal: &str, text: &str) -> String {
     if block.is_empty() || text.contains("<backplane_goal>") { return text.to_string() }
     format!("{block}\n\n{text}")
 }
+/// The prompt's opt-in Mission Mode block (`/mission`, kept in `mission.mode.<thread>`). Empty when off so normal single-agent threads carry zero mission prompt overhead.
+pub fn mission_mode_block(mode: &str) -> String {
+    let mode = mode.trim();
+    if mode.is_empty() { return String::new() }
+    let head = "The person turned on Mission Mode for this thread with /mission. You may scope and run a multi-agent mission using mission_create, mission_contract, and mission_plan (the person approves the plan once before any worker starts). If they only ask a quick question, answer normally.";
+    if mode == "1" {
+        format!("<backplane_mission_mode>{head}</backplane_mission_mode>")
+    } else {
+        format!("<backplane_mission_mode>{head}\nMission brief: {mode}</backplane_mission_mode>")
+    }
+}
+pub fn with_mission_mode(prompt: &str, mode: &str) -> String {
+    let block = mission_mode_block(mode);
+    if block.is_empty() { return prompt.to_string() }
+    format!("{prompt}\n{block}\n")
+}
+pub fn mission_mode_prefix(mode: &str, text: &str) -> String {
+    let block = mission_mode_block(mode);
+    if block.is_empty() || text.contains("<backplane_mission_mode>") { return text.to_string() }
+    format!("{block}\n\n{text}")
+}
 pub const ORDER_PROMPT_REVIEW: &[&str] = &["<backplane_manufacturing_review>For manufacturing or order-readiness reviews, read and follow the bundled `manufacturing-review` skill.</backplane_manufacturing_review>"];
 pub const ORDER_PROMPT_ON: &[&str] = &["Ordering happens only through Backplane: once a part's fab file is ready, the person presses Buy it in the thread's header. It opens a buy thread that checks the design, gets the exact quote from Backplane's order server and takes payment. When the person asks to order, buy or price the project, tell them that. Never order yourself unless the person specifically asks for it in their message: on your own, never open, upload to or fill in a manufacturer's website (the Browser tab included) and never start a thread to order with (thread_launch). When they do ask (say, to work the fab's site in their own browser), do it. Never ask for their payment details: they enter those themselves."];
 pub const ORDER_PROMPT_OFF: &[&str] = &["Ordering from Backplane is off. If the person asks to order, buy or price the project, say they can turn it on in Settings → Ordering (a Buy it button then appears once the design is ready), or take the design files to any manufacturer themselves."];
@@ -55,7 +76,7 @@ pub const SEC_PROMPT: &[&str] = &["<secrets>Backplane keeps secrets (API keys, a
 pub const KEYS_PROMPT_K: &[&str] = &["", "<api_keys>The user keeps API keys for you in `", "` (`NAME='value'` lines): ", ". ", "Use a key without ever seeing it: load the file in the same shell command that needs it, e.g. `set -a; . ", "; set +a; curl -H \"Authorization: Bearer $", "NAME", "\" ...`, or in a script read it from the environment that command gives it (`os.environ[\"NAME\"]`). ", "Never print, echo, cat, grep or log the file or a key's value, never write a value into a file, a commit, a message or a tool's arguments, and never pass it on the command line where it would show. If a command's output could show a key, cut it off or redact it before it reaches you. ", "To see which names exist now (the user may add some while you work): `sed -n 's/=.*//p' ", "`. When a task needs a key that is not there, ask the user to add it in Backplane's Settings, API keys, and say which name to give it.</api_keys>"];
 
 #[cfg(test)] mod goal_tests {
-    use super::{goal_prefix, with_goal};
+    use super::{goal_prefix, mission_mode_prefix, with_goal, with_mission_mode};
     #[test] fn the_standing_goal_rides_on_the_prompt_and_an_empty_one_changes_nothing() {
         let p = "BASE";
         assert_eq!(with_goal(p, ""), p); assert_eq!(with_goal(p, "  "), p);
@@ -65,5 +86,18 @@ pub const KEYS_PROMPT_K: &[&str] = &["", "<api_keys>The user keeps API keys for 
         let r = goal_prefix("build the antenna", "continue");
         assert!(r.starts_with("<backplane_goal>") && r.ends_with("\n\ncontinue"), "{r}");
         assert_eq!(goal_prefix("build the antenna", &r), r, "does not duplicate when already prefixed");
+    }
+    #[test] fn mission_mode_block_rides_on_prompt_only_when_opted_in() {
+        let p = "BASE";
+        assert_eq!(with_mission_mode(p, ""), p);
+        assert_eq!(with_mission_mode(p, "   "), p);
+        let on = with_mission_mode(p, "1");
+        assert!(on.starts_with("BASE\n<backplane_mission_mode>") && on.contains("/mission") && !on.contains("Mission brief:") && on.ends_with("</backplane_mission_mode>\n"), "{on}");
+        let with_brief = with_mission_mode(p, "Build a 4-layer sensor board");
+        assert!(with_brief.contains("Mission brief: Build a 4-layer sensor board"), "{with_brief}");
+        assert_eq!(mission_mode_prefix("", "hi"), "hi");
+        let r = mission_mode_prefix("1", "hi");
+        assert!(r.starts_with("<backplane_mission_mode>") && r.ends_with("\n\nhi"), "{r}");
+        assert_eq!(mission_mode_prefix("1", &r), r, "does not duplicate when already prefixed");
     }
 }
