@@ -173,7 +173,13 @@ fn chain_polylines(chains_in: &[Vec<Pt>], tol_mm: f64) -> (Vec<Vec<Pt>>, Vec<Vec
     (closed, open)
 }
 
+/// Endpoint join tolerance in microns when the caller names none: the tool's default, and what Backplane's own check of a saved board uses.
+pub const SNAP_UM: f64 = 10.0;
+
 /// Analyze a `.kicad_pcb`'s `Edge.Cuts` bytes and return a structured geometry report.
+/// `unread_edge_items` counts what is drawn on `Edge.Cuts` that this analysis does not read: a Bezier curve (`gr_curve`) and any
+/// shape inside a footprint. KiCad takes those as part of the board edge, so when the count is not zero the faces and gaps here are
+/// not the whole outline, and a reader must not take them for it.
 pub fn analyze(bytes: &[u8], snap_um: f64) -> Result<Value, String> {
     let snap_um = snap_um.clamp(0.5, 500.0);
     let Some(top_forms) = forms(bytes) else { return Err("board file is incomplete or has unbalanced parentheses".into()) };
@@ -182,10 +188,15 @@ pub fn analyze(bytes: &[u8], snap_um: f64) -> Result<Value, String> {
     let mut raw_chains: Vec<Vec<Pt>> = Vec::new();
     let mut arcs: Vec<ArcInfo> = Vec::new();
     let mut item_count = 0usize;
+    let mut unread = 0usize;
 
     for f in top_forms {
         let sx = parse(f);
         let name = sx.name();
+        if name == "gr_curve" && sx.attr("layer") == "Edge.Cuts" { unread += 1; }
+        if matches!(name, "footprint" | "module") {
+            unread += sx.args().iter().filter(|c| c.name().starts_with("fp_") && c.name() != "fp_text" && c.attr("layer") == "Edge.Cuts").count();
+        }
         if !matches!(name, "gr_line" | "gr_arc" | "gr_rect" | "gr_circle" | "gr_poly") { continue }
         if sx.attr("layer") != "Edge.Cuts" { continue }
         item_count += 1;
@@ -342,6 +353,7 @@ pub fn analyze(bytes: &[u8], snap_um: f64) -> Result<Value, String> {
 
     Ok(json!({
         "edge_cuts_items": item_count,
+        "unread_edge_items": unread,
         "snap_um_used": snap_used_um,
         "face_count": faces.len(),
         "faces": faces,
@@ -378,7 +390,7 @@ pub fn call(cwd: &str, a: &Value) -> (bool, Value) {
         Ok(b) => b,
         Err(e) => return (false, json!({"error": format!("could not read {}: {e}", full.display())})),
     };
-    let snap = a.get("snap_um").and_then(Value::as_f64).unwrap_or(10.0);
+    let snap = a.get("snap_um").and_then(Value::as_f64).unwrap_or(SNAP_UM);
     match analyze(&bytes, snap) {
         Ok(mut v) => { v["board"] = json!(full.to_string_lossy()); (true, v) }
         Err(e) => (false, json!({"error": e})),
@@ -419,6 +431,43 @@ mod tests {
         assert_eq!(r["open_gaps"].as_array().unwrap().len(), 0);
         assert_eq!(r["micron_seams"].as_array().unwrap().len(), 1);
         assert!((r["micron_seams"][0]["distance_um"].as_f64().unwrap() - 2.5).abs() < 0.1);
+    }
+
+    #[test]
+    fn a_curve_or_a_footprint_shape_on_edge_cuts_is_counted_as_unread() {
+        let plain = r#"(kicad_pcb (version 20260206)
+            (gr_rect (start 0 0) (end 40 30) (layer "Edge.Cuts"))
+            (gr_curve (pts (xy 0 0) (xy 1 1) (xy 2 1) (xy 3 0)) (layer "F.SilkS"))
+            (footprint "lib:part" (layer "F.Cu") (at 5 5)
+                (fp_text reference "J1" (at 0 0) (layer "Edge.Cuts"))
+                (fp_line (start 0 0) (end 1 0) (layer "F.SilkS"))
+                (pad "1" thru_hole circle (at 0 0) (size 1 1) (drill 0.5) (layers "*.Cu" "Edge.Cuts")))
+        )"#;
+        let r = analyze(plain.as_bytes(), SNAP_UM).unwrap();
+        assert_eq!(r["unread_edge_items"], 0, "a curve on another layer, a footprint's text and its pads are no part of the board edge: {r}");
+        assert_eq!(r["face_count"], 1);
+        // three lines and a curve that closes them: without the curve the analysis sees an open run, so it says the curve is unread
+        let curved = r#"(kicad_pcb (version 20260206)
+            (gr_line (start 0 0) (end 10 0) (layer "Edge.Cuts"))
+            (gr_line (start 10 0) (end 10 10) (layer "Edge.Cuts"))
+            (gr_line (start 10 10) (end 0 10) (layer "Edge.Cuts"))
+            (gr_curve (pts (xy 0 10) (xy -3 7) (xy -3 3) (xy 0 0)) (layer "Edge.Cuts"))
+        )"#;
+        let r = analyze(curved.as_bytes(), SNAP_UM).unwrap();
+        assert_eq!(r["unread_edge_items"], 1, "{r}");
+        assert_eq!(r["face_count"], 0);
+        assert_eq!(r["open_gaps"].as_array().unwrap().len(), 1);
+        // an outline drawn inside a footprint: every shape of it on Edge.Cuts is counted, and the analysis itself sees nothing
+        let inside = r#"(kicad_pcb (version 20260206)
+            (footprint "lib:edge" (layer "F.Cu") (at 5 5)
+                (fp_rect (start 0 0) (end 40 30) (layer "Edge.Cuts"))
+                (fp_circle (center 5 5) (end 6 5) (layer "Edge.Cuts"))
+                (fp_line (start 0 0) (end 1 0) (layer "F.Fab")))
+        )"#;
+        let r = analyze(inside.as_bytes(), SNAP_UM).unwrap();
+        assert_eq!(r["unread_edge_items"], 2, "{r}");
+        assert_eq!(r["edge_cuts_items"], 0);
+        assert_eq!(r["face_count"], 0);
     }
 
     #[test]
