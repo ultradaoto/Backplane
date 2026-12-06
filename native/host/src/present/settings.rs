@@ -25,7 +25,7 @@ pub const GROUPS: &[(&str, &[&str])] = &[("General", &["appearance", "notificati
 const AKA: &[(&str, &[&str])] = &[("notifications", &["Time zone", "Webhook", "Quiet hours", "Do not disturb", "DND", "Sleep", "Mute", "Alerts"]),
     ("threads", &["Threads", "Projects and git", "Git", "Worktrees", "Attachments", "Budget", "Spend limit", "Cost cap", "Quota", "Usage reserve"]),
     ("agents", &["Writing", "Model", "Provider", "Failover", "Thinking", "Titles and commit messages"]),
-    ("usage", &["Usage", "Budget", "Spend", "Cost", "Tokens", "Credits", "OpenRouter", "Bot monitor", "Billing", "Top up"]),
+    ("usage", &["Usage", "Budget", "Spend", "Cost", "Tokens", "Credits", "OpenRouter", "Bot monitor", "Billing", "Top up", "Missions", "Mission spend"]),
     ("keys", &["API keys", "API key", "Token", "Secret", "Secrets", "Credentials", "Environment variable"]),
     ("skills", &["Custom skills", "SKILL.md", "Bundled skills", "Workflows"]),
     ("about", &["About", "Network and updates", "Network", "Updates", "Version", "Tailscale", "Licences", "Proxy", "VPN", "Offline", "Firewall"]),
@@ -1156,6 +1156,14 @@ fn usage_at(st: &State, now: u64) -> Vec<Value> {
     let day_tot = set(st, &format!("{pre}d.{day}"), "");
     let month_tot = set(st, &format!("{pre}m.{month}"), "");
     let month_models = set(st, &format!("{pre}ml.{month}"), "");
+    let mission_entries: Vec<(crate::missions::Mission, Option<crate::missions::Tally>)> = st.settings.iter()
+        .filter_map(|(k, v)| {
+            let id = k.strip_prefix("mission.").filter(|r| !r.is_empty() && !r.contains('.'))?;
+            let m: crate::missions::Mission = serde_json::from_str(v).ok()?;
+            let t = st.settings.get(&format!("mission.spend.{id}")).and_then(|s| serde_json::from_str::<crate::missions::Tally>(s).ok());
+            Some((m, t))
+        })
+        .collect();
     let has_rich = !bots.is_empty() || !day_tot.is_empty() || !month_tot.is_empty() || !month_models.is_empty();
 
     let line = |a: &[u64; 7]| format!(
@@ -1165,7 +1173,7 @@ fn usage_at(st: &State, now: u64) -> Vec<Value> {
         if a[6] == 0 { "cost not reported".to_string() } else { usd(a[5]) }
     );
 
-    if per.is_empty() && !has_rich {
+    if per.is_empty() && !has_rich && mission_entries.is_empty() {
         return vec![row("Tokens and cost", "No turns counted yet.", vec![]), plan_guardrails_row(st, true)];
     }
 
@@ -1331,6 +1339,40 @@ fn usage_at(st: &State, now: u64) -> Vec<Value> {
             for (_, _, label, note) in models.into_iter().take(12) {
                 out.push(row(&label, &note, vec![]));
             }
+        }
+    }
+
+    // Section E: Cross-mission spend rollup (all time, UTC today, last 7 days, by harness and by role)
+    if !mission_entries.is_empty() {
+        let pairs: Vec<(&crate::missions::Mission, Option<&crate::missions::Tally>)> = mission_entries.iter().map(|(m, t)| (m, t.as_ref())).collect();
+        let r = crate::missions::rollup(&pairs, now);
+        out.push(head("Missions spend"));
+        out.push(row("All missions", &crate::missions::brief::rollup_summary(&r), vec![]));
+        if !r.by_harness.is_empty() {
+            out.push(row("Missions by harness", &crate::missions::brief::rollup_harness_text(&r), vec![]));
+        }
+        if !r.by_role.is_empty() {
+            out.push(row("Missions by role", &crate::missions::brief::rollup_role_text(&r), vec![]));
+        }
+        for item in r.items.iter().take(5) {
+            let brief_line: String = item.brief.lines().next().unwrap_or("").trim().chars().take(48).collect();
+            let title = if brief_line.is_empty() { item.id.clone() } else { brief_line };
+            let st_word = match item.state {
+                crate::missions::State::Scoping => "planning",
+                crate::missions::State::Awaiting => "awaiting",
+                crate::missions::State::Running => "running",
+                crate::missions::State::Paused => "paused",
+                crate::missions::State::Done => "done",
+                crate::missions::State::Stopped => "stopped",
+            };
+            let plus = if item.unpriced { "+" } else { "" };
+            let cap = if item.budget_nano > 0 {
+                format!("{}{plus} of {}", crate::missions::brief::money(item.total_nano), crate::missions::brief::money(item.budget_nano))
+            } else {
+                format!("{}{plus} spent", crate::missions::brief::money(item.total_nano))
+            };
+            let note = format!("{cap} · Today: {} · 7d: {}", crate::missions::brief::money(item.today_nano), crate::missions::brief::money(item.week_nano));
+            out.push(row(&format!("{title} ({st_word})"), &note, vec![]));
         }
     }
 
@@ -2483,6 +2525,35 @@ mod tests {
         assert!(note("Top threads by spend").contains("DDR3 routing [Opus 5.5/xhigh/Fast] (100%)"), "{}", note("Top threads by spend"));
         assert!(note("By model").contains("Opus 5.5 (100%): 10 turns · 160k tok · $5.00"), "{}", note("By model"));
         assert_eq!(note("Plan guardrails"), "Quota stop: 5-hour 80% · Default task budget: $5 · Subagent effort: inherit.");
+    }
+    #[test] fn usage_lists_cross_mission_spend_rollup_and_harnesses() {
+        use crate::missions::{Mission, Row, State as Ms, Tally, DOLLAR};
+        let now: u64 = 1_796_558_400; // 2026-12-06 12:00:00 UTC
+        let row_u = |nano: u64, unpriced: bool| Row { nano, tokens: 100, turns: 2, threads: 1, unpriced };
+        let mut m1 = Mission { id: "mi1".into(), brief: "Sensor board".into(), thread: "t1".into(), state: Ms::Running, budget_nano: 20 * DOLLAR, seen_nano: 3 * DOLLAR, created_at: now - 86_400, updated_at: now, ..Default::default() };
+        m1.by_day.insert("2026-12-05".into(), DOLLAR);
+        m1.by_day.insert("2026-12-06".into(), 2 * DOLLAR);
+        let mut t1 = Tally { total_nano: 3 * DOLLAR, ..Default::default() };
+        t1.by_role.insert("schematic".into(), row_u(3 * DOLLAR, false));
+        t1.by_provider.insert("claude".into(), row_u(3 * DOLLAR, false));
+        t1.by_harness.insert("claude".into(), row_u(3 * DOLLAR, false));
+        let m2 = Mission { id: "mi2".into(), brief: "Enclosure".into(), thread: "t2".into(), state: Ms::Done, seen_nano: 5 * DOLLAR, created_at: now - 10 * 86_400, updated_at: now - 10 * 86_400, ..Default::default() };
+        let mut t2 = Tally { total_nano: 5 * DOLLAR, ..Default::default() };
+        t2.by_role.insert("cad".into(), row_u(5 * DOLLAR, true));
+        t2.by_provider.insert("codex".into(), row_u(5 * DOLLAR, true));
+        t2.by_harness.insert("codex".into(), row_u(5 * DOLLAR, true));
+        let mut s = State::new();
+        s.settings.insert("mission.mi1".into(), serde_json::to_string(&m1).unwrap());
+        s.settings.insert("mission.spend.mi1".into(), serde_json::to_string(&t1).unwrap());
+        s.settings.insert("mission.mi2".into(), serde_json::to_string(&m2).unwrap());
+        s.settings.insert("mission.spend.mi2".into(), serde_json::to_string(&t2).unwrap());
+        let rows = usage_at(&s, now);
+        let note = |lbl: &str| rows.iter().find(|r| r["label"] == lbl).and_then(|r| r["note"].as_str()).unwrap_or("").to_string();
+        assert_eq!(note("All missions"), "2 missions (1 active) \u{b7} All time: $8.00+ \u{b7} Today: $2.00 \u{b7} Last 7 days: $3.00");
+        assert_eq!(note("Missions by harness"), "Codex CLI $5.00+ \u{b7} Claude Code $3.00");
+        assert_eq!(note("Missions by role"), "cad $5.00+ \u{b7} schematic $3.00");
+        assert_eq!(note("Enclosure (done)"), "$5.00+ spent \u{b7} Today: $0.00 \u{b7} 7d: $0.00");
+        assert_eq!(note("Sensor board (running)"), "$3.00 of $20.00 \u{b7} Today: $2.00 \u{b7} 7d: $3.00");
     }
     #[test] fn plan_guardrail_presets_set_all_four_keys_and_light_active_chip() {
         let sent = |o: &Out| -> Vec<(String, String)> {

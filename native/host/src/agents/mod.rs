@@ -573,7 +573,7 @@ impl Agents {
 
 struct Rpc(Arc<Agents>);
 impl RpcHandler for Rpc {
-    fn methods(&self) -> &'static [&'static str] { &["turn.start", "turn.interrupt", "ask.answer", "thread.retitle", "thread.btw", "thread.halt", "thread.budget", "thread.quota", "thread.restore", "thread.review", "lock.release", "lock.cancel", "work.cancel", "task.stop", "mission.control", "text.write", "thread.hand", "thread.deliver", "thread.context", "thread.context.mcp", "finetune.export", "finetune.status"] }
+    fn methods(&self) -> &'static [&'static str] { &["turn.start", "turn.interrupt", "ask.answer", "thread.retitle", "thread.btw", "thread.halt", "thread.budget", "thread.quota", "thread.restore", "thread.review", "lock.release", "lock.cancel", "work.cancel", "task.stop", "mission.control", "mission.spend", "text.write", "thread.hand", "thread.deliver", "thread.context", "thread.context.mcp", "finetune.export", "finetune.status"] }
     fn call<'a>(&'a self, hub: &'a Arc<Hub>, who: &'a Caller, id: &'a Value, method: &'a str, p: &'a Value) -> Fut<'a, Vec<Value>> {
         Box::pin(async move {
             // the hub's own requests (`/give`, from commands/give.rs): a connection (client 1 and up) could say anything there, so it is never heard
@@ -630,6 +630,10 @@ impl RpcHandler for Rpc {
                     "enabled": cfg.enabled, "redact": cfg.redact, "auto_export": cfg.auto_export,
                     "dir": cfg.dir.to_string_lossy(), "manifest": manifest
                 }})];
+            }
+            if method == "mission.spend" {
+                let r = self.0.mission_spend_rollup().await;
+                return vec![json!({"t":"reply","id":id,"ok":true,"result":serde_json::to_value(r).unwrap_or_default()})];
             }
             let th = p.get("thread").and_then(Value::as_str).unwrap_or("");
             if th.is_empty() || !self.0.world().await.threads.contains_key(th) { eprintln!("agents: {method} refused: unknown thread {th:?}"); return vec![err(id, "unknown thread")] } // refused, and said so on the hub's log
