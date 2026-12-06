@@ -42,32 +42,60 @@ fn mission_threads(m: &Mission) -> Vec<String> {
 fn usd(nano: u64) -> String { format!("${:.2}", nano as f64 / 1e9) }
 /// The word for a mission's state, as its head row and the panel's summary say it.
 fn mission_word(m: &Mission) -> &'static str {
-    match m.state { missions::State::Scoping => "planning", missions::State::Awaiting => "waiting for approval", missions::State::Running => "working", missions::State::Paused => "paused", missions::State::Done => "done" }
+    match m.state { missions::State::Scoping => "planning", missions::State::Awaiting => "waiting for approval", missions::State::Running => "working", missions::State::Paused => "paused", missions::State::Done => "done", missions::State::Stopped => "stopped" }
 }
 /// A mission in its orchestrator's thread: the mission in a line (what is at work, how far, what it spent, or why it waits), each milestone with
 /// how it stands, and the tasks of the milestone at work with their threads to open. Also how many of its threads are at work now.
+/// Once the hub has read what its threads spent (`mission.spend.<id>`, with `mission.left.<id>`: agents/mission.rs keeps both while the
+/// mission is pumped), two rows follow the head: what each role spent, and what is left of the budget and of each account its roles
+/// run on. They are notes (state `note`): nothing is at work in them, nothing opens, and they are not counted as work that ended.
 /// A milestone planned in rounds says which round it is at and lists that round's tasks only; between two rounds it says that the
 /// orchestrator plans the next. (A person reads "round"; in the mission's data that is `wave`, and `round` is the fix round.)
+/// The person's own controls are buttons on these rows (the hub's `mission.control` takes them, agents/mission.rs `mission_person`):
+/// the head row carries Pause while the mission runs, Resume while it is paused, and Raise budget (`value`: the new budget in whole
+/// dollars, `Mission::raise_to`, which the head also names) when it paused because its budget was spent. A paused mission has one
+/// more row right under the head, a note with the button Stop, which ends it for good: only a paused mission offers it, so nothing
+/// is stopped by one slip (a plan that waits for approval is answered where it is asked, and has no such row). A task that failed,
+/// or whose thread stopped without ending and paused the mission, carries Retry in place of Open; `open` then names its thread, so
+/// its title still opens it. A stopped mission keeps its head, its spend and its milestones, the ones not passed marked stopped.
 fn mission_rows(st: &State, m: &Mission, now: u64) -> (Vec<Value>, usize) {
     use missions::{State as Ms, TaskState as Ts};
     let name = |x: &missions::Milestone| if x.title.trim().is_empty() { x.id.clone() } else { format!("{} {}", x.id, x.title.trim()) };
     let all: Vec<&missions::Task> = m.milestones.iter().flat_map(|x| &x.tasks).collect();
-    let (total, done, spent) = (all.len(), all.iter().filter(|t| t.state == Ts::Done).count(), m.spent_nano());
+    let (total, done, spent) = (all.len(), all.iter().filter(|t| t.state == Ts::Done).count(), m.spent_all());
     let cost = if m.budget_nano > 0 { format!(" \u{b7} {} of {}", usd(spent), usd(m.budget_nano)) } else if spent > 0 { format!(" \u{b7} {} spent", usd(spent)) } else { String::new() };
     let cur = m.milestones.get(m.at);
     let doing = match m.state {
         Ms::Scoping => if m.contract.is_empty() { "planning: the validation contract comes first".to_string() } else { format!("planning: {} assertions in the contract", m.contract.len()) },
         Ms::Awaiting => format!("waiting for approval: {} milestones, {total} tasks", m.milestones.len()),
         Ms::Running => format!("{}{done} of {total} tasks done{cost}", cur.map(|x| format!("{} \u{b7} ", name(x))).unwrap_or_default()),
+        Ms::Paused if m.by_person => "paused by you".to_string(),
+        Ms::Paused if m.budget_paused() => format!("paused: {} \u{b7} Raise budget sets it to {}", m.why, usd(m.raise_to())),
         Ms::Paused => format!("paused: {}", m.why),
         Ms::Done => format!("done: {} milestones passed{cost}", m.milestones.len()),
+        Ms::Stopped => format!("stopped by you{cost}"),
     };
-    let mut rows = vec![json!({"title": format!("Mission: {}", first_line(&m.brief, 80)), "kind": "mission", "state": mission_word(m), "doing": doing})];
+    let mut head = json!({"title": format!("Mission: {}", first_line(&m.brief, 80)), "kind": "mission", "state": mission_word(m), "doing": doing});
+    let button = match m.state {
+        Ms::Running => Some(("mission-pause", m.id.clone(), "Pause")),
+        Ms::Paused if m.budget_paused() => Some(("mission-budget", (m.raise_to() / missions::DOLLAR).to_string(), "Raise budget")),
+        Ms::Paused => Some(("mission-resume", m.id.clone(), "Resume")),
+        _ => None,
+    };
+    if let Some((act, value, label)) = button { head["act"] = json!(act); head["value"] = json!(value); head["label"] = json!(label); }
+    let mut rows = vec![head];
     if m.state == Ms::Scoping { return (rows, 0) }
+    if m.state == Ms::Paused { rows.push(acting("Stop this mission for good".to_string(), "mission", "note", "nothing more of it runs, and its threads at work are stopped".to_string(), "mission-stop", &m.id, "Stop")) }
+    if let Ok(t) = serde_json::from_str::<missions::Tally>(set(st, format!("mission.spend.{}", m.id))) {
+        // what is left is the hub's last reading too; an account whose provider reports nothing reads "not reported", never a figure
+        let left: Vec<Value> = serde_json::from_str(set(st, format!("mission.left.{}", m.id))).unwrap_or_default();
+        rows.push(json!({"title": "Spend by role", "kind": "spend", "state": "note", "doing": missions::brief::spend_text(&t)}));
+        rows.push(json!({"title": "Left", "kind": "spend", "state": "note", "doing": missions::brief::left_text(m, &left)}));
+    }
     let mut live = 0;
     for (i, x) in m.milestones.iter().enumerate() {
-        let here = i == m.at && m.state != Ms::Done && m.state != Ms::Awaiting;
-        let state = if x.passed { "passed" } else if !here { "waiting" } else if x.fixing { "needs fixes" } else if !x.validator.is_empty() { "validating" } else { "in progress" };
+        let here = i == m.at && !m.over() && m.state != Ms::Awaiting;
+        let state = if x.passed { "passed" } else if m.state == Ms::Stopped { "stopped" } else if !here { "waiting" } else if x.fixing { "needs fixes" } else if !x.validator.is_empty() { "validating" } else { "in progress" };
         let earlier = x.tasks.iter().filter(|t| t.wave < x.wave).count();
         let doing = if here && x.round > 0 && !x.failed.is_empty() { format!("fix round {} of {}: {}", x.round, m.rounds(), x.failed.join(", ")) }
             else if !here || !x.open { String::new() }
@@ -81,7 +109,10 @@ fn mission_rows(st: &State, m: &Mission, now: u64) -> (Vec<Value>, usize) {
             let title = st.threads.get(&t.thread).map(|th| th.title.clone()).filter(|s| !s.is_empty()).unwrap_or_else(|| format!("{}: {}", t.id, if t.title.trim().is_empty() { t.role.as_str() } else { t.title.trim() }));
             let (state, (doing, ago)) = match t.state { Ts::Pending => ("waiting", (if t.needs.is_empty() { String::new() } else { format!("after {}", t.needs.join(", ")) }, String::new())),
                 Ts::Running => { live += 1; ("working", child_live(st, &t.thread, now)) } Ts::Done => ("done", Default::default()), Ts::Failed => ("failed", Default::default()) };
-            let mut r = if st.threads.contains_key(&t.thread) { acting(title, &t.role, state, doing, "open-thread", &t.thread, "Open") } else { json!({"title": title, "kind": t.role, "state": state, "doing": doing}) };
+            // Retry: a failed task, and one whose thread stopped without ending when the mission paused over it (the person gives that run up)
+            let (known, retry) = (st.threads.contains_key(&t.thread), t.state == Ts::Failed || (t.state == Ts::Running && m.state == Ms::Paused && m.why == missions::brief::idle_why(&t.id)));
+            let mut r = if retry { acting(title, &t.role, state, doing, "mission-retry", &t.id, "Retry") } else if known { acting(title, &t.role, state, doing, "open-thread", &t.thread, "Open") } else { json!({"title": title, "kind": t.role, "state": state, "doing": doing}) };
+            if retry && known { r["open"] = json!(t.thread); }
             if !ago.is_empty() { r["took"] = json!(format!("active {ago} ago")); }
             rows.push(r);
         }
@@ -208,7 +239,7 @@ fn sub_info(st: &State, thread: &str, live: bool, line: &str, info: &Value, host
     o.insert("detail".into(), json!({"where": place, "model": model, "ask": ask, "steps": info["shown"].clone(), "outcome": info["outcome"].clone(), "more": steps.saturating_sub(SHOWN as u64)}));
     o
 }
-/// `{busy: "2 at work" | "", word: "2 at work" | "3 done", rows: [{title, kind, state, doing, act?, value?, label?}]}`, or null with nothing to show. A row is a subagent, a background shell, a monitor or a workflow the agent left running, a thread's lock, or work Backplane watches for it.
+/// `{busy: "2 at work" | "", word: "2 at work" | "3 done", hold?: true, rows: [{title, kind, state, doing, act?, value?, label?, open?}]}`, or null with nothing to show. A row is a subagent, a background shell, a monitor or a workflow the agent left running, a thread's lock, or work Backplane watches for it.
 pub fn subs(st: &State, thread: &str) -> Value { subs_at(st, thread, &Value::Null, 0) }
 /// `subs` with what the thread's subagent log says (`log`: `{host, calls: sub_log}`; null when it was not read): a subagent's row gets its `key` (the call
 /// that started it, for the client's open/shut choice), `meta`, `took`, `last` and its `detail` (the drill-down); `now` in seconds.
@@ -262,8 +293,11 @@ pub fn subs_at(st: &State, thread: &str, log: &Value, now: u64) -> Value {
         }
     }
     if rows.is_empty() { return Value::Null }
-    let word = if live > 0 { format!("{live} at work") } else if let Some(m) = mission.as_ref().filter(|m| m.state != missions::State::Done) { format!("mission {}", mission_word(m)) } else { format!("{} done", rows.len()) };
-    json!({"busy": if live > 0 { format!("{live} at work") } else { String::new() }, "word": word, "live": live, "rows": rows})
+    let word = if live > 0 { format!("{live} at work") } else if let Some(m) = mission.as_ref().filter(|m| m.state != missions::State::Done) { format!("mission {}", mission_word(m)) } else { format!("{} done", rows.iter().filter(|r| r["state"] != "note").count()) };
+    let mut out = json!({"busy": if live > 0 { format!("{live} at work") } else { String::new() }, "word": word, "live": live, "rows": rows});
+    // a mission that waits for the person (paused, or its plan not yet approved): the panel stays open though nothing is at work (`hold`)
+    if mission.as_ref().is_some_and(|m| matches!(m.state, missions::State::Paused | missions::State::Awaiting)) { out["hold"] = json!(true); }
+    out
 }
 /// Subs.view.window: how many entries of the subagent log one subagent's view reads (newest first); Subs.view.shown: the entries it sends, newest kept.
 pub const VIEW_WINDOW: usize = 4000;
@@ -465,6 +499,84 @@ mod tests {
         assert_eq!(read(&v), ["Mission: A small sensor board. | mission | waiting for approval | waiting for approval: 2 milestones, 4 tasks", "M1 Schematic | milestone | waiting | ", "M2 | milestone | waiting | "]);
         m.state = Ms::Done; for x in m.milestones.iter_mut() { x.passed = true } m.at = 2; put(&mut s, &m); let v = subs_at(&s, "t1", &Value::Null, 1012);
         assert_eq!(read(&v), ["Mission: A small sensor board. | mission | done | done: 2 milestones passed \u{b7} $1.25 of $50.00", "M1 Schematic | milestone | passed | ", "M2 | milestone | passed | "]); assert_eq!(v["word"], "3 done");
+    }
+    #[test] fn a_missions_rows_carry_the_persons_controls() {
+        use crate::missions::{Milestone, State as Ms, Tally, Task, TaskState as Ts, BUDGET_WHY};
+        let mut s = State::new();
+        for l in [r#"{"$":"ProjectCreated","id":"p1","title":"P","folder":"/p","at":1}"#, r#"{"$":"ThreadCreated","id":"t1","project":"p1","title":"Orchestrator","at":1}"#,
+            r#"{"$":"ThreadCreated","id":"t2","project":"p1","title":"w1: Power","at":2}"#, r#"{"$":"ThreadCreated","id":"t3","project":"p1","title":"w2: MCU","at":2}"#] { s.apply_line(l); }
+        let task = |id: &str, state: Ts, thread: &str| Task { id: id.into(), role: "worker".into(), prompt: "p".into(), state, thread: thread.into(), ..Default::default() };
+        let mut m = Mission { id: "mi1".into(), brief: "A small board.".into(), thread: "t1".into(), state: Ms::Running, budget_nano: 50_000_000_000, ..Default::default() };
+        m.milestones = vec![Milestone { id: "M1".into(), gates: vec!["validator".into()], tasks: vec![task("w1", Ts::Running, "t2"), task("w2", Ts::Running, "t3"), task("w3", Ts::Pending, "")], ..Default::default() }, Milestone { id: "M2".into(), gates: vec!["validator".into()], ..Default::default() }];
+        fn put(s: &mut State, m: &Mission) { s.settings.insert("mission.mi1".into(), serde_json::to_string(m).unwrap()); }
+        fn read(s: &State) -> Vec<String> { subs_at(s, "t1", &Value::Null, 1012)["rows"].as_array().unwrap().iter().map(|r| format!("{} | {} | {} | {}", r["title"].as_str().unwrap(), r["kind"].as_str().unwrap(), r["state"].as_str().unwrap(), r["doing"].as_str().unwrap())).collect() }
+        let button = |r: &Value| (r["act"].as_str().unwrap_or("").to_string(), r["value"].as_str().unwrap_or("").to_string(), r["label"].as_str().unwrap_or("").to_string());
+        let b = |a: &str, v: &str, l: &str| (a.to_string(), v.to_string(), l.to_string());
+        s.settings.insert("mission.of.t1".into(), "mi1".into()); s.settings.insert("mission.spend.mi1".into(), serde_json::to_string(&Tally::default()).unwrap()); put(&mut s, &m);
+        // running: Pause on the head, nothing to stop yet, each task opens its thread, and the panel is not held open
+        let v = subs_at(&s, "t1", &Value::Null, 1012);
+        assert_eq!(button(&v["rows"][0]), b("mission-pause", "mi1", "Pause")); assert!(v["hold"].is_null() && !v["rows"].as_array().unwrap().iter().any(|r| r["act"] == "mission-stop"));
+        assert_eq!(button(&v["rows"][4]), b("open-thread", "t2", "Open")); assert!(v["rows"][4]["open"].is_null());
+        // the person paused it: Resume on the head, then the row that stops it for good, before the spend and the milestones; held open
+        m.pause_by("paused by you", true).unwrap(); put(&mut s, &m); let v = subs_at(&s, "t1", &Value::Null, 1012);
+        assert_eq!(read(&s)[..4], ["Mission: A small board. | mission | paused | paused by you", "Stop this mission for good | mission | note | nothing more of it runs, and its threads at work are stopped",
+            "Spend by role | spend | note | no thread has run yet", "Left | spend | note | budget $50.00"]);
+        assert_eq!(button(&v["rows"][0]), b("mission-resume", "mi1", "Resume")); assert_eq!(button(&v["rows"][1]), b("mission-stop", "mi1", "Stop"));
+        assert_eq!((v["hold"].as_bool(), v["word"].as_str(), v["live"].as_u64()), (Some(true), Some("2 at work"), Some(2)), "what was at work still ends");
+        // a failed task carries Retry, and its title still opens its thread; the others are as they were
+        m.resume().unwrap(); m.ended("w1", false, 1_000_000_000).unwrap(); m.pause("task w1 failed").unwrap(); put(&mut s, &m); let v = subs_at(&s, "t1", &Value::Null, 1012);
+        assert_eq!(read(&s)[0], "Mission: A small board. | mission | paused | paused: task w1 failed"); assert_eq!(button(&v["rows"][0]), b("mission-resume", "mi1", "Resume"));
+        assert_eq!(read(&s)[5], "w1: Power | worker | failed | "); assert_eq!((button(&v["rows"][5]), v["rows"][5]["open"].as_str()), (b("mission-retry", "w1", "Retry"), Some("t2")));
+        assert_eq!((button(&v["rows"][6]), v["rows"][6]["open"].as_str()), (b("open-thread", "t3", "Open"), None)); assert_eq!(button(&v["rows"][7]), b("", "", ""));
+        // a task whose thread stopped without ending, the mission paused over it: Retry gives that run up
+        m.resume().unwrap(); m.retry("w1").unwrap(); m.pause(&crate::missions::brief::idle_why("w2")).unwrap(); put(&mut s, &m); let v = subs_at(&s, "t1", &Value::Null, 1012);
+        assert_eq!((read(&s)[6].as_str(), button(&v["rows"][6]), v["rows"][6]["open"].as_str()), ("w2: MCU | worker | working | ", b("mission-retry", "w2", "Retry"), Some("t3")));
+        assert_eq!(button(&v["rows"][5]), b("", "", ""), "the task that waits to run again has no thread yet");
+        // the budget is spent: the head names the new budget and its button carries it in whole dollars; more was spent than the budget, and the figure covers it
+        m.resume().unwrap(); m.ended("w2", true, 60_000_000_000).unwrap(); m.pause(BUDGET_WHY).unwrap(); put(&mut s, &m); let v = subs_at(&s, "t1", &Value::Null, 1012);
+        assert_eq!(read(&s)[0], "Mission: A small board. | mission | paused | paused: the mission's budget is spent \u{b7} Raise budget sets it to $92.00"); assert_eq!(button(&v["rows"][0]), b("mission-budget", "92", "Raise budget"));
+        assert_eq!(button(&v["rows"][1]), b("mission-stop", "mi1", "Stop")); assert_eq!(v["hold"], true);
+        // stopped for good: no button anywhere, what was not passed is marked, the spend stays, and the panel's word says it
+        m.stop().unwrap(); put(&mut s, &m); let v = subs_at(&s, "t1", &Value::Null, 1012);
+        assert_eq!(read(&s), ["Mission: A small board. | mission | stopped | stopped by you \u{b7} $61.00 of $50.00", "Spend by role | spend | note | no thread has run yet", "Left | spend | note | budget $0.00",
+            "M1 | milestone | stopped | ", "M2 | milestone | stopped | "]);
+        assert!(v["rows"].as_array().unwrap().iter().all(|r| r["act"].is_null()) && v["hold"].is_null()); assert_eq!((v["word"].as_str(), v["live"].as_u64()), (Some("mission stopped"), Some(0)));
+        // a plan that waits for approval holds the panel open too, and is answered where it is asked: no button here
+        m.state = Ms::Awaiting; put(&mut s, &m); let v = subs_at(&s, "t1", &Value::Null, 1012); assert!(v["hold"] == true && v["rows"].as_array().unwrap().iter().all(|r| r["act"].is_null()));
+        m.state = Ms::Done; put(&mut s, &m); assert!(subs_at(&s, "t1", &Value::Null, 1012)["hold"].is_null());
+    }
+    // what a mission spent by role and what is left: two rows after the head, from what the hub last read; none before it has read anything
+    #[test] fn a_mission_lists_spend_and_what_is_left() {
+        use crate::missions::{Milestone, Row, State as Ms, Tally, Task, TaskState as Ts};
+        let mut s = State::new();
+        for l in [r#"{"$":"ProjectCreated","id":"p1","title":"P","folder":"/p","at":1}"#, r#"{"$":"ThreadCreated","id":"t1","project":"p1","title":"Orchestrator","at":1}"#] { s.apply_line(l); }
+        let mut m = Mission { id: "mi1".into(), brief: "A small board.".into(), thread: "t1".into(), state: Ms::Running, budget_nano: 50_000_000_000, seen_nano: 1_250_000_000, ..Default::default() };
+        m.milestones = vec![Milestone { id: "M1".into(), gates: vec!["validator".into()], tasks: vec![Task { id: "s1".into(), role: "schematic".into(), prompt: "p".into(), state: Ts::Done, ..Default::default() }], ..Default::default() }];
+        fn put(s: &mut State, m: &Mission) { s.settings.insert("mission.mi1".into(), serde_json::to_string(m).unwrap()); }
+        fn read(s: &State) -> Vec<String> { subs_at(s, "t1", &Value::Null, 1012)["rows"].as_array().unwrap().iter().map(|r| format!("{} | {} | {} | {}", r["title"].as_str().unwrap(), r["kind"].as_str().unwrap(), r["state"].as_str().unwrap(), r["doing"].as_str().unwrap())).collect() }
+        s.settings.insert("mission.of.t1".into(), "mi1".into()); put(&mut s, &m);
+        // nothing read yet: the mission's rows are as they always were, and the head has what the mission knows it spent
+        assert_eq!(read(&s), ["Mission: A small board. | mission | working | M1 \u{b7} 1 of 1 tasks done \u{b7} $1.25 of $50.00", "M1 | milestone | in progress | ", "s1: schematic | schematic | done | "]);
+        // read: who spent what (a role with turns its provider gave no price for is marked, never shown as free), then what is left
+        let row = |nano: u64, unpriced: bool| Row { nano, tokens: 10, turns: 1, threads: 1, unpriced };
+        let mut t = Tally { total_nano: 1_250_000_000, ..Default::default() };
+        for (k, r) in [("schematic", row(800_000_000, false)), ("layout", row(300_000_000, true)), ("validator", row(100_000_000, false)), ("orchestrator", row(50_000_000, false))] { t.by_role.insert(k.into(), r); }
+        s.settings.insert("mission.spend.mi1".into(), serde_json::to_string(&t).unwrap());
+        s.settings.insert("mission.left.mi1".into(), r#"[{"provider":"claude","label":"Default account","remainingPercent":62.4,"held":false,"heldUntil":0,"windows":[]},{"provider":"codex","label":"Default account","remainingPercent":null,"held":false,"heldUntil":0,"windows":[]}]"#.into());
+        let rows = read(&s);
+        assert_eq!(rows[..3], ["Mission: A small board. | mission | working | M1 \u{b7} 1 of 1 tasks done \u{b7} $1.25 of $50.00",
+            "Spend by role | spend | note | layout $0.30+ \u{b7} schematic $0.80 \u{b7} validator $0.10 \u{b7} orchestrator $0.05", "Left | spend | note | budget $48.75 \u{b7} claude 62% \u{b7} codex not reported"]);
+        assert_eq!(rows[3..], ["M1 | milestone | in progress | ", "s1: schematic | schematic | done | "], "the mission's own rows follow, unchanged");
+        let v = subs_at(&s, "t1", &Value::Null, 1012); assert!(v["rows"][1]["act"].is_null() && v["rows"][2]["act"].is_null() && v["live"] == 0, "a note opens nothing and is not at work");
+        // no reading of the accounts: the budget alone; no budget: said so
+        s.settings.remove("mission.left.mi1"); assert_eq!(read(&s)[2], "Left | spend | note | budget $48.75");
+        m.budget_nano = 0; put(&mut s, &m); assert_eq!(read(&s)[2], "Left | spend | note | no budget cap");
+        // done: the notes are not counted as work that ended; while it waits for approval or is scoped again it has no such rows
+        m.state = Ms::Done; m.milestones[0].passed = true; m.at = 1; put(&mut s, &m); let v = subs_at(&s, "t1", &Value::Null, 1012);
+        assert_eq!((v["rows"].as_array().unwrap().len(), v["word"].as_str()), (4, Some("2 done")));
+        m.state = Ms::Scoping; put(&mut s, &m); assert_eq!(read(&s).len(), 1, "a mission that is being scoped is one line");
+        // a snapshot that cannot be read is no rows, not a broken panel
+        m.state = Ms::Running; m.at = 0; m.milestones[0].passed = false; put(&mut s, &m); s.settings.insert("mission.spend.mi1".into(), "not json".into()); assert_eq!(read(&s).len(), 3);
     }
     // a milestone planned in rounds: its row says the round, only that round's tasks are listed, and between two rounds it says who acts
     #[test] fn a_milestone_planned_in_rounds_lists_the_round_at_work() {

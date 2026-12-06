@@ -819,3 +819,216 @@ fn drc(unrouted: usize) -> Value { json!({"violations":[{"type":"silk_overlap","
     let m = mission_when(&hub, "the second reminder left the outbox", |m| m.outbox.is_empty() && m.told.last().is_some_and(|k| k == "again-plan-M1-w1~1")).await;
     assert!(m.state == State::Running && m.resumed == 1 && paused(&log_from(&hub, 0).await) == 1, "{m:?}"); ag.shutdown();
 }
+
+/// A turn's usage as a provider reports it with its own dollars, for a thread of a test's mission.
+fn usage_ev(thread: &str, key: &str, cost: u64) -> Value { json!({"$":"TurnUsage","thread":thread,"provider":"codex","model":"m","key":key,"input":1000,"cread":0,"cwrite":0,"output":500,"reasoning":0,"cost":cost,"known":"co","basis":"b","at":now_s()}) }
+
+/// What a mission spent is read from its own threads and answered by role and by provider: its task's thread, its validator's, and its
+/// orchestrator's since the mission was created (what that thread had used before is not the mission's, nor what it uses once the
+/// mission is done). What the accounts its roles run on have left comes with it, and both are kept beside the mission for the panel.
+#[tokio::test(flavor = "multi_thread")] async fn status_lists_spend_by_role() {
+    let (hub, ag, sd) = mission_up("mi21", |w| codex_log(w)).await;
+    hub.commit(&usage_ev(T1, "before", 5_000_000_000)).await.unwrap();
+    let (m, val) = at_validator(&hub, &ag).await; let w1 = thread_of(&m, "w1");
+    assert!(m.based && m.base_nano >= 5_000_000_000 && m.base_tokens >= 1_500 && m.base_turns >= 1, "where the orchestrator's thread stood when it created the mission: {m:?}");
+    assert!(m.milestones[0].validators == [val.clone()] && done(&m, "w1"), "the validator's thread is kept for the count: {m:?}");
+    let ev = until(&hub, 0, 60, |ev| ev.iter().any(|e| is(e, "TurnUsage") && e["thread"] == w1.as_str())).await;
+    assert!(ev.iter().any(|e| is(e, "TurnUsage") && e["thread"] == w1.as_str()), "the task's turn was counted");
+    let n = |v: &Value| v.as_u64().unwrap_or(0);
+    let (ok, st) = call(&ag, T1, "mission_status", json!({})).await; assert!(ok, "{st}");
+    let sp = &st["spent"]; let w = &sp["byRole"]["worker"];
+    for k in ["totalNano", "byRole", "byProvider", "orchestrator", "validators"] { assert!(!sp[k].is_null(), "{k}: {st}") }
+    assert!(w["threads"] == 1 && n(&w["turns"]) >= 1 && n(&w["tokens"]) > 0 && w["nano"].is_u64(), "the task's one thread and what it used: {st}");
+    assert_eq!(w["unpriced"].as_bool(), Some(n(&w["nano"]) == 0), "tokens with no dollars for them are marked, never shown as free: {st}");
+    assert!(sp["validators"]["threads"] == 1 && sp["byRole"]["validator"] == sp["validators"], "the validator at work is counted: {st}");
+    assert!(sp["orchestrator"]["threads"] == 1 && sp["byRole"]["orchestrator"] == sp["orchestrator"], "and the orchestrator's own thread: {st}");
+    assert!(sp["byProvider"]["codex"]["threads"] == 3 && sp["byProvider"].as_object().is_some_and(|o| o.len() == 1), "every thread of it runs on codex: {st}");
+    let total: u64 = sp["byRole"].as_object().unwrap().values().map(|r| n(&r["nano"])).sum();
+    assert!(n(&sp["totalNano"]) == total && st["spentNano"] == sp["totalNano"] && total < 5_000_000_000, "the total is every role's; what the orchestrator had spent before the mission is not in it: {st}");
+    assert!(st["budgetLeftNano"].is_null(), "no budget, so nothing is left of one: {st}");
+    // what is left: a list, of the accounts its roles run on only, each with what its provider reports or null
+    let left = st["left"].as_array().cloned().unwrap_or_else(|| panic!("left is a list: {st}"));
+    let cx = left.iter().find(|r| r["provider"] == "codex").unwrap_or_else(|| panic!("the codex login is listed: {st}"));
+    assert!(left.iter().all(|r| r["provider"] == "codex"), "no account of a provider the mission does not run on: {st}");
+    assert!(cx["label"].is_string() && (cx["remainingPercent"].is_number() || cx["remainingPercent"].is_null()) && cx["held"].is_boolean() && cx["heldUntil"].is_u64() && cx["windows"].is_array(), "{cx}");
+    // a task's or validator's thread reads the same
+    let (ok, st) = call(&ag, &val, "mission_status", json!({})).await; assert!(ok && st["spent"]["byRole"]["worker"]["threads"] == 1 && st["left"].is_array(), "{st}");
+    // both are kept beside the mission by the pump, for the person's panel
+    let key = mission::spend_key(&m.id);
+    let ev = until(&hub, 0, 60, |ev| serde_json::from_str::<Value>(&setting(ev, &key)).is_ok_and(|v| v["byRole"]["validator"]["threads"] == 1)).await;
+    let kept: Value = serde_json::from_str(&setting(&ev, &key)).unwrap_or_default();
+    assert!(kept["byRole"]["validator"]["threads"] == 1 && kept["byRole"]["worker"]["threads"] == 1 && kept["orchestrator"]["threads"] == 1, "the spend by role: {kept}");
+    let kept: Value = serde_json::from_str(&setting(&ev, &mission::left_key(&m.id))).unwrap_or_default();
+    assert!(kept.as_array().is_some_and(|l| l.iter().any(|r| r["provider"] == "codex")), "what is left: {kept}");
+    // it passes and is done: it says what it spent, and what its orchestrator's thread uses afterwards is not the mission's
+    let (ok, r) = call(&ag, &val, "mission_verdict", json!({"failed":[]})).await; assert!(ok, "{r}");
+    let ev = said_when(&hub, "Mission complete").await; assert!(said(&ev).iter().any(|t| t.starts_with("Mission complete: every milestone passed its validation. Spent ")), "{:?}", said(&ev));
+    hub.commit(&usage_ev(T1, "after", 7_000_000_000)).await.unwrap();
+    std::fs::write(sd.join("release"), "").unwrap();
+    let ev = until(&hub, 0, 60, |ev| count(ev, "TaskDelivered") == 2).await; assert_eq!(count(&ev, "TaskDelivered"), 2, "the validator's task ends");
+    let (ok, st) = call(&ag, T1, "mission_status", json!({})).await;
+    assert!(ok && st["state"] == "done" && st["next"] == "done" && st["spentNano"].as_u64().is_some_and(|x| x < 5_000_000_000) && st["spent"]["orchestrator"]["threads"] == 1, "{st}");
+    ag.shutdown();
+}
+
+/// The budget is held against what all the mission's threads have spent by now, read each time the mission is pumped (the tick does
+/// it every minute): what a task at work has spent stops the mission though no task has recorded anything yet.
+#[tokio::test(flavor = "multi_thread")] async fn the_budget_counts_what_no_task_recorded() {
+    let (hub, ag, sd) = mission_up("mi22", |w| codex_log(w)).await;
+    let ask = scoped(&hub, &ag, json!({"budget_usd": 2}), json!([{"id":"w1","role":"worker","prompt":"ZQWAIT do the work.","asserts":["VAL-A-001"]}])).await;
+    ag.answer(&ask, APPROVE_YES).await.unwrap();
+    let m = mission_when(&hub, "the task is at work", |m| m.task("w1").is_some_and(|t| t.state == TaskState::Running)).await; let w1 = thread_of(&m, "w1");
+    assert!(m.state == State::Running && m.budget_nano == 2_000_000_000 && m.spent_all() < m.budget_nano, "{m:?}");
+    // the task's provider says its turn cost $3 so far; the tick looks at the mission
+    hub.commit(&usage_ev(&w1, "k1", 3_000_000_000)).await.unwrap();
+    ag.mission_tick().await;
+    let ev = said_when(&hub, "the mission's budget is spent").await; let m = mission_in(&ev).unwrap();
+    assert!(m.state == State::Paused && m.why == "the mission's budget is spent" && m.seen_nano >= 3_000_000_000 && m.spent_nano() < 2_000_000_000, "paused on the reading, not on what its task recorded: {m:?}");
+    let kept: Value = serde_json::from_str(&setting(&ev, &mission::spend_key(&m.id))).unwrap_or_default();
+    assert!(kept["byRole"]["worker"]["nano"].as_u64().is_some_and(|x| x >= 3_000_000_000) && kept["byRole"]["worker"]["unpriced"] == false, "the panel's record has the task's spend: {kept}");
+    let (ok, st) = call(&ag, T1, "mission_status", json!({})).await;
+    assert!(ok && st["next"] == "paused: the mission's budget is spent" && st["budgetLeftNano"] == 0 && st["spentNano"].as_u64().is_some_and(|x| x >= 3_000_000_000), "{st}");
+    std::fs::write(sd.join("go"), "").unwrap(); ag.shutdown();
+}
+
+/// The note that hands a round's reports to the orchestrator also says what the mission has spent so far against its budget and what
+/// its accounts have left, after the reports and before the instruction that ends the note.
+#[tokio::test(flavor = "multi_thread")] async fn a_rounds_note_says_what_was_spent_and_what_is_left() {
+    let (hub, ag, _sd) = mission_up("mi23", |w| codex_log(w)).await;
+    let (ok, r) = call(&ag, T1, "mission_create", json!({"brief":"A small board.","budget_usd":50,"roles":{"worker":{"provider":"codex"},"validator":{"provider":"codex","read_only":true}}})).await; assert!(ok, "{r}");
+    let (ok, r) = call(&ag, T1, "mission_contract", json!({"markdown":"- VAL-A-001: it works (try it)."})).await; assert!(ok, "{r}");
+    let (ok, r) = call(&ag, T1, "mission_plan", json!({"milestones":[{"id":"M1","rounds":true,"gates":["validator"],"tasks":[{"id":"a1","role":"worker","prompt":"Do the work.","asserts":["VAL-A-001"]}]}]})).await; assert!(ok, "{r}");
+    let open = open_approval(&hub).await; assert_eq!(open.len(), 1, "one approval is open");
+    let ev = log_from(&hub, 0).await; let ask = ev.iter().find(|e| is(e, "AskOpened") && e["tool"] == APPROVE_TOOL).expect("the person is asked");
+    assert!(ask["detail"].as_str().unwrap().contains("\n\nThe budget counts every thread of the mission: its tasks, its validators and this thread since the mission was created."), "the person approves a budget knowing what it counts: {ask}");
+    ag.answer(&open[0], APPROVE_YES).await.unwrap();
+    let ev = until(&hub, 0, 90, |ev| told(ev).len() == 1).await;
+    let note = told(&ev).first().cloned().cloned().unwrap_or_else(|| panic!("no round note: {:?}", said(&ev))); let text = note["text"].as_str().unwrap();
+    assert!(text.contains("\n\nSpent so far: $") && text.contains(" of $50.00.") && text.contains(" Left: codex: "), "{text}");
+    let (line, last) = (text.find("\n\nSpent so far: $").unwrap(), text.find("\n\nOpen issues not yet answered: none.\nNow either plan the next round (mission_round").unwrap_or_else(|| panic!("the instruction: {text}")));
+    assert!(text.find("--- a1 ---").is_some_and(|at| at < line) && line < last && text.ends_with("The next round would be round 2 of at most 12."), "after the reports, before the instruction, which stays the note's last word: {text}");
+    ag.shutdown();
+}
+
+/// What a button of the mission's rows sends for the person: the hub's own request (`mission.control`), which no tool of an agent reaches.
+async fn person(hub: &Arc<Hub>, action: &str, value: &str) -> Value { rpc(hub, "mission.control", json!({"thread":T1,"action":action,"value":value})).await }
+fn refused(r: &Value, why: &str) -> bool { r["ok"] == false && r["error"].as_str().unwrap_or("").contains(why) }
+
+/// The person's own controls of a mission, from the panel of its orchestrator's thread. Their pause holds against the orchestrator,
+/// which may neither resume it nor retry into it; their resume sets it going again; their stop, which only a paused mission takes,
+/// ends it for good: the thread at work is stopped, nothing is planned or started after it, the orchestrator is sent nothing, every
+/// tool of the mission answers in the same words that it was stopped, and the thread may then lead a new mission.
+#[tokio::test(flavor = "multi_thread")] async fn the_person_pauses_resumes_and_stops() {
+    let (hub, ag, sd) = mission_up("mi24", |w| codex_log(w)).await;
+    let r = person(&hub, "pause", "").await; assert!(refused(&r, "this thread leads no mission"), "{r}");
+    let ask = scoped(&hub, &ag, json!({"budget_usd": 50}), json!([{"id":"w1","role":"worker","prompt":"ZQWAIT do the work.","asserts":["VAL-A-001"]}, {"id":"w2","role":"worker","prompt":"Then this.","needs":["w1"]}])).await;
+    // a plan that waits for approval is answered where it is asked: there is nothing to pause or to stop yet
+    let r = person(&hub, "stop", "").await; assert!(refused(&r, "answer it there"), "{r}");
+    let r = person(&hub, "pause", "").await; assert!(refused(&r, "the mission is not running (awaiting)"), "{r}");
+    ag.answer(&ask, APPROVE_YES).await.unwrap();
+    let m = mission_when(&hub, "the task is at work", |m| m.task("w1").is_some_and(|t| t.state == TaskState::Running)).await; let (id, w1) = (m.id.clone(), thread_of(&m, "w1"));
+    let k = task_id_of(&log_from(&hub, 0).await, &w1); assert!(!k.is_empty());
+    // a running mission is not stopped by one press, and a row drawn for another mission acts on nothing
+    let r = person(&hub, "stop", &id).await; assert!(refused(&r, "pause the mission first"), "{r}");
+    let r = person(&hub, "pause", "mi-of-another-day").await; assert!(refused(&r, "an earlier mission"), "{r}");
+    // the person's pause: said in the thread as a line, the orchestrator is sent nothing, and the task at work stays at work
+    assert_eq!(person(&hub, "pause", &id).await["ok"], true);
+    let ev = said_when(&hub, "Mission paused by you").await; let m = mission_in(&ev).unwrap();
+    assert!(m.state == State::Paused && m.by_person && m.why == "paused by you" && m.task("w1").unwrap().state == TaskState::Running && told(&ev).is_empty(), "{m:?}");
+    // it is theirs to resume: the orchestrator's resume and its retry are refused and change nothing, and its status says whose pause it is
+    let (ok, r) = call(&ag, T1, "mission_control", json!({"action":"resume"})).await; assert!(!ok && err(&r).contains("only they resume it"), "{r}");
+    let (ok, r) = call(&ag, T1, "mission_control", json!({"action":"retry","task":"w1"})).await; assert!(!ok && err(&r).contains("only they resume it"), "{r}");
+    let (ok, r) = call(&ag, T1, "mission_control", json!({"action":"stop"})).await; assert!(!ok && err(&r).contains("unknown action"), "stopping is not the orchestrator's: {r}");
+    let (ok, st) = call(&ag, T1, "mission_status", json!({})).await;
+    assert!(ok && st["state"] == "paused" && st["by_person"] == true && st["next"].as_str().is_some_and(|t| t.starts_with("paused by the person: only they resume it")), "{st}");
+    assert!(mission_in(&log_from(&hub, 0).await).is_some_and(|m| m.state == State::Paused && m.by_person), "still the person's pause");
+    // the person resumes it; a pause of the orchestrator's own is not theirs alone, and they resume that too
+    assert_eq!(person(&hub, "resume", &id).await["ok"], true);
+    let ev = said_when(&hub, "Mission resumed by you.").await; assert!(mission_in(&ev).is_some_and(|m| m.state == State::Running && !m.by_person));
+    let (ok, r) = call(&ag, T1, "mission_control", json!({"action":"pause"})).await; assert!(ok && r["state"] == "paused" && r["by_person"] == false, "{r}");
+    assert_eq!(person(&hub, "resume", &id).await["ok"], true);
+    // a budget is raised while it runs, by an amount and not by a word
+    let r = person(&hub, "budget", "lots").await; assert_eq!(r["ok"], false, "{r}");
+    assert_eq!(person(&hub, "budget", "75").await["ok"], true);
+    let m = mission_in(&log_from(&hub, 0).await).unwrap(); assert!(m.state == State::Running && m.budget_nano == 75_000_000_000, "{m:?}");
+    // paused again, the person stops it for good: the thread at work is cancelled as the hub's task it is, and its end is that task's record only
+    assert_eq!(person(&hub, "pause", &id).await["ok"], true);
+    assert_eq!(person(&hub, "stop", &id).await["ok"], true);
+    let m = mission_when(&hub, "the stopped thread's end is recorded", |m| m.state == State::Stopped && m.task("w1").is_some_and(|t| t.state == TaskState::Failed)).await;
+    assert!(m.why == "stopped by you" && m.outbox.is_empty() && !m.by_person && m.task("w2").unwrap().state == TaskState::Pending, "{m:?}");
+    let ev = until(&hub, 0, 3, |ev| says(ev, "task w1 failed")).await;
+    assert!(!says(&ev, "task w1 failed") && says(&ev, "Mission stopped by you: nothing more of it runs. Its thread at work is being stopped."), "a failed task of a stopped mission asks the person nothing: {:?}", said(&ev));
+    assert!(ev.iter().any(|e| is(e, "TaskStateSet") && e["task"] == k.as_str() && e["state"] == "cancelled"), "its thread was cancelled");
+    assert!(ev.iter().any(|e| is(e, "ThreadSettled") && e["id"] == w1.as_str()), "and settled: what it still owned starts no turn in it");
+    assert_eq!((count(&ev, "TaskDelegated"), told(&ev).len()), (1, 0), "nothing started after the stop, and the orchestrator was sent nothing");
+    assert!(setting(&ev, &format!("mission.done.{id}")) == "1" && !setting(&ev, &mission::spend_key(&id)).is_empty(), "what it spent is kept as it stood when it was stopped");
+    std::fs::write(sd.join("go"), "").unwrap();
+    // every tool of the mission answers in the same plain words, a verdict from a thread of it too; its status says it is over
+    for (tool, a) in [("mission_control", json!({"action":"resume"})), ("mission_control", json!({"action":"retry","task":"w1"})), ("mission_fix", json!({"milestone":"M1","tasks":[]})),
+        ("mission_round", json!({"milestone":"M1","tasks":[]})), ("mission_close", json!({"milestone":"M1"})), ("mission_plan", json!({"milestones":[]})), ("mission_contract", json!({"markdown":"- VAL-B-001: it works."}))] {
+        let (ok, r) = call(&ag, T1, tool, a).await; assert!(!ok && err(&r) == crate::missions::STOPPED, "{tool}: {r}");
+    }
+    let (ok, r) = call(&ag, &w1, "mission_verdict", json!({"failed":[]})).await; assert!(!ok && err(&r) == crate::missions::STOPPED, "{r}");
+    let (ok, st) = call(&ag, T1, "mission_status", json!({})).await;
+    assert!(ok && st["state"] == "stopped" && st["next"].as_str().is_some_and(|t| t.starts_with("stopped by the person for good")), "{st}");
+    let r = person(&hub, "resume", &id).await; assert!(refused(&r, "you stopped this mission for good"), "{r}");
+    assert!(mission_in(&log_from(&hub, 0).await).is_some_and(|m| m.state == State::Stopped), "nothing sets it going again");
+    // and the thread may lead a new mission
+    let (ok, r) = call(&ag, T1, "mission_create", json!({"brief":"Another board.","roles":{"worker":{"provider":"codex"},"validator":{"provider":"codex","read_only":true}}})).await;
+    assert!(ok && r["missionId"].as_str().is_some_and(|n| n != id), "{r}");
+    ag.shutdown();
+}
+
+/// The two pauses the person ends with a button of their own. A failed task is run again from its row, in a fresh thread, and the
+/// mission goes on. A spent budget is raised, to more than was spent, and the mission goes on; no tool of the orchestrator's raises one.
+#[tokio::test(flavor = "multi_thread")] async fn the_person_retries_a_failed_task_and_raises_a_spent_budget() {
+    let (hub, ag, sd) = mission_up("mi25", |w| codex_log(w)).await;
+    let ask = scoped(&hub, &ag, json!({"budget_usd": 2}), json!([{"id":"w1","role":"worker","prompt":"ZQFAIL do the work.","asserts":["VAL-A-001"]}, {"id":"w2","role":"worker","prompt":"ZQWAIT then this.","needs":["w1"]}])).await;
+    ag.answer(&ask, APPROVE_YES).await.unwrap();
+    // the line that says it paused names the button
+    let ev = said_when(&hub, "Mission paused: task w1 failed.").await; let m = mission_in(&ev).unwrap(); let first = thread_of(&m, "w1");
+    assert!(says(&ev, "Mission paused: task w1 failed. Retry on the task's row in this thread's panel runs it again in a fresh thread"), "{:?}", said(&ev));
+    let r = person(&hub, "retry", "w2").await; assert!(refused(&r, "did not fail"), "{r}");
+    assert_eq!(person(&hub, "retry", "w1").await["ok"], true);
+    let m = mission_when(&hub, "the task ran again and the next is at work", |m| done(m, "w1") && m.task("w2").is_some_and(|t| t.state == TaskState::Running)).await;
+    assert!(m.state == State::Running && thread_of(&m, "w1") != first && m.task("w1").unwrap().past == [first.clone()], "{m:?}");
+    let ev = log_from(&hub, 0).await; assert!(says(&ev, "Task w1 runs again in a fresh thread, as you asked. The mission goes on.") && told(&ev).is_empty(), "{:?}", said(&ev));
+    // the task at work has cost $3 of a budget of $2: the mission pauses, and the line names the button and the budget it sets
+    let w2 = thread_of(&m, "w2"); hub.commit(&usage_ev(&w2, "k1", 3_000_000_000)).await.unwrap(); ag.mission_tick().await;
+    let ev = said_when(&hub, "Mission paused: the mission's budget is spent. Raise budget in this thread's panel sets it to $").await; let m = mission_in(&ev).unwrap();
+    assert!(m.budget_paused() && m.spent_all() >= 3_000_000_000 && m.raise_to() > m.spent_all(), "{m:?}");
+    // no tool of the orchestrator's raises it; the person's new budget must be more than what is spent; then the mission runs on
+    let (ok, r) = call(&ag, T1, "mission_control", json!({"action":"budget","task":"9"})).await; assert!(!ok && err(&r).contains("unknown action"), "{r}");
+    let r = person(&hub, "budget", "2.50").await; assert!(refused(&r, "a budget below what is spent"), "{r}");
+    let to = m.raise_to(); assert_eq!(person(&hub, "budget", &(to / 1_000_000_000).to_string()).await["ok"], true, "the figure the button carries");
+    let m = mission_when(&hub, "the raise set it going", |m| m.state == State::Running).await; assert_eq!(m.budget_nano, to);
+    let ev = log_from(&hub, 0).await; assert!(says(&ev, "Budget raised to $") && told(&ev).is_empty(), "{:?}", said(&ev));
+    std::fs::write(sd.join("go"), "").unwrap();
+    let m = mission_when(&hub, "it goes on to its validator", |m| done(m, "w2") && !m.milestones[0].validator.is_empty()).await; assert_eq!(m.state, State::Running);
+    ag.shutdown();
+}
+
+/// A task whose thread stopped without ending pauses the mission (the tick finds it). By the record it has not failed, so the
+/// orchestrator cannot have it run again; the person can, from its row: that run is given up and stopped, the task runs again in a
+/// fresh thread, and the end of the run that was given up changes nothing.
+#[tokio::test(flavor = "multi_thread")] async fn the_person_gives_up_a_run_that_stopped_without_ending() {
+    let child = tid(1);
+    let w1 = Task { id: "w1".into(), role: "worker".into(), prompt: "First.".into(), asserts: vec!["VAL-A-001".into()], state: TaskState::Running, thread: child.clone(), ..Default::default() };
+    let m = kept(State::Running, vec![w1]);
+    let extra = ev_line(json!({"$":"SettingSet","key":format!("mission.of.{child}"),"value":"miA","at":1700000051}))
+        + &ev_line(json!({"$":"TaskDelegated","task":"k1","parent":T1,"child":child,"depth":1,"provider":"codex","model":"","at":1700000052}))
+        + &ev_line(json!({"$":"TaskStateSet","task":"k1","state":"running","summary":"","at":1700000052}));
+    let (hub, ag, _sd) = mission_up("mi26", |w| kept_log(w, 2, &m, &extra)).await;
+    for _ in 0..3 { ag.mission_tick().await }
+    let ev = said_when(&hub, "Or press Retry on the task's row there: it is run again in a fresh thread.").await;
+    assert!(mission_in(&ev).is_some_and(|m| m.state == State::Paused && m.why == "task w1 stopped without ending"), "{:?}", said(&ev));
+    let (ok, r) = call(&ag, T1, "mission_control", json!({"action":"retry","task":"w1"})).await; assert!(!ok && err(&r).contains("did not fail"), "by the record it is still at work: {r}");
+    assert_eq!(person(&hub, "retry", "w1").await["ok"], true);
+    let m = mission_when(&hub, "the task ran again in a fresh thread", |m| done(m, "w1")).await;
+    assert!(m.state == State::Running && thread_of(&m, "w1") != child && m.task("w1").unwrap().past == [child.clone()], "{m:?}");
+    let ev = log_from(&hub, 0).await;
+    assert!(ev.iter().any(|e| is(e, "TaskStateSet") && e["task"] == "k1" && e["state"] == "cancelled"), "the run that was given up is stopped");
+    // (the second delegation is the fresh run; the validator's, which follows it, may be in the log by now)
+    assert!(count(&ev, "TaskDelegated") >= 2 && told(&ev).is_empty() && !says(&ev, "task w1 failed"), "its end failed nothing: {:?}", said(&ev));
+    ag.shutdown();
+}
