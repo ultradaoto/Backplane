@@ -353,7 +353,7 @@ while True:
         m_plan = [
             {"id": "M1", "title": "Schematic", "gates": ["erc_zero", "validator"], "tasks": [
                 {"id": "s1", "role": "schematic", "title": "Power", "prompt": "Draw the power sheet.", "files": ["power.kicad_sch"], "asserts": ["VAL-SCH-001"]},
-                {"id": "s2", "role": "schematic", "title": "MCU", "prompt": "Draw the MCU sheet.", "files": ["mcu.kicad_sch"]},
+                {"id": "s2", "role": "schematic", "title": "MCU", "prompt": "Draw the MCU sheet.", "files": ["mcu-pins.csv"]},
                 {"id": "s3", "role": "schematic", "title": "Regulator to MCU", "prompt": "Wire the regulator to the MCU.", "files": ["power.kicad_sch"], "asserts": ["VAL-SCH-002"], "needs": ["s1"]}]},
             {"id": "M2", "title": "Layout", "gates": ["drc_zero", "unrouted_zero", "validator"], "tasks": [
                 {"id": "l1", "role": "layout", "title": "Outline", "prompt": "Draw the outline.", "files": ["board.kicad_pcb"], "asserts": ["VAL-PCB-001"], "needs": ["s3"]}]},

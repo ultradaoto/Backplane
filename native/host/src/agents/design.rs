@@ -62,6 +62,15 @@ impl Agents {
         if crate::copy::on() || crate::files::kicad::ipc::is_read(ty) || crate::files::kicad::ipc::is_sim(ty) { return Ok(routed) }
         let doc = kc::doc_of(&routed);
         if doc.is_empty() || kc::split_worktree(&doc).is_some() { return Ok(routed) } // none (the IPC check names that), or an explicit experiment copy
+        // A mission's thread writes only the documents its plan gave it, and a validator none (missions.rs `may_write`): asked before the
+        // co-editing shortcut, so it holds where no lock is taken too. What a review may still send (opening a document, the view, the
+        // checks, an export) changes no design: a task opens and checks any document, whoever writes it.
+        let bound = !self.world().await.setting(&super::mission::of_key(thread)).is_empty();
+        if bound && !super::snapguard::review_allows(ty) {
+            // a project's own file stands for its board or its schematic
+            let docs: Vec<String> = if kc::is_document(&routed) { vec![doc.clone()] } else { let (_, f) = kc::for_pro(&routed); [f.pcb, f.sch].into_iter().filter(|d| !d.is_empty()).collect() };
+            if let Some(why) = self.doc_scope(thread, &docs).await { return Err(why) }
+        }
         // A co-editing KiCad has the document open: agents and the person edit it live, together (docs/kicad-coedit.md); only
         // whole-document commands still take the lock (an annotation or a netlist import rewrites everything).
         if crate::files::kicad::ipc::coedit_live(&routed) && !structural(ty) { return Ok(routed) }
@@ -90,6 +99,39 @@ impl Agents {
             }
             r => r,
         }
+    }
+    /// Why this thread's mission keeps it from a write to one of `docs` (boards or schematics, absolute, main's copy; None: it does
+    /// not, or the thread is in no mission, which is all a plain thread costs here): `mission_scope`, with the folders a plan names its
+    /// files from, the thread's own and its project's main checkout. Asked by every write of a document the hub itself makes: a KiCad
+    /// command (`kicad_gate`), a tool that rewrites a board's file (`board_write_gate`) and `files_write` (agents/mcp.rs).
+    pub async fn doc_scope(&self, thread: &str, docs: &[String]) -> Option<String> {
+        if self.world().await.setting(&super::mission::of_key(thread)).is_empty() { return None }
+        let cwd = self.world().await.cwd(thread);
+        let roots = [cwd, self.main_root(thread).await];
+        self.mission_scope(thread, docs, &roots).await
+    }
+    /// Before a tool that rewrites a board's file itself (`restore`, `copy_items`, `board_from_schematic`; `board`: the file, absolute,
+    /// as the tool resolves it; `rolls_back`: the label of the checkpoint the tool puts back, which rewrites the schematic of the same
+    /// name too, as `restore` does). A read-only thread is refused in the snapshot guard's words, and the board goes through the gate
+    /// of an agent's KiCad write (`kicad_gate_take`): its lock is taken for this thread when nobody holds it, a board another thread
+    /// holds is refused with its holder's name, and a mission's thread is kept to its plan's files. No snapshot is taken
+    /// (`write_guard`): the tools keep their own checkpoints. The gate may wait for the lock (LOCK_WAIT_TIMEOUT): never asked under a
+    /// lock of the hub's.
+    pub async fn board_write_gate(self: &Arc<Self>, thread: &str, board: &str, rolls_back: Option<&str>) -> Result<(), String> {
+        if crate::copy::on() || board.is_empty() { return Ok(()) } // (no path: the tool itself says what it needs)
+        if self.in_review(thread).await { return Err(crate::files::snapshot::review_refusal(board.rsplit('/').next().unwrap_or(board))) }
+        if let Some((label, sch)) = rolls_back.zip(board.strip_suffix(".kicad_pcb").map(|stem| format!("{stem}.kicad_sch")).filter(|s| std::path::Path::new(s).is_file())) {
+            // the schematic it would roll back is another thread's to write just now: refused as a write of it is (nobody's: no lock is taken for it)
+            let doc = kc::route(&sch);
+            if let Err(why) = self.doc_gate(thread, &doc).await { if !why.starts_with("writes to") { return Err(why) } }
+            // nor does a mission's thread undo, behind its back, what another task has since written to a schematic that is not its own
+            // to write. A checkpoint that leaves the schematic as it is (a layout task's own, of a moment ago) is restored as ever.
+            if let Some(why) = self.doc_scope(thread, &[doc]).await {
+                let name = sch.rsplit('/').next().unwrap_or(&sch);
+                if crate::files::kicad::checkpoint::would_change(std::path::Path::new(board), label, name) { return Err(format!("this restore would also put {name} back as the checkpoint has it, and it has changed since. {why}")) }
+            }
+        }
+        self.kicad_gate_take(thread, board, "kiapi.common.commands.SaveDocument").await.map(|_| ())
     }
     /// One command of an agent's for the project's KiCad: the approval refusals, the document's gate, the command, and a save's commit
     /// to main. Ok is `kicad_ipc`'s answer ({type, message, ...}).

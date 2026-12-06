@@ -1889,6 +1889,105 @@ async fn lock_now(ag: &Arc<Agents>, name: &str) -> Value { ag.tool_lock_list().a
     assert!(!ok, "{r}"); assert!(lock_now(&ag, &sch_lock).await["holder"].is_null(), "{}", lock_now(&ag, &sch_lock).await);
     ag.shutdown();
 }
+/// `restore` rewrites a board's file itself, with no KiCad: a read-only thread (an analyst, a validator, a review) is refused it in the
+/// snapshot guard's words and takes no lock; while another thread writes the schematic it would roll back, it is refused with that
+/// thread's name; a plain thread restores as before, and the board is its own to write for the turn.
+#[tokio::test(flavor = "multi_thread")] async fn restore_is_refused_in_a_read_only_thread() {
+    let seed = |w: &Path| { for f in ["main.kicad_pro", "main.kicad_pcb", "main.kicad_sch"] { std::fs::write(w.join(f), "first").unwrap() } format!("{}\n", json!({"$":"SettingSet","key":format!("review.ro.{T3}"),"value":"pin","at":1700000005})) };
+    let (_hub, ag, _h, w) = locks_up("brestore", seed).await;
+    let root = w.to_str().unwrap().to_string(); let board = format!("{root}/main.kicad_pcb");
+    let (name, sch_lock) = (crate::files::kicad::canonical::doc_lock(&board), crate::files::kicad::canonical::doc_lock(&format!("{root}/main.kicad_sch")));
+    crate::files::kicad::checkpoint::save_checkpoint(Path::new(&board), "base").unwrap(); std::fs::write(&board, "second").unwrap();
+    let restore = json!({"name":"restore","arguments":{"board":"main.kicad_pcb","label":"base"}});
+    assert!(ag.in_review(T3).await && !ag.in_review(T1).await, "T3 was started read-only");
+    let (st, r) = rpc_mcp(&ag, T3, "", "tools/call", restore.clone()).await; assert_eq!(st, 200, "{r}");
+    assert!(r["result"]["isError"] == true && tool_text(&r)["error"].as_str().is_some_and(|e| e.starts_with("Refused: this thread is in review mode") && e.contains("main.kicad_pcb was not changed")), "{r}");
+    assert_eq!(std::fs::read_to_string(&board).unwrap(), "second", "the board is as it was"); assert!(lock_now(&ag, &name).await["holder"].is_null(), "a refused thread holds nothing");
+    // another thread is writing the schematic of the same name, which a restore rolls back with the board
+    assert!(ag.tool_lock_acquire(T2, &json!({"name":sch_lock})).await.1["held"] == true);
+    let (_, r) = rpc_mcp(&ag, T1, "", "tools/call", restore.clone()).await;
+    assert!(r["result"]["isError"] == true && tool_text(&r)["error"].as_str().is_some_and(|e| e.contains(&sch_lock) && e.contains("read only")), "{r}");
+    assert_eq!(std::fs::read_to_string(&board).unwrap(), "second"); assert!(lock_now(&ag, &name).await["holder"].is_null(), "and the board's lock was not taken for nothing");
+    assert_eq!(ag.doc_locks_free(T2).await, vec![sch_lock.clone()]);
+    // a plain thread: restored as before, and the board is its own to write until its turn ends
+    let (st, r) = rpc_mcp(&ag, T1, "", "tools/call", restore).await; assert_eq!(st, 200, "{r}");
+    assert!(r["result"]["isError"] == false && tool_text(&r)["restored_label"] == "base", "{r}");
+    assert_eq!(std::fs::read_to_string(&board).unwrap(), "first"); assert_eq!(lock_now(&ag, &name).await["holder"]["id"], T1);
+    assert!(lock_now(&ag, &sch_lock).await["holder"].is_null(), "the schematic's lock is asked about, never taken");
+    ag.shutdown();
+}
+/// `copy_items` rewrites its destination board's file: it passes the board's gate first, as a KiCad write does. A board another thread
+/// holds is refused with its holder's name and nobody is queued; a dry run writes nothing, so it asks nothing; the holder passes; and
+/// a board nobody holds is taken for the caller on the spot.
+#[tokio::test(flavor = "multi_thread")] async fn copy_items_takes_the_boards_gate() {
+    let seed = |w: &Path| { for f in ["main.kicad_pro", "main.kicad_pcb", "from.kicad_pcb"] { std::fs::write(w.join(f), "(kicad_pcb)").unwrap() } String::new() };
+    let (_hub, ag, _h, w) = locks_up("bcopy", seed).await;
+    let board = format!("{}/main.kicad_pcb", w.to_str().unwrap()); let name = crate::files::kicad::canonical::doc_lock(&board);
+    let copy = |dry: bool| json!({"name":"copy_items","arguments":{"from_board":"from.kicad_pcb","to_board":"main.kicad_pcb","dry_run":dry}});
+    // the gate's own refusal, told from whatever the tool itself answers about these two empty boards
+    let gated = |r: &Value| tool_text(r)["error"].as_str().is_some_and(|e| e.contains(&name) && e.contains("read only"));
+    assert!(ag.tool_lock_acquire(T2, &json!({"name":name})).await.1["held"] == true);
+    let (st, r) = rpc_mcp(&ag, T1, "", "tools/call", copy(false)).await; assert_eq!(st, 200, "{r}");
+    assert!(r["result"]["isError"] == true && gated(&r), "another thread holds the board: {r}");
+    assert_eq!(lock_now(&ag, &name).await["waiters"].as_array().map_or(0, |w| w.len()), 0, "nobody is queued behind its back");
+    let (_, r) = rpc_mcp(&ag, T1, "", "tools/call", copy(true)).await; assert!(!gated(&r), "a dry run writes nothing: {r}");
+    let (_, r) = rpc_mcp(&ag, T2, "", "tools/call", copy(false)).await; assert!(!gated(&r), "the holder writes its board: {r}");
+    assert_eq!(ag.doc_locks_free(T2).await, vec![name.clone()]); assert!(lock_now(&ag, &name).await["holder"].is_null());
+    let (_, r) = rpc_mcp(&ag, T1, "", "tools/call", copy(false)).await; assert!(!gated(&r), "{r}");
+    assert_eq!(lock_now(&ag, &name).await["holder"]["id"], T1, "a free board is taken for the thread that writes it");
+    ag.shutdown();
+}
+/// A mission's threads at the gate of a KiCad write: a task's thread writes the documents of its plan's files and no other, the
+/// milestone's validator none, and what changes no design (opening a document) is refused to neither; the orchestrator's own thread,
+/// which runs no task, is held to nothing. A refusal takes no lock. A file the plan names by its whole path is that document all the
+/// same, and a task's restore of its board does not roll back a schematic that is not its own and has changed since the checkpoint.
+#[tokio::test(flavor = "multi_thread")] async fn a_missions_thread_is_kept_to_its_plans_files_at_the_gate() {
+    use crate::missions::{Milestone, Mission, State, Task, TaskState};
+    let seed = |w: &Path| { for f in ["main.kicad_pro", "main.kicad_pcb", "main.kicad_sch"] { std::fs::write(w.join(f), "x").unwrap() } String::new() };
+    let (_hub, ag, _h, w) = locks_up("bscope", seed).await;
+    let root = w.to_str().unwrap().to_string(); let (board, sch) = (format!("{root}/main.kicad_pcb"), format!("{root}/main.kicad_sch"));
+    // T1 orchestrates, T2 runs the schematic's task, T3 validates (the mission waits for a decision: nothing of it moves meanwhile)
+    let task = Task { id: "s1".into(), role: "worker".into(), files: vec!["main.kicad_sch".into()], thread: T2.into(), state: TaskState::Running, ..Default::default() };
+    let m = Mission { id: "mi-gate".into(), thread: T1.into(), state: State::Paused, milestones: vec![Milestone { id: "M1".into(), tasks: vec![task], validator: T3.into(), ..Default::default() }], ..Default::default() };
+    let set = |k: String, v: String| json!({"$":"SettingSet","key":k,"value":v,"at":now_s()});
+    let mut ev = vec![set(crate::agents::mission::key(&m.id), serde_json::to_string(&m).unwrap())];
+    for t in [T1, T2, T3] { ev.push(set(crate::agents::mission::of_key(t), m.id.clone())) }
+    ag.commit_events(ev).await;
+    let write = "kiapi.board.commands.CreateItems";
+    let why = ag.kicad_gate(T2, &board, write).await.unwrap_err();
+    assert!(why.starts_with("mission task s1 may write only: main.kicad_sch. main.kicad_pcb is in no task's files: leave it as it is"), "{why}");
+    assert!(ag.kicad_gate(T2, &sch, write).await.unwrap_err().starts_with("writes to"), "its own sheet: only the lock is asked for");
+    assert!(ag.kicad_gate(T2, &board, "kiapi.common.commands.OpenDocument").await.unwrap_err().starts_with("writes to"), "opening a document changes none");
+    assert_eq!(ag.kicad_gate(T2, &board, "kiapi.board.commands.GetItems").await.unwrap(), board, "and a read is free");
+    assert!(ag.kicad_gate(T3, &sch, write).await.unwrap_err().starts_with("a validator changes nothing"));
+    assert!(ag.kicad_gate(T1, &board, write).await.unwrap_err().starts_with("writes to"), "the orchestrator's own thread runs no task");
+    // an agent's own call: the refusal is not a lock's, so no lock is taken for it; the task's own document is taken on the spot
+    let (name, sch_lock) = (crate::files::kicad::canonical::doc_lock(&board), crate::files::kicad::canonical::doc_lock(&sch));
+    assert!(ag.kicad_gate_take(T2, &board, write).await.unwrap_err().starts_with("mission task s1")); assert!(lock_now(&ag, &name).await["holder"].is_null());
+    assert_eq!(ag.kicad_gate_take(T2, &sch, write).await.unwrap(), sch); assert_eq!(lock_now(&ag, &sch_lock).await["holder"]["id"], T2);
+    // the tools that rewrite a board's file go through the same gate
+    let (_, r) = rpc_mcp(&ag, T2, "", "tools/call", json!({"name":"restore","arguments":{"board":"main.kicad_pcb","label":"none"}})).await;
+    assert!(r["result"]["isError"] == true && tool_text(&r)["error"].as_str().is_some_and(|e| e.starts_with("mission task s1 may write only")), "{r}");
+    // and so does a document written as a file (files_write asks this of the document it lands on)
+    assert!(ag.doc_scope(T2, &[board.clone()]).await.is_some_and(|e| e.starts_with("mission task s1 may write only")), "another document than its own");
+    assert!(ag.doc_scope(T2, &[sch.clone()]).await.is_none() && ag.doc_scope(T1, &[board.clone()]).await.is_none(), "its own; and the orchestrator's thread");
+    // a plan may name its file by its whole path: it is that document all the same. From here T2's task is the board's
+    let mut m = m; m.milestones[0].tasks[0].files = vec![board.clone()];
+    ag.commit_events(vec![set(crate::agents::mission::key(&m.id), serde_json::to_string(&m).unwrap())]).await;
+    assert!(ag.kicad_gate(T2, &board, write).await.unwrap_err().starts_with("writes to"), "named by its whole path, the board is its own to write");
+    assert!(ag.kicad_gate(T2, &sch, write).await.unwrap_err().starts_with("mission task s1 may write only"));
+    // its restore puts the board back and with it the schematic of the same name, which is not its own: restored while the schematic
+    // is as the checkpoint has it, refused once somebody has changed it since
+    crate::files::kicad::checkpoint::save_checkpoint(Path::new(&board), "base").unwrap(); std::fs::write(&board, "y").unwrap();
+    let restore = json!({"name":"restore","arguments":{"board":"main.kicad_pcb","label":"base"}});
+    let (_, r) = rpc_mcp(&ag, T2, "", "tools/call", restore.clone()).await; assert!(r["result"]["isError"] == false, "{r}");
+    assert_eq!(std::fs::read_to_string(&board).unwrap(), "x");
+    std::fs::write(&board, "y").unwrap(); std::fs::write(&sch, "another task's work").unwrap();
+    let (_, r) = rpc_mcp(&ag, T2, "", "tools/call", restore).await;
+    assert!(r["result"]["isError"] == true && tool_text(&r)["error"].as_str().is_some_and(|e| e.starts_with("this restore would also put main.kicad_sch back") && e.contains("mission task s1 may write only")), "{r}");
+    assert_eq!((std::fs::read_to_string(&board).unwrap(), std::fs::read_to_string(&sch).unwrap()), ("y".to_string(), "another task's work".to_string()), "nothing was put back");
+    ag.shutdown();
+}
 /// kicad_edit's `create` (kicad/knew.rs): the first file of a new project and its project file, never over a file that is there.
 #[tokio::test(flavor = "multi_thread")] async fn kicad_edit_creates_a_new_projects_files_and_never_overwrites_one() {
     let (_hub, ag, _h, w) = locks_up("kcreate", |_| String::new()).await;

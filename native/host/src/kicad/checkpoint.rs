@@ -131,6 +131,15 @@ pub fn restore_checkpoint(board: &Path, label: &str) -> Result<Value, String> {
     }))
 }
 
+/// Whether restoring `label` would change `name`, a file beside the board that a checkpoint may hold (the schematic of the board's
+/// name): the checkpoint has it, and not as the file is now. For the gate that keeps a mission's thread from rolling back a schematic
+/// that is another task's (agents/design.rs `board_write_gate`). False for a checkpoint that is not there: `restore` says that itself.
+pub fn would_change(board: &Path, label: &str, name: &str) -> bool {
+    let (Ok(safe), Ok(root)) = (sanitize_label(label), checkpoints_dir(board)) else { return false };
+    let Ok(snap) = fs::read(root.join(safe).join(name)) else { return false };
+    board.parent().and_then(|d| fs::read(d.join(name)).ok()) != Some(snap)
+}
+
 pub fn list_checkpoints(board: &Path) -> Value {
     let Ok(root) = checkpoints_dir(board) else { return json!({"checkpoints": []}) };
     let mut items = Vec::new();
@@ -235,5 +244,29 @@ mod tests {
         // List includes pre-restore safety backup too
         let ls = list_checkpoints(&pcb);
         assert!(ls["checkpoints"].as_array().unwrap().len() >= 3);
+    }
+
+    #[test]
+    fn what_a_restore_would_roll_back_is_known_before_it() {
+        let dir = crate::plat::tmp::dir("checkpoint-would-change");
+        let pcb = dir.join("demo.kicad_pcb");
+        let sch = dir.join("demo.kicad_sch");
+        fs::write(&pcb, "(kicad_pcb ; v1)").unwrap();
+        fs::write(&sch, "(kicad_sch ; s1)").unwrap();
+        save_checkpoint(&pcb, "base").unwrap();
+        assert!(!would_change(&pcb, "base", "demo.kicad_sch"), "the schematic is as the checkpoint has it");
+
+        // The board alone changes: its schematic would be put back as it is
+        fs::write(&pcb, "(kicad_pcb ; v2)").unwrap();
+        assert!(would_change(&pcb, "base", "demo.kicad_pcb") && !would_change(&pcb, "base", "demo.kicad_sch"));
+
+        // The schematic changes, or is gone: a restore would roll it back
+        fs::write(&sch, "(kicad_sch ; s2)").unwrap();
+        assert!(would_change(&pcb, "base", "demo.kicad_sch"));
+        fs::remove_file(&sch).unwrap();
+        assert!(would_change(&pcb, "base", "demo.kicad_sch"));
+
+        // Nothing of a file the checkpoint does not hold, nor of a checkpoint that is not there
+        assert!(!would_change(&pcb, "base", "other.kicad_sch") && !would_change(&pcb, "no-such", "demo.kicad_sch") && !would_change(&pcb, "", "demo.kicad_sch"));
     }
 }

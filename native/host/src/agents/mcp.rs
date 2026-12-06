@@ -89,6 +89,23 @@ pub fn shaped(ok: bool, body: &Value) -> Value {
     }
 }
 fn fail(msg: &str) -> (bool, Value) { (false, json!({"error":msg})) }
+/// The board file that one of the tools that rewrite a board themselves would write, as the tool resolves it from its arguments in
+/// the thread's folder `cwd` ("" when it writes none: a dry run, or arguments the tool itself refuses): `restore` its `board`,
+/// `copy_items` its `to_board`, `board_from_schematic` its `board`, or else its schematic's name with a board's ending. With `/` on
+/// every system, as the document gate reads paths (agents/design.rs `board_write_gate`).
+fn board_written(name: &str, cwd: &str, a: &Value) -> String {
+    let arg = |k: &str| a.get(k).and_then(Value::as_str).map(str::trim).unwrap_or("").to_string();
+    let raw = match name {
+        "restore" => arg("board"),
+        "copy_items" => if a.get("dry_run").and_then(Value::as_bool).unwrap_or(false) { String::new() } else { arg("to_board") },
+        _ => { let (b, s) = (arg("board"), arg("schematic")); if !b.is_empty() || s.is_empty() { b } else { std::path::Path::new(&s).with_extension("kicad_pcb").to_string_lossy().into_owned() } }
+    };
+    if raw.is_empty() { return raw }
+    let p = std::path::Path::new(&raw);
+    let full = if p.is_absolute() || cwd.is_empty() { p.to_path_buf() } else { std::path::Path::new(cwd).join(p) };
+    let full = full.to_string_lossy().into_owned();
+    if cfg!(windows) { full.replace('\\', "/") } else { full }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AltiumTools { None, WriteOnly, All }
@@ -471,15 +488,18 @@ impl Mcp {
             "viewer_show" => if a.get("render").and_then(Value::as_bool) == Some(true) { ag.viewer_show_and_render(thread, &a).await } else { ag.viewer_show(thread, sv(&a, "path"), sv(&a, "kind"), true, true).await },
             "viewer_render" => ag.viewer_render(thread, &a).await,
             "checkpoint" => { let cwd = ag.world().await.cwd(thread); crate::files::kicad::checkpoint::call_checkpoint(&cwd, &a) }
-            "restore" => { let cwd = ag.world().await.cwd(thread); crate::files::kicad::checkpoint::call_restore(&cwd, &a) }
+            // restore, copy_items and board_from_schematic rewrite a board's file themselves: a read-only thread is refused and the board's gate
+            // is passed first, as for a KiCad write (agents/design.rs `board_write_gate`; the thread's folder is read before it, no guard held)
+            "restore" => { let cwd = ag.world().await.cwd(thread); match ag.board_write_gate(thread, &board_written(name, &cwd, &a), Some(sv(&a, "label"))).await { Err(why) => fail(&why), Ok(()) => crate::files::kicad::checkpoint::call_restore(&cwd, &a) } }
             "outline_report" => { let cwd = ag.world().await.cwd(thread); crate::files::kicad::outline_report::call(&cwd, &a) }
-            "copy_items" => { let cwd = ag.world().await.cwd(thread); crate::files::kicad::copy_items::call(&cwd, &a) }
+            "copy_items" => { let cwd = ag.world().await.cwd(thread); match ag.board_write_gate(thread, &board_written(name, &cwd, &a), None).await { Err(why) => fail(&why), Ok(()) => crate::files::kicad::copy_items::call(&cwd, &a) } }
             "drc_diff" => { let cwd = ag.world().await.cwd(thread); crate::files::kicad::drc_diff::call(&ag.hub, &cwd, &a).await }
             "board_render" => ag.tool_board_render(thread, &a).await,
-            "board_from_schematic" => { let cwd = ag.world().await.cwd(thread); crate::files::kicad::board_from_sch::call(&ag.hub, &cwd, &a).await }
+            "board_from_schematic" => { let cwd = ag.world().await.cwd(thread); match ag.board_write_gate(thread, &board_written(name, &cwd, &a), None).await { Err(why) => fail(&why), Ok(()) => crate::files::kicad::board_from_sch::call(&ag.hub, &cwd, &a).await } }
             n if ag.tool_sets().iter().any(|s| s.owns(n)) => {
-                // a board or schematic written directly holds its document's lock, as a KiCad write does
-                let gate = if n == "files_write" { match ag.files_doc(thread, sv(&a, "path")).await { Some(doc) => ag.doc_gate(thread, &doc).await.err(), None => None } } else { None };
+                // a board or schematic written directly holds its document's lock, as a KiCad write does, and a mission's thread is kept to
+                // its plan's files for it as there (agents/design.rs `doc_scope`: asked first, so that a document not its own is not queued for)
+                let gate = if n == "files_write" { match ag.files_doc(thread, sv(&a, "path")).await { Some(doc) => match ag.doc_scope(thread, std::slice::from_ref(&doc)).await { Some(why) => Some(why), None => ag.doc_gate(thread, &doc).await.err() }, None => None } } else { None };
                 // #1163: a write of the project's files is snapshotted first (the turn's first), and refused for a design file in a review (snapguard.rs)
                 let gate = match gate { Some(g) => Some(g), None if matches!(n, "files_write" | "files_mkdir" | "files_rename" | "files_delete") => ag.files_write_guard(thread, &[sv(&a, "path"), sv(&a, "to")]).await.err(), None => None };
                 let gate = match gate {
@@ -656,6 +676,17 @@ mod tests {
         let many = json!({"questions":[{"question":"A?","options":[{"label":"x"},{"label":"y"}]},{"question":"B?"}]});
         assert_eq!(perm_card(&many), "1. A? (x / y)\n2. B?\nType your answers below, then answer with them."); assert_eq!(perm_options(&many), "");
         assert_eq!(perm_answers(&many, "ok")["answers"], json!({"A?":"ok","B?":"ok"}));
+    }
+    #[test] fn the_board_a_tool_would_rewrite_is_resolved_as_the_tool_resolves_it() {
+        let at = |name: &str, a: Value| board_written(name, "/work/proj", &a);
+        assert_eq!(at("restore", json!({"board":" mini.kicad_pcb ","label":"x"})), "/work/proj/mini.kicad_pcb"); assert_eq!(at("restore", json!({"board":"/else/b.kicad_pcb"})), "/else/b.kicad_pcb");
+        assert_eq!(at("restore", json!({"label":"x"})), "", "no board: the tool says so itself"); assert_eq!(board_written("restore", "", &json!({"board":"b.kicad_pcb"})), "b.kicad_pcb");
+        // copy_items writes its destination only, and nothing in a dry run
+        assert_eq!(at("copy_items", json!({"from_board":"a.kicad_pcb","to_board":"hw/b.kicad_pcb"})), "/work/proj/hw/b.kicad_pcb"); assert_eq!(at("copy_items", json!({"from_board":"a.kicad_pcb","to_board":"b.kicad_pcb","dry_run":true})), "");
+        assert_eq!(at("copy_items", json!({"from_board":"a.kicad_pcb","to_board":"b.kicad_pcb","dry_run":false})), "/work/proj/b.kicad_pcb");
+        // board_from_schematic: the board it names, or the schematic's own name with a board's ending
+        assert_eq!(at("board_from_schematic", json!({"schematic":"hw/main.kicad_sch"})), "/work/proj/hw/main.kicad_pcb"); assert_eq!(at("board_from_schematic", json!({"schematic":"main.kicad_sch","board":"out.kicad_pcb"})), "/work/proj/out.kicad_pcb");
+        assert_eq!(at("board_from_schematic", json!({})), "");
     }
     #[test] fn approval_details_prefer_the_command() { assert_eq!(perm_detail(&json!({"file_path":"/a","command":"ls"})), "ls"); assert_eq!(perm_detail(&json!({"url":"u"})), "u"); assert_eq!(perm_detail(&json!({"x":1})), "{\"x\":1}"); }
     #[test] fn decisions_stay_in_the_thread() {
