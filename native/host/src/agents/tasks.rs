@@ -56,9 +56,11 @@ impl Agents {
     /// The tool delegate_task {prompt, provider, model, title}: a child thread in the caller's project and folder, its first message the prompt.
     /// (Bots, which name a project of their own, are not in the Rust hub yet.)
     pub async fn tool_delegate(self: &Arc<Self>, thread: &str, a: &Value) -> (bool, Value) { self.delegate_bound(thread, a, None).await }
-    /// The same, for the hub's own callers. `bind`: the mission the child belongs to (agents/mission.rs; the flag is for its pin, not set yet),
-    /// written in the commit that creates the child: a child whose turn ends in its first second is already the mission's when the end is
-    /// taken. It is no argument of the tool, so nothing an agent sends can bind a thread to a mission.
+    /// The same, for the hub's own callers. `bind`: the mission the child belongs to (agents/mission.rs), and whether the child is pinned
+    /// to the provider and model it is started on (`mission.pin.<child>`, missions.rs `pin_key`: the limit driver never moves it to
+    /// another). Both are written in the commit that creates the child: a child whose turn ends in its first second is already the
+    /// mission's when the end is taken, and one that meets its provider's limit in its first turn is already pinned. Neither is an
+    /// argument of the tool, so nothing an agent sends can bind a thread to a mission or pin it.
     pub(crate) async fn delegate_bound(self: &Arc<Self>, thread: &str, a: &Value, bind: Option<(&str, bool)>) -> (bool, Value) {
         let prompt = s(a, "prompt").to_string();
         let (t, depth, default_task_effort) = {
@@ -78,7 +80,9 @@ impl Agents {
         let (raw_model, mut effort) = if s(a, "model").is_empty() && s(a, "effort").is_empty() { (raw_model, String::new()) } else {
             match crate::settings::model_find::resolve(&models_info, &provider, if s(a, "model").is_empty() { "" } else { &raw_model }, s(a, "effort")) {
                 Ok(f) => (if s(a, "model").is_empty() { raw_model } else { f.model }, f.effort), Err(e) => return fail(&e) } };
-        if effort.is_empty() {
+        // no effort named: the default effort for delegated tasks, if one is set. Not for a thread a mission pins: its role was read when
+        // the mission was created and runs exactly as it was kept, so an effort it does not name is its model's own
+        if effort.is_empty() && !bind.is_some_and(|(_, pin)| pin) {
             let candidate = super::quota::resolve_delegated_effort("", &default_task_effort);
             if !candidate.is_empty() {
                 if let Ok(f) = crate::settings::model_find::resolve(&models_info, &provider, "", &candidate) {
@@ -105,6 +109,7 @@ impl Agents {
           .chain((!speed.is_empty()).then(|| json!({"$":"SettingSet","key":format!("speed.{child}"),"value":speed,"at":now})))
           .chain(read_only.then(|| json!({"$":"SettingSet","key":super::review_mode::review_key(&child),"value":super::review_mode::PINNED,"at":now})))
           .chain(bind.map(|(mission, _)| json!({"$":"SettingSet","key":super::mission::of_key(&child),"value":mission,"at":now})))
+          .chain(bind.filter(|(_, pin)| *pin).map(|_| json!({"$":"SettingSet","key":crate::missions::pin_key(&child),"value":"1","at":now})))
           .collect::<Vec<Value>>();
         self.commit_events(ev).await;
         if let Err(e) = self.deliver_as("user", &child, &hub_id("m", now, seq + 2), &prompt, None, vec![]).await {
