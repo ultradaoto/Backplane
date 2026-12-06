@@ -73,13 +73,14 @@ fn mission_rows(st: &State, m: &Mission, now: u64) -> (Vec<Value>, usize) {
         Ms::Paused if m.budget_paused() => format!("paused: {} \u{b7} Raise budget sets it to {}", m.why, usd(m.raise_to())),
         Ms::Paused => format!("paused: {}", m.why),
         Ms::Done => format!("done: {} milestones passed{cost}", m.milestones.len()),
-        Ms::Stopped => format!("stopped by you{cost}"),
+        Ms::Stopped => format!("{}{cost}", if m.why.is_empty() { "stopped by you" } else { &m.why }),
     };
     let mut head = json!({"title": format!("Mission: {}", first_line(&m.brief, 80)), "kind": "mission", "state": mission_word(m), "doing": doing});
     let button = match m.state {
         Ms::Running => Some(("mission-pause", m.id.clone(), "Pause")),
         Ms::Paused if m.budget_paused() => Some(("mission-budget", (m.raise_to() / missions::DOLLAR).to_string(), "Raise budget")),
         Ms::Paused => Some(("mission-resume", m.id.clone(), "Resume")),
+        Ms::Scoping | Ms::Awaiting => Some(("mission-abandon", m.id.clone(), "Abandon")),
         _ => None,
     };
     if let Some((act, value, label)) = button { head["act"] = json!(act); head["value"] = json!(value); head["label"] = json!(label); }
@@ -97,7 +98,7 @@ fn mission_rows(st: &State, m: &Mission, now: u64) -> (Vec<Value>, usize) {
         let here = i == m.at && !m.over() && m.state != Ms::Awaiting;
         let state = if x.passed { "passed" } else if m.state == Ms::Stopped { "stopped" } else if !here { "waiting" } else if x.fixing { "needs fixes" } else if !x.validator.is_empty() { "validating" } else { "in progress" };
         let earlier = x.tasks.iter().filter(|t| t.wave < x.wave).count();
-        let doing = if here && x.round > 0 && !x.failed.is_empty() { format!("fix round {} of {}: {}", x.round, m.rounds(), x.failed.join(", ")) }
+        let doing = if here && x.round > 0 && !x.failed.is_empty() { format!("fix round {} of {}: {}", x.round, m.rounds(), missions::names(&x.failed)) }
             else if !here || !x.open { String::new() }
             else if x.tasks.is_empty() { "nothing planned yet: the orchestrator plans its first round".to_string() }
             else if matches!(m.next(), missions::Next::Plan(_)) { if x.rounds_had() >= m.waves() { format!("round {} ended (the last): the orchestrator closes it", x.wave + 1) } else { format!("round {} ended: the orchestrator plans the next", x.wave + 1) } }
@@ -545,8 +546,11 @@ mod tests {
         assert_eq!(read(&s), ["Mission: A small board. | mission | stopped | stopped by you \u{b7} $61.00 of $50.00", "Spend by role | spend | note | no thread has run yet", "Left | spend | note | budget $0.00",
             "M1 | milestone | stopped | ", "M2 | milestone | stopped | "]);
         assert!(v["rows"].as_array().unwrap().iter().all(|r| r["act"].is_null()) && v["hold"].is_null()); assert_eq!((v["word"].as_str(), v["live"].as_u64()), (Some("mission stopped"), Some(0)));
-        // a plan that waits for approval holds the panel open too, and is answered where it is asked: no button here
-        m.state = Ms::Awaiting; put(&mut s, &m); let v = subs_at(&s, "t1", &Value::Null, 1012); assert!(v["hold"] == true && v["rows"].as_array().unwrap().iter().all(|r| r["act"].is_null()));
+        // a plan that waits for approval or is being scoped offers Abandon on its head row (so an unapproved mission never traps its thread)
+        m.state = Ms::Awaiting; put(&mut s, &m); let v = subs_at(&s, "t1", &Value::Null, 1012);
+        assert!(v["hold"] == true && button(&v["rows"][0]) == b("mission-abandon", "mi1", "Abandon") && v["rows"].as_array().unwrap()[1..].iter().all(|r| r["act"].is_null()));
+        m.state = Ms::Scoping; put(&mut s, &m); let v = subs_at(&s, "t1", &Value::Null, 1012);
+        assert_eq!(button(&v["rows"][0]), b("mission-abandon", "mi1", "Abandon"));
         m.state = Ms::Done; put(&mut s, &m); assert!(subs_at(&s, "t1", &Value::Null, 1012)["hold"].is_null());
     }
     // what a mission spent by role and what is left: two rows after the head, from what the hub last read; none before it has read anything

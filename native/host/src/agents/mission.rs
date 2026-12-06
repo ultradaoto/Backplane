@@ -15,6 +15,10 @@
 //! - A milestone whose tasks are done is checked by Backplane itself first (KiCad's ERC and DRC of the saved files, missions/gates.rs), then
 //!   judged by a fresh read-only validator, which answers with `mission_verdict`. What fails goes to the orchestrator as one note; it plans
 //!   fix tasks (`mission_fix`). Out of rounds, out of budget or a failed task: the mission pauses and says why.
+//! - A task may name checks of its own work (`checks`, `crate::missions::CHECKS`). Backplane runs them itself on the saved files, with no
+//!   agent: when the task's round ends, where what they found is part of the round's note and changes nothing else, and again when the
+//!   milestone is validated, where one that fails sends it back for fixes before any validator runs. One that could not be read passes
+//!   nothing (`mission_checks`): the validator is handed it by name, or the mission pauses.
 //! - A milestone may be planned in rounds (`rounds: true` in the plan). When a round's tasks are done nothing is validated: the orchestrator
 //!   is sent one note with what each task reported, and answers with `mission_round` (the next round, planned from those reports) or
 //!   `mission_close` (refused while a reported issue of any round is neither answered by a later task nor dismissed with a reason). Closed,
@@ -54,7 +58,7 @@
 //!   report. When that task ends the watcher is owed one note with what it said (the outbox again, to the watcher's own thread),
 //!   which starts the turn it checks in; the end of that turn is its task's end.
 use super::{hub_id, lines::s, now_s, Agents};
-use crate::missions::{brief, gates, issue_id, Dismissal, Milestone, Mission, Next, Report, Role, Row, Said, State, Tally, Task, TaskState, Usage, BUDGET_ASK, IDLE_TICKS, NOTE_TRIES, ORCHESTRATOR, STOPPED, TICK_S, VALIDATOR};
+use crate::missions::{brief, check_name, check_of, gates, issue_id, kept_checks, names, Dismissal, Milestone, Mission, Next, Report, Role, Row, Said, State, Tally, Task, TaskState, Usage, BUDGET_ASK, IDLE_TICKS, NOTE_TRIES, ORCHESTRATOR, STOPPED, TICK_S, VALIDATOR};
 use serde_json::{json, Value};
 use std::{collections::{BTreeMap, HashSet}, sync::Arc};
 
@@ -86,12 +90,13 @@ static GATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// A plan as an agent gives it, made a plan that has not started: no task is running, done or spent, and no milestone has had a round, is
 /// closed or has dismissed anything, whatever the JSON said; nor has any thread run for it (a thread an agent names would be counted
-/// in the mission's spend). What the agent plans is kept: `rounds`, `covers`, a task's `answers`, and the task it `watches` (the name
-/// as a task's id is written, without the spaces around it).
+/// in the mission's spend). What the agent plans is kept: `rounds`, `covers`, a task's `answers`, the task it `watches` (the name
+/// as a task's id is written, without the spaces around it), and its `checks` (each written the one way it is told by from then on).
 pub fn fresh_plan(mut milestones: Vec<Milestone>) -> Vec<Milestone> {
     for m in milestones.iter_mut() {
+        m.stage = m.stage.trim().to_string();
         m.round = 0; m.failed.clear(); m.fixing = false; m.passed = false; m.validator.clear(); m.validators.clear(); m.wave = 0; m.closing = false; m.dismissed.clear();
-        for t in m.tasks.iter_mut() { t.state = TaskState::Pending; t.thread.clear(); t.past.clear(); t.runs = 0; t.round = 0; t.spent_nano = 0; t.reported = false; t.issues.clear(); t.wave = 0; t.watches = t.watches.trim().to_string(); }
+        for t in m.tasks.iter_mut() { t.state = TaskState::Pending; t.thread.clear(); t.past.clear(); t.runs = 0; t.round = 0; t.spent_nano = 0; t.reported = false; t.issues.clear(); t.wave = 0; t.watches = t.watches.trim().to_string(); t.checks = kept_checks(&t.checks); }
     }
     milestones
 }
@@ -104,10 +109,79 @@ pub fn every_milestone_judged(m: &Mission) -> Result<(), String> {
         None => Ok(()),
     }
 }
-/// What Backplane's own checks of a milestone found: the gates that pass, those that fail (with their findings), and those it could not check (with why).
+/// Backplane's own reading of the outline of a project's saved board (`root`: the project's folder), as `gates::outline_closed` reads it,
+/// or why there is none. The board is the one KiCad's DRC of the project is run on. A plain function over a folder: it reads one file,
+/// runs no process and takes no lock.
+pub(super) fn outline_of(root: &str) -> Result<Value, String> {
+    let f = crate::files::kicad::project::read(root);
+    if f.pcb.is_empty() || !std::path::Path::new(&f.pcb).is_file() { return Err("the project has no saved board".into()) }
+    if !f.pcb.ends_with(".kicad_pcb") { return Err("the project's board is not a KiCad board".into()) }
+    let bytes = std::fs::read(crate::files::kicad::canonical::route(&f.pcb)).map_err(|e| format!("the saved board could not be read: {e}"))?;
+    let v = crate::files::kicad::outline_report::analyze(&bytes, crate::files::kicad::outline_report::SNAP_UM).map_err(|e| format!("the saved board could not be read: {e}"))?;
+    if gates::is_report("outline", &v) { Ok(v) } else { Err("the board's outline could not be read".into()) }
+}
+/// Precondition for `parity_zero`: KiCad's `--schematic-parity` silently writes an empty parity list when the board has no schematic of
+/// its own name beside it, so this proves that exact sibling schematic exists and is the project's own schematic before any parity list
+/// is believed. A plain function over a folder: two path checks, no process and no lock.
+pub(super) fn parity_ground(root: &str) -> Result<Value, String> {
+    let f = crate::files::kicad::project::read(root);
+    if f.pcb.is_empty() || !std::path::Path::new(&f.pcb).is_file() { return Err("the project has no saved board".into()) }
+    if !f.pcb.ends_with(".kicad_pcb") { return Err("the project's board is not a KiCad board".into()) }
+    let pcb = crate::files::kicad::canonical::route(&f.pcb);
+    let beside = format!("{}.kicad_sch", pcb.trim_end_matches(".kicad_pcb"));
+    let name = std::path::Path::new(&beside).file_name().and_then(|n| n.to_str()).unwrap_or(&beside).to_string();
+    if !std::path::Path::new(&beside).is_file() { return Err(format!("the board has no schematic of its own name beside it ({name}): KiCad compares a board only with that one")) }
+    let sch = if f.sch.is_empty() { String::new() } else { crate::files::kicad::canonical::route(&f.sch) };
+    if sch.is_empty() || crate::files::kicad::canonical::same_file(&sch) != crate::files::kicad::canonical::same_file(&beside) {
+        let sch_name = if sch.is_empty() { "none" } else { std::path::Path::new(&sch).file_name().and_then(|n| n.to_str()).unwrap_or(&sch) };
+        return Err(format!("the project's schematic ({sch_name}) is not the one beside the board ({name}): KiCad would compare the board with another schematic"))
+    }
+    Ok(json!({"schematic": name}))
+}
+/// Backplane's own reading of the saved schematic's BOM parts (`root`: the project's folder), as `gates::bom_complete` reads it.
+/// Every sheet reached must parse as a finished KiCad file (or Altium CFB) and every referenced sub-sheet file must be readable so a
+/// half-read hierarchy never passes as a short BOM. Plain function over a folder: file reads only, no process and no lock.
+pub(super) fn bom_of(root: &str) -> Result<Value, String> {
+    let f = crate::files::kicad::project::read(root);
+    if f.sch.is_empty() || !std::path::Path::new(&f.sch).is_file() { return Err("the project has no saved schematic".into()) }
+    let sch = crate::files::kicad::canonical::route(&f.sch);
+    let sheets = crate::files::kicad::bompanel::read_sheets(&sch);
+    if sheets.is_empty() { return Err("the project's schematic could not be read".into()) }
+    for sh in &sheets {
+        if !crate::files::altium::is_cfb(&sh.text) && crate::files::kicad::sexpr::forms(&sh.text).is_none() {
+            let name = std::path::Path::new(&sh.path).file_name().and_then(|n| n.to_str()).unwrap_or(&sh.path);
+            return Err(format!("{name} is not a finished KiCad file"))
+        }
+    }
+    for sh in &sheets {
+        for (_, kf) in crate::files::kicad::plotread::kids(&sh.path, &sh.text).sheets {
+            if !sheets.iter().any(|s| s.path == kf || crate::files::kicad::canonical::same_file(&s.path) == crate::files::kicad::canonical::same_file(&kf)) {
+                let name = std::path::Path::new(&kf).file_name().and_then(|n| n.to_str()).unwrap_or(&kf);
+                return Err(format!("the sheet file {name} could not be read"))
+            }
+        }
+    }
+    let ps = crate::files::kicad::bom::parts(&crate::files::kicad::bompanel::project_name(&f.pro), &sheets);
+    let rows: Vec<Value> = ps.into_iter().map(|p| {
+        let mut fields = serde_json::Map::new();
+        if !p.value.is_empty() { fields.insert("value".into(), json!(p.value)); }
+        if !p.footprint.is_empty() { fields.insert("footprint".into(), json!(p.footprint)); }
+        if !p.mpn.is_empty() { fields.insert("mpn".into(), json!(p.mpn)); }
+        if !p.mfr.is_empty() { fields.insert("manufacturer".into(), json!(p.mfr)); }
+        for fld in &p.fields {
+            let k = fld.k.to_ascii_lowercase();
+            if matches!(k.as_str(), "lcsc" | "mouser" | "digikey") && !fld.v.is_empty() { fields.entry(k).or_insert_with(|| json!(fld.v)); }
+        }
+        json!({"ref": p.reference, "dnp": p.dnp, "fields": Value::Object(fields)})
+    }).collect();
+    Ok(json!({"parts": rows}))
+}
+/// What Backplane's own checks found: the gates and tasks' checks that pass, those that fail (with their findings), and those it could
+/// not check (with why). A task's check goes by `check_name`.
 #[derive(Default, Debug)]
 pub struct Checked { pub passed: Vec<String>, pub failed: Vec<(String, Vec<String>)>, pub unknown: Vec<(String, String)> }
-/// A test's stand-in for KiCad's report of a hub's project ("erc" | "drc"): kicad-cli is not on a test machine.
+/// A test's stand-in for what a check reads of a hub's project ("erc" | "drc" | "outline"): kicad-cli is not on a test machine. It is
+/// handed on as it is, also an error and also a value no reader accepts.
 #[cfg(test)] static REPORTS: std::sync::Mutex<Option<std::collections::HashMap<(std::path::PathBuf, String), Result<Value, String>>>> = std::sync::Mutex::new(None);
 #[cfg(test)] pub fn report_set(hub: &crate::hub::Hub, kind: &str, r: Result<Value, String>) { REPORTS.lock().unwrap().get_or_insert_with(Default::default).insert((hub.cfg.home.clone(), kind.to_string()), r); }
 #[cfg(test)] fn report_canned(hub: &crate::hub::Hub, kind: &str) -> Option<Result<Value, String>> { REPORTS.lock().unwrap().as_ref().and_then(|m| m.get(&(hub.cfg.home.clone(), kind.to_string())).cloned()) }
@@ -140,7 +214,7 @@ pub fn status_json(m: &Mission) -> Value {
     let next = match m.next() {
         Next::Dispatch(ids) => format!("starting {}", ids.join(", ")),
         Next::Validate(x) => format!("validating milestone {x}"),
-        Next::Fix(x, failed) => format!("milestone {x} needs fix tasks (mission_fix) for: {}", failed.join(", ")),
+        Next::Fix(x, failed) => format!("milestone {x} needs fix tasks (mission_fix) for: {}", names(&failed)),
         Next::Plan(x) => if m.milestones.get(m.at).is_some_and(|ms| ms.tasks.is_empty()) { format!("plan the first round of milestone {x} (mission_round)") } else if m.milestones.get(m.at).is_some_and(|ms| ms.rounds_had() >= m.waves()) { format!("close milestone {x} (mission_close): it has had all its rounds") } else { format!("plan the next round of milestone {x} (mission_round) or close it (mission_close)") },
         Next::Wait => match m.state {
             State::Scoping => "being scoped: mission_contract, then mission_plan".into(), State::Awaiting => "waiting for the person's approval".into(),
@@ -273,12 +347,26 @@ impl Agents {
     /// a task whose end is being recorded by that same commit, and its last words (the log does not have them yet). False: no such note is
     /// owed now (nothing is to be planned, or the note waits or was delivered), and nothing changed.
     /// The note also says what the mission has spent and what is left, as read now, so the orchestrator plans knowing both.
+    /// A round whose tasks named checks is not noted here (false, and nothing changed): the checks are owed first (`Mission::round_checks`),
+    /// and they read files and run KiCad, which nothing does under the lock. The pump runs them with the lock open and queues the note
+    /// with what they found (`mission_note_checked`); every caller of this is followed by a pump.
     async fn mission_note_plan(self: &Arc<Self>, m: &mut Mission, last: Option<(&str, &str)>) -> bool {
+        if !m.round_checks().is_empty() { return false }
         let Some(ids) = m.plan_tasks() else { return false };
         let mut said = self.mission_said(m, &ids).await;
         if let Some((id, words)) = last { if let Some(x) = said.iter_mut().find(|x| x.0 == id) { x.2 = words.to_string() } }
         let spend = brief::spend_line(m, &self.mission_tally(m, None).await, &self.mission_left(m).await);
         m.note_plan(&said, &spend)
+    }
+    /// The same note for a round whose tasks named checks, once Backplane has run them (`c`: `mission_checks` of the tasks
+    /// `Mission::round_checks` named, run with the lock open): it carries what they found after the tasks' reports (missions/brief.rs
+    /// `check_lines`). Called with the lock held again, on the mission as it was read then, and only if it still stands at that round's
+    /// end. The tasks' last words are in the log by now. False: no such note is owed now, and nothing changed.
+    async fn mission_note_checked(self: &Arc<Self>, m: &mut Mission, c: &Checked) -> bool {
+        let Some(ids) = m.plan_tasks() else { return false };
+        let said = self.mission_said(m, &ids).await;
+        let spend = brief::spend_line(m, &self.mission_tally(m, None).await, &self.mission_left(m).await);
+        m.note_plan_checked(&said, &spend, &brief::check_lines(&c.passed, &c.failed, &c.unknown))
     }
     /// The watchers whose task has ended (`Mission::wakes`) are each owed their wake: one note, to the watcher's own thread, with what
     /// that task said, put in the outbox once (`Mission::note_wake`). Called with the lock held; the caller saves the mission, and
@@ -403,7 +491,7 @@ impl Agents {
         let mut m = match self.mission_mine(thread).await { Ok(m) => m, Err(e) => return fail(&e) };
         if m.state == State::Awaiting { let _ = m.revise(); }
         if m.state != State::Scoping { return fail("the plan is set while the mission is being scoped; a running mission takes the next round of a milestone planned in rounds (mission_round) and fix tasks (mission_fix)") }
-        let milestones: Vec<Milestone> = match serde_json::from_value(a.get("milestones").cloned().unwrap_or(Value::Null)) { Ok(v) => v, Err(e) => return fail(&format!("milestones must be a list of {{id, title?, gates, rounds?, covers?, tasks: [{{id, role, title?, prompt, files?, asserts?, needs?, watches?}}]}}: {e}")) };
+        let milestones: Vec<Milestone> = match serde_json::from_value(a.get("milestones").cloned().unwrap_or(Value::Null)) { Ok(v) => v, Err(e) => return fail(&format!("milestones must be a list of {{id, title?, stage?, gates, rounds?, covers?, tasks: [{{id, role, title?, prompt, files?, asserts?, needs?, watches?, checks?}}]}}: {e}")) };
         m.milestones = fresh_plan(milestones); m.at = 0;
         if let Err(e) = every_milestone_judged(&m) { return fail(&e) }
         if let Some(t) = m.milestones.iter().flat_map(|x| &x.tasks).find(|t| t.prompt.trim().is_empty()) { return fail(&format!("task {} has no prompt: a fresh thread knows only what its prompt says", t.id)) }
@@ -457,7 +545,7 @@ impl Agents {
         let (m, ms, round, ids) = {
             let _g = GATE.lock().await;
             let mut m = match self.mission_mine(thread).await { Ok(m) => m, Err(e) => return fail(&e) };
-            let tasks: Vec<Task> = match serde_json::from_value(a.get("tasks").cloned().unwrap_or(Value::Null)) { Ok(v) => v, Err(e) => return fail(&format!("tasks must be a list of {{id, role, title?, prompt, files?, asserts?, needs?, answers?, watches?}}: {e}")) };
+            let tasks: Vec<Task> = match serde_json::from_value(a.get("tasks").cloned().unwrap_or(Value::Null)) { Ok(v) => v, Err(e) => return fail(&format!("tasks must be a list of {{id, role, title?, prompt, files?, asserts?, needs?, answers?, watches?, checks?}}: {e}")) };
             if let Some(t) = tasks.iter().find(|t| t.prompt.trim().is_empty()) { return fail(&format!("task {} has no prompt: a fresh thread knows only what its prompt says", t.id)) }
             let (ms, ids) = (s(a, "milestone").trim().to_string(), tasks.iter().map(|t| t.id.clone()).collect::<Vec<_>>());
             if let Err(e) = m.add_round(&ms, tasks) { return fail(&e) }
@@ -491,7 +579,7 @@ impl Agents {
         let m = {
             let _g = GATE.lock().await;
             let mut m = match self.mission_mine(thread).await { Ok(m) => m, Err(e) => return fail(&e) };
-            let tasks: Vec<Task> = match serde_json::from_value(a.get("tasks").cloned().unwrap_or(Value::Null)) { Ok(v) => v, Err(e) => return fail(&format!("tasks must be a list of {{id, role, title?, prompt, files?, asserts?, needs?}}: {e}")) };
+            let tasks: Vec<Task> = match serde_json::from_value(a.get("tasks").cloned().unwrap_or(Value::Null)) { Ok(v) => v, Err(e) => return fail(&format!("tasks must be a list of {{id, role, title?, prompt, files?, asserts?, needs?, checks?}}: {e}")) };
             if let Some(t) = tasks.iter().find(|t| t.prompt.trim().is_empty()) { return fail(&format!("task {} has no prompt", t.id)) }
             if let Err(e) = m.add_fix(s(a, "milestone"), tasks) { return fail(&e) }
             self.commit_events(vec![save(&m, now_s())]).await; m
@@ -562,35 +650,209 @@ impl Agents {
         if passed { self.mission_say(&m.thread, "info", format!("Milestone {cur} passed its validation.")).await }
         else if m.state == State::Paused { self.mission_say(&m.thread, "warn", brief::judged_note(&m.why, by, notes)).await }
     }
-    /// KiCad's report of the mission's saved schematic ("erc") or board ("drc"), or why there is none.
+    /// What a check reads of the mission's project as it is saved now (`kind`), or why there is none: KiCad's report of the schematic
+    /// ("erc") or of the board ("drc"), or Backplane's own reading of the board's outline ("outline": a file read, no process is run).
+    /// Only the project's own schematic and board are read, found as the project names them. Never called under the lock.
     async fn mission_report(&self, m: &Mission, kind: &str) -> Result<Value, String> {
         #[cfg(test)] { if let Some(r) = report_canned(&self.hub, kind) { return r } }
-        let what = if kind == "erc" { "schematic" } else { "board" };
         let root = self.world().await.cwd(&m.thread);
         if root.is_empty() { return Err("the mission's thread has no project folder".into()) }
-        let f = tokio::task::spawn_blocking(move || crate::files::kicad::project::read(&root)).await.map_err(|_| "the project could not be read".to_string())?;
-        let path = if kind == "erc" { f.sch } else { f.pcb };
-        if path.is_empty() || !std::path::Path::new(&path).is_file() { return Err(format!("the project has no saved {what}")) }
-        let v = crate::files::kicad::checkrun::report_of(&self.hub, &crate::files::kicad::canonical::route(&path)).await.ok_or_else(|| format!("kicad-cli gave no report of the {what} (is KiCad installed where the hub runs?)"))?;
-        if gates::is_report(kind, &v) { Ok(v) } else { Err(format!("kicad-cli's report of the {what} could not be read")) }
+        match kind {
+            "erc" | "drc" => {
+                let what = if kind == "erc" { "schematic" } else { "board" };
+                let f = tokio::task::spawn_blocking(move || crate::files::kicad::project::read(&root)).await.map_err(|_| "the project could not be read".to_string())?;
+                let path = if kind == "erc" { f.sch } else { f.pcb };
+                if path.is_empty() || !std::path::Path::new(&path).is_file() { return Err(format!("the project has no saved {what}")) }
+                let v = crate::files::kicad::checkrun::report_of(&self.hub, &crate::files::kicad::canonical::route(&path)).await.ok_or_else(|| format!("kicad-cli gave no report of the {what} (is KiCad installed where the hub runs?)"))?;
+                if gates::is_report(kind, &v) { Ok(v) } else { Err(format!("kicad-cli's report of the {what} could not be read")) }
+            }
+            "outline" => tokio::task::spawn_blocking(move || outline_of(&root)).await.map_err(|_| "the project could not be read".to_string())?,
+            "parity" => tokio::task::spawn_blocking(move || parity_ground(&root)).await.map_err(|_| "the project could not be read".to_string())?,
+            "netlist" => {
+                let f = tokio::task::spawn_blocking(move || crate::files::kicad::project::read(&root)).await.map_err(|_| "the project could not be read".to_string())?;
+                if f.sch.is_empty() || !std::path::Path::new(&f.sch).is_file() { return Err("the project has no saved schematic".into()) }
+                let v = crate::files::kicad::checkrun::netlist_of(&self.hub, &crate::files::kicad::canonical::route(&f.sch)).await.ok_or_else(|| "kicad-cli gave no netlist of the schematic (is KiCad installed where the hub runs?)".to_string())?;
+                if gates::is_report("netlist", &v) { Ok(v) } else { Err(gates::unread("net").to_string()) }
+            }
+            "bom" => tokio::task::spawn_blocking(move || bom_of(&root)).await.map_err(|_| "the project could not be read".to_string())?,
+            _ => if let Some(folder) = kind.strip_prefix("gerbers:") {
+                self.mission_gerbers(&root, folder).await
+            } else {
+                Err(format!("Backplane has nothing that reads {kind}"))
+            },
+        }
     }
-    /// Backplane's own checks of a milestone: each gate read from KiCad's report of the files as they are saved now (one ERC, one DRC at most).
-    async fn mission_checks(&self, m: &Mission, ms: &Milestone) -> Checked {
-        let mut out = Checked::default(); let mut reports: BTreeMap<&'static str, Result<Value, String>> = BTreeMap::new();
-        for g in &ms.gates {
+    /// `gerbers_match`: read the kept fab files in `folder` inside `root`, run a fresh Gerber + Excellon drill export of the saved board
+    /// into a temporary cache folder, confirm the board was not saved mid-check, and build the comparison report via `gerber::fresh::report`.
+    async fn mission_gerbers(&self, root: &str, folder: &str) -> Result<Value, String> {
+        let root_s = root.to_string();
+        let folder_s = folder.to_string();
+        let prep = tokio::task::spawn_blocking(move || -> Result<(String, Option<Vec<(String, String)>>, (u64, Option<std::time::SystemTime>)), String> {
+            let f = crate::files::kicad::project::read(&root_s);
+            if f.pcb.is_empty() || !std::path::Path::new(&f.pcb).is_file() { return Err("the project has no saved board".into()) }
+            if !f.pcb.ends_with(".kicad_pcb") { return Err("the project's board is not a KiCad board".into()) }
+            let pcb = crate::files::kicad::canonical::route(&f.pcb);
+            let meta = std::fs::metadata(&pcb).map_err(|e| format!("the saved board could not be read: {e}"))?;
+            let stamp = (meta.len(), meta.modified().ok());
+            let (dir, rel) = crate::files::kicad::canonical::direct(&root_s, &folder_s);
+            if !crate::files::fm::safe(&rel) { return Err(format!("{folder_s} leaves the project folder")) }
+            let rr = crate::plat::fs::canonicalize(std::path::Path::new(&dir)).map_err(|_| "the project folder could not be read".to_string())?;
+            let Some(kept_dir) = crate::files::fm::contained(std::path::Path::new(&dir), &rel) else {
+                // tell a truly missing folder apart from a symlink that leaves the project root
+                let mut cur = rr.clone();
+                for part in rel.split('/').filter(|p| !p.is_empty()) {
+                    cur.push(part);
+                    match std::fs::symlink_metadata(&cur) {
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((pcb, None, stamp)),
+                        Err(_) => return Err(format!("{folder_s} could not be read")),
+                        Ok(m) if m.file_type().is_symlink() => {
+                            let ok = crate::plat::fs::canonicalize(&cur).is_ok_and(|c| c == rr || c.starts_with(&rr));
+                            if !ok { return Err(format!("{folder_s} leaves the project folder")) }
+                        }
+                        Ok(_) => {}
+                    }
+                }
+                return Err(format!("{folder_s} leaves the project folder"))
+            };
+            if !kept_dir.is_dir() { return Err(format!("{folder_s} is not a folder")) }
+            let mut entries: Vec<(String, std::path::PathBuf)> = std::fs::read_dir(&kept_dir).map_err(|e| format!("{folder_s}: {e}"))?
+                .flatten().filter_map(|e| { let n = e.file_name().to_str()?.to_string(); let ft = e.file_type().ok()?; ft.is_file().then_some((n, e.path())) }).collect();
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            if entries.len() > 200 { return Err(format!("{folder_s} holds too many files to compare")) }
+            let mut total: usize = 0;
+            let mut kept = vec![];
+            for (name, path) in entries {
+                if !(crate::files::kicad::gerber::names::is_gerber(&name) || crate::files::kicad::gerber::names::is_drill(&name)) { continue }
+                let bytes = std::fs::read(&path).map_err(|e| format!("{name}: {e}"))?;
+                total = total.saturating_add(bytes.len());
+                if total > 64 * 1024 * 1024 { return Err(format!("{folder_s} holds too many files to compare")) }
+                kept.push((name, String::from_utf8_lossy(&bytes).into_owned()));
+            }
+            Ok((pcb, Some(kept), stamp))
+        }).await.map_err(|_| "the project could not be read".to_string())??;
+        let (pcb, kept_opt, before) = prep;
+        let Some(kept) = kept_opt else {
+            return Ok(json!({"folder": folder, "kept": [], "fresh": [], "holes": {"files": [], "kept": 0, "fresh": 0, "missing_n": 0, "missing": [], "extra_n": 0, "extra": []}}))
+        };
+        if kept.is_empty() {
+            return Ok(json!({"folder": folder, "kept": [], "fresh": [], "holes": {"files": [], "kept": 0, "fresh": 0, "missing_n": 0, "missing": [], "extra_n": 0, "extra": []}}))
+        }
+        let prec5 = crate::files::kicad::gerber::fresh::precision5(&kept)
+            .map_err(|_| format!("the files in {folder} do not share one coordinate format, so they cannot be compared: export them again"))?;
+        let uniq = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+        let tmp = self.hub.cfg.home.join("cache").join("checks").join(format!("fab-{}-{uniq}", std::process::id()));
+        let exp = crate::files::kicad::checkrun::fab_export(&self.hub, &pcb, &tmp, prec5).await;
+        if let Err(e) = exp { let _ = std::fs::remove_dir_all(&tmp); return Err(e) }
+        let folder_s = folder.to_string();
+        tokio::task::spawn_blocking(move || -> Result<Value, String> {
+            let read_fresh = (|| -> Result<Vec<(String, String)>, String> {
+                let mut entries: Vec<(String, std::path::PathBuf)> = std::fs::read_dir(&tmp).map_err(|e| format!("fresh export could not be read: {e}"))?
+                    .flatten().filter_map(|e| { let n = e.file_name().to_str()?.to_string(); let ft = e.file_type().ok()?; ft.is_file().then_some((n, e.path())) }).collect();
+                entries.sort_by(|a, b| a.0.cmp(&b.0));
+                let mut out = vec![];
+                for (name, path) in entries {
+                    if !(crate::files::kicad::gerber::names::is_gerber(&name) || crate::files::kicad::gerber::names::is_drill(&name)) { continue }
+                    let bytes = std::fs::read(&path).map_err(|e| format!("{name}: {e}"))?;
+                    out.push((name, String::from_utf8_lossy(&bytes).into_owned()));
+                }
+                Ok(out)
+            })();
+            let _ = std::fs::remove_dir_all(&tmp);
+            let fresh = read_fresh?;
+            let after = std::fs::metadata(&pcb).map(|m| (m.len(), m.modified().ok())).map_err(|e| format!("the saved board could not be read: {e}"))?;
+            if after != before { return Err("the board was saved while it was being checked".into()) }
+            crate::files::kicad::gerber::fresh::report(&folder_s, &kept, &fresh)
+        }).await.map_err(|_| "the fresh export could not be read".to_string())?
+    }
+    /// `params_match`: read what every needed task reported (`mission_said`) and the saved Python script (`canonical::direct` +
+    /// `files::ops::read`, bounded to 256 KiB), then compare them through `gates::params`. Never called under GATE.
+    async fn mission_params(&self, m: &Mission, t: &Task, file: &str) -> Result<Option<Vec<String>>, String> {
+        let said = self.mission_said(m, &t.needs).await;
+        let mut reported: Vec<(String, String, String)> = vec![];
+        for n in &t.needs {
+            let Some((_, Some(rep), _)) = said.iter().find(|(id, _, _)| id == n) else { return Err(format!("task {n} sent no report")) };
+            for (k, v) in &rep.values { reported.push((n.clone(), k.clone(), v.clone())) }
+        }
+        let root = self.world().await.cwd(&m.thread);
+        if root.is_empty() { return Err("the mission's thread has no project folder".into()) }
+        let (dir, rel) = crate::files::kicad::canonical::direct(&root, file);
+        let f2 = file.to_string();
+        let bytes = tokio::task::spawn_blocking(move || crate::files::ops::read(std::path::Path::new(&dir), &rel).map_err(|e| format!("{f2}: {e}"))).await.map_err(|_| "the script could not be read".to_string())??;
+        if bytes.len() > 262_144 { return Err(format!("{file} is too large to compare (over 256 KiB)")) }
+        let text = String::from_utf8(bytes).map_err(|_| format!("{file} is not text"))?;
+        Ok(gates::params(&reported, &text))
+    }
+    /// Backplane's own checks, read from the files as they are saved now: each of a milestone's gates that is its own (`own`: the gates'
+    /// names; one ERC, one DRC at most) and every check of each of `tasks` (task ids), each under the name a milestone fails on it
+    /// (`check_name`). What a check reads is had once in a call, whoever asks for it (one ERC serves `erc_zero` and every `erc_sheet`),
+    /// and nothing is kept after the call. It takes its time (KiCad runs) and is never called under the lock.
+    /// This is the one place that turns an answer into passed, failed or unknown. What could not be had, and what its reader could not
+    /// read, is unknown, with why. Nothing but a reader's empty list of findings is ever passed.
+    pub(super) async fn mission_checks(&self, m: &Mission, own: &[String], tasks: &[String]) -> Checked {
+        let mut out = Checked::default(); let mut reports: BTreeMap<String, Result<Value, String>> = BTreeMap::new();
+        for g in own {
             let Some(kind) = gates::report_of(g) else { continue };
-            if !reports.contains_key(kind) { let r = self.mission_report(m, kind).await; reports.insert(kind, r); }
+            if !reports.contains_key(kind) { let r = self.mission_report(m, kind).await; reports.insert(kind.to_string(), r); }
             match &reports[kind] {
                 Ok(v) => { let f = gates::failures(g, v); if f.is_empty() { out.passed.push(g.clone()) } else { out.failed.push((g.clone(), f)) } }
                 Err(e) => out.unknown.push((g.clone(), e.clone())),
             }
         }
+        for t in tasks.iter().filter_map(|id| m.task(id)) {
+            for c in &t.checks {
+                let label = check_name(c, &t.id);
+                // a check the plan's rules would refuse cannot be in a plan; one that is here all the same is not read, and says why
+                let (name, arg) = match check_of(c) { Ok(x) => x, Err(e) => { out.unknown.push((label, e)); continue } };
+                if name == "params_match" {
+                    match self.mission_params(m, t, &arg).await {
+                        Err(e) => out.unknown.push((label, e)),
+                        Ok(None) => out.unknown.push((label, gates::unread("params_match").to_string())),
+                        Ok(Some(found)) if found.is_empty() => out.passed.push(label),
+                        Ok(Some(found)) => out.failed.push((label, found)),
+                    }
+                    continue
+                }
+                if name == "gerbers_match" {
+                    let kind = format!("gerbers:{arg}");
+                    if !reports.contains_key(&kind) { let r = self.mission_report(m, &kind).await; reports.insert(kind.clone(), r); }
+                    match &reports[&kind] {
+                        Err(e) => out.unknown.push((label, e.clone())),
+                        Ok(v) => match gates::gerbers_match(v) {
+                            None => out.unknown.push((label, format!("the comparison of {arg} could not be read"))),
+                            Some(found) if found.is_empty() => out.passed.push(label),
+                            Some(found) => out.failed.push((label, found)),
+                        },
+                    }
+                    continue
+                }
+                if name == "parity_zero" {
+                    if !reports.contains_key("parity") { let r = self.mission_report(m, "parity").await; reports.insert("parity".into(), r); }
+                    if let Err(e) = &reports["parity"] { out.unknown.push((label, e.clone())); continue }
+                    if !reports.contains_key("erc") { let r = self.mission_report(m, "erc").await; reports.insert("erc".into(), r); }
+                    match &reports["erc"] {
+                        Err(e) => { out.unknown.push((label, format!("the schematic could not be read, so nothing compared the board with it: {e}"))); continue }
+                        Ok(v) if !gates::is_report("erc", v) => { out.unknown.push((label, format!("the schematic could not be read, so nothing compared the board with it: {}", gates::unread("erc_sheet")))); continue }
+                        Ok(_) => {}
+                    }
+                }
+                let Some(kind) = gates::reads(&name) else { out.unknown.push((label, gates::unread(&name).to_string())); continue };
+                if !reports.contains_key(kind) { let r = self.mission_report(m, kind).await; reports.insert(kind.to_string(), r); }
+                match &reports[kind] {
+                    Err(e) => out.unknown.push((label, e.clone())),
+                    Ok(v) => match gates::read(&name, &arg, v) {
+                        None => out.unknown.push((label, gates::unread(&name).to_string())),
+                        Some(found) if found.is_empty() => out.passed.push(label),
+                        Some(found) => out.failed.push((label, found)),
+                    },
+                }
+            }
+        }
         out
     }
     /// The milestone's tasks are done and its own checks were run. A failed check sends it back for fixes with no validator started (none is
-    /// spent on a board KiCad already faults). Else its validator starts, told what passed. A milestone of Backplane's own checks only passes
-    /// here, or, a check that could not be run, pauses: nothing passes unchecked. True: there may be more to do now. Either way the caller
-    /// sends what this left in the outbox.
+    /// spent on a board KiCad already faults). Else its validator starts, told what passed, and handed by name each check of a task that
+    /// could not be read. A milestone of Backplane's own checks only passes here, or, a check that could not be run, pauses: nothing
+    /// passes unchecked. True: there may be more to do now. Either way the caller sends what this left in the outbox.
     async fn mission_judge(self: &Arc<Self>, m: &mut Mission, milestone: &str, c: Checked) -> bool {
         let Some(ms) = m.milestones.get(m.at).filter(|x| x.id == milestone).cloned() else { return false };
         if !c.failed.is_empty() {
@@ -604,7 +866,12 @@ impl Agents {
             self.mission_judged(m, milestone, "Backplane's own checks", &notes).await;
             return false
         }
-        if ms.gates.iter().any(|g| g == VALIDATOR) { return self.mission_validate(m, milestone, &c.passed).await }
+        if ms.gates.iter().any(|g| g == VALIDATOR) {
+            // a task's check that could not be read is the validator's to judge, by its name and with why. A gate that could not be read
+            // needs no word: it is not among what passed, so the validator's brief already has it as the validator's own to run
+            let unread: Vec<(String, String)> = c.unknown.iter().filter(|(n, _)| !ms.gates.contains(n)).cloned().collect();
+            return self.mission_validate(m, milestone, &c.passed, &unread).await
+        }
         if let Some((g, why)) = c.unknown.first() {
             let why = format!("{g} of milestone {milestone} could not be checked: {why}");
             if m.pause(&why).is_ok() { self.commit_events(vec![save(m, now_s())]).await }
@@ -615,7 +882,7 @@ impl Agents {
         // the milestone after it may begin with nothing planned: the note that asks for its first round is in this commit, and the caller sends it
         self.mission_note_plan(m, None).await;
         self.commit_events(vec![save(m, now_s())]).await;
-        self.mission_say(&m.thread, "info", format!("Milestone {milestone} passed Backplane's own checks: {}.", c.passed.join(", "))).await;
+        self.mission_say(&m.thread, "info", format!("Milestone {milestone} passed Backplane's own checks: {}.", names(&c.passed))).await;
         true
     }
 
@@ -654,9 +921,13 @@ impl Agents {
                 ev.push(set(spend_key(&m.id), serde_json::to_string(&t).unwrap_or_default(), now)); ev.push(set(format!("mission.done.{}", m.id), "1".into(), now));
                 // and its orchestrator's thread, pinned for a role `orchestrator`, is a plain thread again from this same commit
                 if m.roles.contains_key(ORCHESTRATOR) { ev.push(set(crate::missions::pin_key(&m.thread), String::new(), now)) }
+                if action == "abandon" {
+                    let open: Vec<String> = { let w = self.world().await; w.asks.iter().filter(|(_, k)| k.thread == thread && k.tool == APPROVE_TOOL).map(|(i, _)| i.clone()).collect() };
+                    for aid in &open { let pend = self.pending_ev(thread, 0, aid, now).await; ev.push(json!({"$":"AskClosed","id":aid,"answer":"abandoned by you","at":now})); ev.push(pend); }
+                }
             }
             self.commit_events(ev).await;
-            self.mission_say(&m.thread, if matches!(action, "pause" | "stop") { "warn" } else { "info" }, brief::person_note(&m, action, value, gone.len())).await;
+            self.mission_say(&m.thread, if matches!(action, "pause" | "stop" | "abandon") { "warn" } else { "info" }, brief::person_note(&m, action, value, gone.len())).await;
             (m, gone)
         };
         let cut: Vec<String> = if m.state == State::Stopped { m.threads().into_iter().map(|(_, th)| th).collect() } else { gone };
@@ -702,10 +973,12 @@ impl Agents {
                 Next::Dispatch(ids) => { for tid in ids { self.mission_start(&mut m, &tid).await } }
                 Next::Validate(x) => {
                     let Some(ms) = m.milestones.get(m.at).cloned() else { return };
-                    if !ms.gates.iter().any(|g| gates::report_of(g).is_some()) { let more = self.mission_judge(&mut m, &x, Checked::default()).await; self.mission_notes(&mut m, &mut tried).await; if !more { return } continue }
+                    // the checks its tasks named run again now, whatever they found when their round ended: every task's, of every round
+                    let tasks: Vec<String> = ms.tasks.iter().filter(|t| !t.checks.is_empty()).map(|t| t.id.clone()).collect();
+                    if tasks.is_empty() && !ms.gates.iter().any(|g| gates::report_of(g).is_some()) { let more = self.mission_judge(&mut m, &x, Checked::default()).await; self.mission_notes(&mut m, &mut tried).await; if !more { return } continue }
                     // KiCad's check takes its time: it runs with the lock open, and what it found counts only if the mission still waits for it
                     drop(g);
-                    let checked = self.mission_checks(&m, &ms).await;
+                    let checked = self.mission_checks(&m, &ms.gates, &tasks).await;
                     let _g = GATE.lock().await;
                     let Some(mut m) = self.mission_get(id).await.filter(|now| now.next() == Next::Validate(x.clone())) else { continue };
                     // a failed check left its fix note in the outbox: it is sent here, the pump ends with the judgement
@@ -733,9 +1006,22 @@ impl Agents {
                 }
                 // a round has ended, or a milestone begins with nothing planned: the orchestrator plans. Its note was queued by the change that
                 // made it so and was sent above. Where that change could not queue it (a mission resumed at a round's end) it is queued and
-                // sent here. Either way the mission now waits for its orchestrator: the pump does not come round to this a second time
-                Next::Plan(_) => {
-                    if self.mission_note_plan(&mut m, None).await { self.commit_events(vec![save(&m, now_s())]).await; self.mission_notes(&mut m, &mut tried).await }
+                // sent here. Either way the mission now waits for its orchestrator: the pump does not come round to this a second time.
+                // A round whose tasks named checks was not noted by that change: its checks are owed first. They run here, with the lock open
+                // as a milestone's do, and what they found counts only if the mission still stands at that round's end with the same checks
+                // owed; then the note is queued with it, saved and sent. If something moved meanwhile (another pump queued the note, the
+                // person paused the mission) the pump looks again: once the note is queued no check is owed, and it ends above
+                Next::Plan(x) => {
+                    let ids = m.round_checks();
+                    if ids.is_empty() {
+                        if self.mission_note_plan(&mut m, None).await { self.commit_events(vec![save(&m, now_s())]).await; self.mission_notes(&mut m, &mut tried).await }
+                        return
+                    }
+                    drop(g);
+                    let checked = self.mission_checks(&m, &[], &ids).await;
+                    let _g = GATE.lock().await;
+                    let Some(mut m) = self.mission_get(id).await.filter(|now| now.next() == Next::Plan(x.clone()) && now.round_checks() == ids) else { continue };
+                    if self.mission_note_checked(&mut m, &checked).await { self.commit_events(vec![save(&m, now_s())]).await; self.mission_notes(&mut m, &mut tried).await }
                     return
                 }
                 Next::Fix(..) | Next::Wait => return,
@@ -773,16 +1059,17 @@ impl Agents {
             self.mission_say(&m.thread, "error", format!("Mission task {tid} could not start: {}", s(&v, "error"))).await;
         }
     }
-    /// Start the milestone's validator: a fresh, read-only thread, told which checks (`checked`) Backplane ran and found passing. False: the
-    /// mission paused instead.
-    async fn mission_validate(self: &Arc<Self>, m: &mut Mission, milestone: &str, checked: &[String]) -> bool {
+    /// Start the milestone's validator: a fresh, read-only thread, told which checks (`checked`) Backplane ran and found passing, and
+    /// which checks of the milestone's tasks it could not read (`unread`: each by its name, with why), which are the validator's to
+    /// judge. False: the mission paused instead.
+    async fn mission_validate(self: &Arc<Self>, m: &mut Mission, milestone: &str, checked: &[String], unread: &[(String, String)]) -> bool {
         let Some(x) = m.milestones.get(m.at).filter(|x| x.id == milestone).cloned() else { return false };
         let role = m.roles.get(VALIDATOR).cloned().unwrap_or_default();
         let contract = self.world().await.setting(&contract_key(&m.id)).to_string();
         // the handoffs are of the last tasks: the last round of a milestone planned in rounds (its brief names the earlier ones), or the last fix round
         let ids: Vec<String> = x.tasks.iter().filter(|t| t.round == x.round && t.wave == x.wave).map(|t| t.id.clone()).collect();
         let handoffs = self.mission_handoffs(m, &ids).await;
-        let mut args = json!({"prompt": brief::validator_prompt(m, &contract, &x, &handoffs, checked), "title": format!("Validate {}{}", x.id, if x.round > 0 { format!(" (round {})", x.round + 1) } else { String::new() }),
+        let mut args = json!({"prompt": brief::validator_prompt_unread(m, &contract, &x, &handoffs, checked, unread), "title": format!("Validate {}{}", x.id, if x.round > 0 { format!(" (round {})", x.round + 1) } else { String::new() }),
             "provider": role.provider, "model": role.model, "effort": role.effort, "speed": role.speed, "read_only": true});
         if !role.account.is_empty() { args["account"] = json!(role.account) }
         let (ok, v) = self.delegate_bound(&m.thread, &args, Some((m.id.as_str(), true))).await;
@@ -1013,6 +1300,102 @@ mod tests {
         // and a task keeps the task it watches, by the name as an id is written
         let ms: Vec<Milestone> = serde_json::from_value(json!([{"id":"M1","gates":["validator"],"tasks":[{"id":"r","role":"layout","prompt":"p"},{"id":"w","role":"analyst","prompt":"p","watches":" r "}]}])).unwrap();
         let f = fresh_plan(ms); assert_eq!((f[0].tasks[0].watches.as_str(), f[0].tasks[1].watches.as_str()), ("", "r"));
+    }
+    #[test] fn a_tasks_checks_are_kept_under_the_one_name_each_is_told_by() {
+        let ms: Vec<Milestone> = serde_json::from_value(json!([{"id":"M1","gates":["validator"],"tasks":[{"id":"a","role":"r","prompt":"p","state":"done","checks":[" erc_sheet : /A, B/ ", "outline_closed:", "  ", " vibes "]},{"id":"b","role":"r","prompt":"p"}]}])).unwrap();
+        let mut f = fresh_plan(ms);
+        assert_eq!(f[0].tasks[0].checks, ["erc_sheet:/A, B/", "outline_closed", "vibes"], "written one way, a blank one dropped, and one the plan's rules refuse left for them to refuse");
+        assert!(f[0].tasks[1].checks.is_empty() && f[0].tasks[0].state == TaskState::Pending);
+        // a milestone that failed on a check: status names it whole, and names that hold a comma are told apart by semicolons
+        f[0].tasks[0].checks.pop(); f[0].tasks.pop(); f[0].tasks[0].state = TaskState::Done;
+        let mut m = Mission { id: "mi1".into(), state: State::Running, milestones: f, ..Default::default() };
+        m.validated("M1", vec![check_name("erc_sheet:/A, B/", "a"), check_name("outline_closed", "a")]).unwrap();
+        assert_eq!(status_json(&m)["next"], "milestone M1 needs fix tasks (mission_fix) for: erc_sheet:/A, B/ (a); outline_closed (a)");
+    }
+    #[test] fn the_saved_boards_outline_is_read_from_the_project() {
+        let d = crate::plat::tmp::dir("mission-outline"); let root = d.to_str().unwrap().to_string();
+        let read = || outline_of(&root).map(|v| gates::outline_closed(&v));
+        assert_eq!(read(), Err("the project has no saved board".to_string()), "an empty folder");
+        // a board as KiCad saved it: one closed outline, and nothing on Edge.Cuts that the reading does not follow
+        std::fs::write(d.join("b.kicad_pcb"), std::fs::read(format!("{}/../../test/files/fixtures/plot/microwave.kicad_pcb", env!("CARGO_MANIFEST_DIR"))).unwrap()).unwrap();
+        let v = outline_of(&root).unwrap(); assert!(gates::is_report("outline", &v) && v["face_count"] == 1 && v["unread_edge_items"] == 0, "{v}"); assert_eq!(read(), Ok(Some(vec![])));
+        // a few lines of board text: a closed rectangle, an outline with a gap, one closed by a curve, a file that was cut short
+        let save = |items: &str| std::fs::write(d.join("b.kicad_pcb"), format!("(kicad_pcb (version 20260206)
+{items}
+)")).unwrap();
+        save(r#"(gr_rect (start 100 100) (end 140 130) (layer "Edge.Cuts"))"#); assert_eq!(read(), Ok(Some(vec![])));
+        let three = r#"(gr_line (start 100 100) (end 140 100) (layer "Edge.Cuts")) (gr_line (start 140 100) (end 140 130) (layer "Edge.Cuts")) (gr_line (start 140 130) (end 100 130) (layer "Edge.Cuts"))"#;
+        save(&format!(r#"{three} (gr_line (start 100 130) (end 100.05 100) (layer "Edge.Cuts"))"#));
+        assert_eq!(read(), Ok(Some(vec!["no closed outline: what is drawn on Edge.Cuts encloses no area".to_string(), "open run on Edge.Cuts: its ends at (100, 100) and (100.05, 100) are 0.050 mm apart".to_string()])));
+        save(&format!(r#"{three} (gr_curve (pts (xy 100 130) (xy 97 120) (xy 97 110) (xy 100 100)) (layer "Edge.Cuts"))"#));
+        assert_eq!(read(), Ok(None), "the curve may close it: nothing is found, and nothing passes");
+        std::fs::write(d.join("b.kicad_pcb"), r#"(kicad_pcb (version 20260206) (gr_rect (start 100 100)"#).unwrap();
+        assert_eq!(read(), Err("the saved board could not be read: board file is incomplete or has unbalanced parentheses".to_string()));
+        // a board that is not KiCad's is not read at all
+        std::fs::write(d.join("b.PcbDoc"), "x").unwrap(); std::fs::write(d.join(".backplane.json"), r#"{"pcb":"b.PcbDoc"}"#).unwrap();
+        assert_eq!(read(), Err("the project's board is not a KiCad board".to_string()));
+    }
+    #[test] fn a_board_is_compared_only_with_the_schematic_of_its_own_name() {
+        let d = crate::plat::tmp::dir("mission-parity"); let root = d.to_str().unwrap().to_string();
+        assert_eq!(parity_ground(&root), Err("the project has no saved board".to_string()));
+        std::fs::write(d.join("board.kicad_pcb"), "(kicad_pcb)").unwrap();
+        assert_eq!(parity_ground(&root), Err("the board has no schematic of its own name beside it (board.kicad_sch): KiCad compares a board only with that one".to_string()));
+        std::fs::write(d.join("other.kicad_sch"), "(kicad_sch)").unwrap();
+        assert_eq!(parity_ground(&root), Err("the board has no schematic of its own name beside it (board.kicad_sch): KiCad compares a board only with that one".to_string()));
+        std::fs::write(d.join("board.kicad_sch"), "(kicad_sch)").unwrap();
+        assert_eq!(parity_ground(&root), Ok(json!({"schematic": "board.kicad_sch"})));
+        std::fs::write(d.join(".backplane.json"), r#"{"pcb":"board.kicad_pcb","schematic":"other.kicad_sch"}"#).unwrap();
+        assert_eq!(parity_ground(&root), Err("the project's schematic (other.kicad_sch) is not the one beside the board (board.kicad_sch): KiCad would compare the board with another schematic".to_string()));
+    }
+    #[test] fn kicads_netlist_is_read_into_pins() {
+        let xml = r#"<export version="E"><nets>
+            <net code="1" name="/rect_out"><node ref="C1" pin="1"/><node ref="D1" pin="1"/><node ref="R2" pin="1"/></net>
+            <net code="2" name="GND"><node ref="C1" pin="2"/><node ref="R2" pin="2"/><node ref="V1" pin="2"/></net>
+            <net code="3" name="Net-(D1-A)"><node ref="D1" pin="2"/><node ref="R1" pin="2"/></net>
+            <net code="4" name="/signal_in"><node ref="R1" pin="1"/><node ref="V1" pin="1"/></net>
+        </nets></export>"#;
+        let got = crate::files::kicad::checkrun::netlist_pins(xml);
+        assert_eq!(got, json!({"C1":{"1":"/rect_out","2":"GND"},"D1":{"1":"/rect_out","2":"Net-(D1-A)"},"R1":{"1":"/signal_in","2":"Net-(D1-A)"},"R2":{"1":"/rect_out","2":"GND"},"V1":{"1":"/signal_in","2":"GND"}}));
+    }
+    #[test] fn the_saved_schematics_parts_are_read_with_their_fields() {
+        let d = crate::plat::tmp::dir("mission-bom"); let root = d.to_str().unwrap().to_string();
+        assert_eq!(bom_of(&root), Err("the project has no saved schematic".to_string()));
+        let rect = std::fs::read(format!("{}/../../test/files/fixtures/plot/rectifier.kicad_sch", env!("CARGO_MANIFEST_DIR"))).unwrap();
+        std::fs::write(d.join("rectifier.kicad_sch"), &rect).unwrap();
+        let v = bom_of(&root).unwrap();
+        assert!(gates::is_report("bom", &v) && v["parts"].as_array().unwrap().len() >= 4, "{v}");
+        // truncated KiCad file must error, never pass as an empty/short BOM
+        std::fs::write(d.join("rectifier.kicad_sch"), &rect[..rect.len() / 2]).unwrap();
+        assert_eq!(bom_of(&root), Err("rectifier.kicad_sch is not a finished KiCad file".to_string()));
+        // missing child sub-sheet must error
+        let d2 = crate::plat::tmp::dir("mission-bom-miss");
+        std::fs::write(d2.join("complex_hierarchy.kicad_sch"), std::fs::read(format!("{}/../../test/files/fixtures/broken-toplevel/complex_hierarchy.kicad_sch", env!("CARGO_MANIFEST_DIR"))).unwrap()).unwrap();
+        assert_eq!(bom_of(d2.to_str().unwrap()), Err("the sheet file ampli_ht.kicad_sch could not be read".to_string()));
+        // inline minimal schematic with MPN, LCSC, DNP and exclude-from-BOM
+        let d3 = crate::plat::tmp::dir("mission-bom-fields");
+        let sch = r#"(kicad_sch (version 20250114) (generator "eeschema")
+            (symbol (lib_id "Device:R") (at 0 0 0) (unit 1) (in_bom yes) (dnp no)
+                (property "Reference" "R1") (property "Value" "10k") (property "Footprint" "R_0603") (property "MPN" "RC0603") (property "LCSC" "C98220"))
+            (symbol (lib_id "Device:R") (at 0 0 0) (unit 1) (in_bom yes) (dnp no)
+                (property "Reference" "R2") (property "Value" "4k7") (property "Footprint" "R_0603"))
+            (symbol (lib_id "Device:R") (at 0 0 0) (unit 1) (in_bom yes) (dnp yes)
+                (property "Reference" "R3") (property "Value" "0R") (property "Footprint" "R_0603"))
+            (symbol (lib_id "Mechanical:MountingHole") (at 0 0 0) (unit 1) (in_bom no) (dnp no)
+                (property "Reference" "H1") (property "Value" "MH")))"#;
+        std::fs::write(d3.join("s.kicad_sch"), sch).unwrap();
+        let v3 = bom_of(d3.to_str().unwrap()).unwrap();
+        assert_eq!(gates::read("bom_complete", "MPN,LCSC", &v3), Some(vec!["R2: no value in fields MPN, LCSC".to_string()]));
+        assert_eq!(gates::read("bom_complete", "Value,Footprint", &v3), Some(vec![]));
+    }
+    #[test] fn the_fab_files_are_compared_with_a_fresh_export() {
+        let top1 = "%TF.GenerationSoftware,KiCad,Pcbnew,10.99*%\n%TF.CreationDate,2026-12-05T21:00:00Z*%\n%TF.FileFunction,Copper,L1,Top*%\n%FSLAX46Y46*%\n%MOMM*%\n%ADD10C,1.000000*%\nD10*\nX10000000Y20000000D03*\nM02*\n";
+        let top2 = "%TF.GenerationSoftware,KiCad,Pcbnew,10.99*%\n%TF.CreationDate,2026-12-06T12:00:00Z*%\n%TF.FileFunction,Copper,L1,Top*%\n%FSLAX46Y46*%\n%MOMM*%\n%ADD10C,1.000000*%\nD10*\nX10000000Y20000000D03*\nM02*\n";
+        let top_diff = "%TF.GenerationSoftware,KiCad,Pcbnew,10.99*%\n%TF.FileFunction,Copper,L1,Top*%\n%FSLAX46Y46*%\n%MOMM*%\n%ADD10C,1.500000*%\nD10*\nX10000000Y20000000D03*\nM02*\n";
+        let drl = "M48\nMETRIC\nT1C0.800\n%\nT1\nX10.000Y-20.000\nM30\n";
+        let same = crate::files::kicad::gerber::fresh::report("mfg/gerbers", &[("top.gtl".into(), top1.into()), ("b.drl".into(), drl.into())], &[("top.gtl".into(), top2.into()), ("b.drl".into(), drl.into())]).unwrap();
+        assert_eq!(gates::gerbers_match(&same), Some(vec![]));
+        let diff = crate::files::kicad::gerber::fresh::report("mfg/gerbers", &[("top.gtl".into(), top_diff.into()), ("b.drl".into(), drl.into())], &[("top.gtl".into(), top2.into()), ("b.drl".into(), drl.into())]).unwrap();
+        assert_eq!(gates::gerbers_match(&diff), Some(vec!["Copper,L1,Top (top.gtl): not what the saved board plots now".to_string()]));
     }
     #[test] fn every_milestone_is_judged_by_the_validator_or_by_backplanes_own_checks() {
         let ms = |id: &str, g: &[&str]| Milestone { id: id.into(), gates: g.iter().map(|x| x.to_string()).collect(), ..Default::default() };
