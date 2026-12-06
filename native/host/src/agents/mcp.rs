@@ -400,8 +400,9 @@ impl Mcp {
             "viewer_show" => if a.get("render").and_then(Value::as_bool) == Some(true) { ag.viewer_show_and_render(thread, &a).await } else { ag.viewer_show(thread, sv(&a, "path"), sv(&a, "kind"), true, true).await },
             "viewer_render" => ag.viewer_render(thread, &a).await,
             n if ag.tool_sets().iter().any(|s| s.owns(n)) => {
-                // a board or schematic written directly holds its document's lock, as a KiCad write does
-                let gate = if n == "files_write" { match ag.files_doc(thread, sv(&a, "path")).await { Some(doc) => ag.doc_gate(thread, &doc).await.err(), None => None } } else { None };
+                // a board or schematic written directly holds its document's lock, as a KiCad write does, and a mission's thread is kept to
+                // its plan's files for it as there (agents/design.rs `doc_scope`: asked first, so that a document not its own is not queued for)
+                let gate = if n == "files_write" { match ag.files_doc(thread, sv(&a, "path")).await { Some(doc) => match ag.doc_scope(thread, std::slice::from_ref(&doc)).await { Some(why) => Some(why), None => ag.doc_gate(thread, &doc).await.err() }, None => None } } else { None };
                 // #1163: a write of the project's files is snapshotted first (the turn's first), and refused for a design file in a review (snapguard.rs)
                 let gate = match gate { Some(g) => Some(g), None if matches!(n, "files_write" | "files_mkdir" | "files_rename" | "files_delete") => ag.files_write_guard(thread, &[sv(&a, "path"), sv(&a, "to")]).await.err(), None => None };
                 match gate { Some(why) => fail(&why), None => { let s = ag.tool_sets().into_iter().find(|s| s.owns(n)).unwrap(); s.call(thread, n, &a).await } }
