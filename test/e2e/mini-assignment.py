@@ -1876,6 +1876,41 @@ def main() -> int:
             except Exception as e:
                 approve_said = repr(e)[:160]
         started = wait_until(lambda: len(hub_events("TaskDelegated")) >= tasks_before + 2, 25.0, step=0.5) if approved else None
+
+        # 9f. The person's own controls of the mission: Pause, then Resume, as a row's button of the thread's panel sends them
+        #     (work.act, the request a phone sends; the desktop client's button reaches the same hub method). Done now, while the
+        #     stand-in workers are at work for a good while yet, and before the client is pictured: the mission's own record in the
+        #     hub's log says it paused as the person's pause, and then that it runs again.
+        def mission_now() -> dict:
+            mid = str(mc.get("missionId") or "")
+            last: dict = {}
+            for e in hub_events("SettingSet"):
+                if mid and e.get("key") == f"mission.{mid}":
+                    try:
+                        last = json.loads(e.get("value") or "{}")
+                    except Exception:
+                        pass
+            return last
+
+        ctl_paused = False
+        ctl_resumed = False
+        ctl_said = ""
+        if started:
+            try:
+                m_live = mission_now()
+                ws_ctl = SimpleJsonWs("127.0.0.1", args.port, f"/ws?data=1&enc=json&token={token}")
+                try:
+                    def press(act: str) -> dict:
+                        return ws_ctl.rpc("work.act", {"thread": m_live.get("thread", ""), "act": act, "value": m_live.get("id", "")}, timeout=15.0)
+                    r_pause = press("mission-pause")
+                    ctl_paused = bool(wait_until(lambda: (lambda m: m.get("state") == "paused" and m.get("by_person") is True)(mission_now()), 10.0))
+                    r_resume = press("mission-resume")
+                    ctl_resumed = ctl_paused and bool(wait_until(lambda: (lambda m: m.get("state") == "running" and not m.get("by_person"))(mission_now()), 10.0))
+                    ctl_said = f"state_before={m_live.get('state')} pause={json.dumps(r_pause)[:120]} resume={json.dumps(r_resume)[:120]}"
+                finally:
+                    ws_ctl.close()
+            except Exception as e:
+                ctl_said = repr(e)[:160]
         run_rendered = False
         run_pct = 0.0
         if started:
@@ -1908,6 +1943,11 @@ def main() -> int:
             "mission_approved_and_running",
             bool(approved and started and run_rendered and run_pct >= 5.0),
             f"asks_seen={ask_seen} open_now={ask_open} asks_open={len(asks)} approved={approved} said={approve_said} tasks_started={len(delegated) - tasks_before} client_rendered={run_rendered} non_black_pct={run_pct}%",
+        )
+        record(
+            "mission_paused_and_resumed_by_the_person",
+            bool(ctl_paused and ctl_resumed),
+            f"paused_by_person={ctl_paused} running_again={ctl_resumed} {ctl_said}",
         )
 
         # 10. Write structured JSON report.
