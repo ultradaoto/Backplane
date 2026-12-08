@@ -7,6 +7,14 @@ use anyhow::Result;
 use serde_json::Value;
 use std::collections::HashMap;
 
+/// Tools that must NEVER be auto-approved by a session grant, timebox grant, mailroom charter,
+/// or `focus.enabled == off`: every invocation requires an explicit per-message human click.
+pub fn never_auto_approve(tool: &str) -> bool {
+    matches!(tool, "gmail_send")
+        || tool.ends_with("__gmail_send")
+        || tool.ends_with("gmail_send_email")
+}
+
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct T {
     pub act: u64, pub project: String, pub provider: String, pub model: String, pub session: String, pub worktree: String,
@@ -26,6 +34,10 @@ pub struct T {
     #[serde(default)] pub wt_skipped: bool,
     /// accumulated estimated spend in nano-dollars from TurnUsage events (for optional per-task budgets, agents/budget.rs)
     #[serde(default)] pub spent_nano: u64,
+    /// accumulated tokens from TurnUsage events (input + cache read + cache write + output)
+    #[serde(default)] pub tokens: u64,
+    /// completed turns counted from TurnUsage events
+    #[serde(default)] pub turns: u64,
 }
 
 /// A delegated task: its state is one of queued, running, done, failed, cancelled; a terminal state sticks (TaskState.next).
@@ -132,7 +144,7 @@ impl World {
             "ThreadRenamed" => if let Some(x) = self.threads.get_mut(&g("id")) { x.title = g("title") },
             "ThreadProjectSet" => if let Some(x) = self.threads.get_mut(&g("id")) { x.project = g("project"); x.env = "local".into(); x.branch.clear(); x.worktree.clear(); x.wt_skipped = false; x.session.clear(); },
             "AskOpened" => { self.asks.insert(g("id"), Ask { thread: g("thread"), kind: g("kind"), tool: g("tool"), detail: g("detail"), options: g("options") }); }
-            "AskClosed" => if let Some(a) = self.asks.remove(&g("id")) { if a.kind == "approval" && g("answer") == "session" { self.sessions.insert((a.thread, a.tool)); } },
+            "AskClosed" => if let Some(a) = self.asks.remove(&g("id")) { if a.kind == "approval" && g("answer") == "session" && !never_auto_approve(&a.tool) { self.sessions.insert((a.thread, a.tool)); } },
             // an archive is read as a manual settle (state/mod.rs says why); what the thread held goes as before, until it is brought back
             "ThreadArchived" => if let Some(x) = self.threads.get_mut(&g("id")) { x.archived = v.get("archived").and_then(Value::as_bool).unwrap_or(false); if x.archived { x.settled = true; x.last_assistant = String::new(); } },
             "ThreadDeleted" => if let Some(x) = self.threads.get_mut(&g("id")) { x.deleted = true; x.last_assistant = String::new(); },
@@ -162,6 +174,11 @@ impl World {
                 let th = g("thread");
                 if let Some(x) = self.threads.get_mut(&th) {
                     x.spent_nano = x.spent_nano.saturating_add(v.get("cost").and_then(Value::as_u64).unwrap_or(0));
+                    let tok = ["input", "cread", "cwrite", "output"].iter()
+                        .map(|k| v.get(*k).and_then(Value::as_u64).unwrap_or(0))
+                        .fold(0u64, u64::saturating_add);
+                    x.tokens = x.tokens.saturating_add(tok);
+                    x.turns = x.turns.saturating_add(1);
                 }
                 self.st.insert(format!("tok.key.{th}"), g("key"));
                 self.st.insert(format!("tok.basis.{th}"), g("basis"));
@@ -213,6 +230,8 @@ impl World {
     }
     pub fn running(&self, th: &str) -> bool { self.threads.get(th).map_or(false, |t| t.turn == "running") }
     pub fn spent_nano(&self, th: &str) -> u64 { self.threads.get(th).map_or(0, |t| t.spent_nano) }
+    /// Thread usage summary: (turns, tokens, spent_nano).
+    pub fn usage_of(&self, th: &str) -> (u64, u64, u64) { self.threads.get(th).map_or((0, 0, 0), |t| (t.turns, t.tokens, t.spent_nano)) }
 
     /// The thread's slice for `Cx`.
     pub fn cx(&self, th: &str) -> Cx {
@@ -266,6 +285,7 @@ mod tests {
         w.apply(r#"{"$":"ProviderSet","id":"t","provider":"codex","model":"m","at":10}"#);
         assert_eq!(w.cx("t").tok_basis, "x:S1:9/0/0/1/0/0", "back on Codex: its session's totals");
         assert_eq!(w.spent_nano("t"), 530, "spend counts every agent's turns");
+        assert_eq!(w.usage_of("t"), (3, 18, 530), "turns, total tokens, and spend accumulate across turns");
     }
     #[test] fn a_turn_reads_its_threads_speed() { assert!(tracked("speed.t1") && tracked("turn.tier.t1"), "the speed dial's setting reaches the turn (agents/speed.rs)"); }
     #[test] fn carry_continues() { assert!(carry_will(&th("running"), "")); assert!(carry_will(&th("running"), "on")); }

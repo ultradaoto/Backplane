@@ -33,7 +33,7 @@ pub fn page_meta(id: &str) -> (&'static str, &'static str) {
         "agents" => ("Agents & Permissions", "Default model, permissions, skills, MCP servers, and rules."),
         "voice" => ("Voice & Audio", "Dictation, microphone, and ring recordings."),
         "machines" => ("Machines & Pairing", "Paired phones, browsers, and linked computers."),
-        "editors" => ("Hardware & Editors", "KiCad, SolidCraft, FreeCAD, and routing."),
+        "editors" => ("Hardware & Editors", "KiCad, tscircuit, SolidCraft, FreeCAD, and routing."),
         "about" => ("About & System", "Updates, privacy, licences, and setup."),
         _ => ("Settings", ""),
     }
@@ -993,6 +993,16 @@ fn cad_with(st: &State, session: &Value, info: &Value, pkg: Option<&crate::files
     v.push(row_f("FreeCAD", &free, vec![field("fpath", "Path to freecadcmd", fpath)], vec![btn("Set", "freecad-path", "", true)]));
     v.extend(freecad_install_row(session, info, fc_here));
     v.extend(solidcraft_rows(st, session, info));
+    let backend = set(st, "eda.backend", "auto");
+    v.push(row("EDA backend", "Choose the source for the Board, Schematic, and 3D tabs.",
+        [("auto", "Auto"), ("kicad", "KiCad"), ("tscircuit", "tscircuit")].iter()
+            .map(|(key, name)| btn(name, "setting", &format!("eda.backend={key}"), backend == *key)).collect()));
+    let path = session["drafts"]["@f.tsci"].as_str().unwrap_or_else(|| set(st, "tscircuit.path", ""));
+    let project = session["sel"].as_str().and_then(|id| st.threads.get(id)).map_or("", |thread| thread.project.as_str());
+    let statuses: Value = serde_json::from_str(info["tscircuit.runtime"].as_str().unwrap_or("")).unwrap_or(Value::Null);
+    let status = statuses[project].as_str().or_else(|| statuses[""].as_str()).unwrap_or("Checking…");
+    v.push(row_f("tscircuit CLI", status,
+        vec![field("tsci", "Path to tsci", path)], vec![btn("Set", "tscircuit-path", "", true)]));
     v.extend([
         row("KiCad over its API", "Edit boards live in a running KiCad instance.", chips(&["on", "off"], set(st, "kicad.ipc", "on"), "kicad.ipc")),
         row("Plan before routing", "Require routing plan approval on complex boards.", chips(&["on", "off"], onoff(crate::plan::is_on(set(st, crate::plan::SETTING, ""))), crate::plan::SETTING)),
@@ -1498,6 +1508,11 @@ pub fn act(hub: &str, session: &Value, action: &str, value: &str) -> Option<Out>
         "freecad-install" => {
             if draft(session, "@finstall") != "ask" { return Some(Out { patch: json!({"drafts": {"@finstall": "ask"}}), cmds }) }
             send(session, hub, "onboard.install", json!({"tool": "freecad"}), &mut cmds, &mut rid); json!({"drafts": {"@finstall": ""}})
+        }
+        "tscircuit-path" => {
+            let raw = session["drafts"]["@f.tsci"].as_str()?.trim();
+            send(session, hub, "setting.set", json!({"key":"tscircuit.path", "value":raw}), &mut cmds, &mut rid);
+            json!({"drafts":{"@f.tsci":raw}})
         }
         "freecad-path" => {
             if !session["drafts"]["@f.fpath"].is_string() { return Some(Out { patch: json!({}), cmds }) }
@@ -2485,7 +2500,7 @@ mod tests {
     }
 
     /// Every setting, action and field Settings had before its pages were regrouped (night n1128), frozen: a fresh hub's pages must still reach each one.
-    const INVENTORY: &[&str] = &["board-add", "browser-start", "dev-star", "device-invite", "device-web-access", "freecad-install-ask", "freecad-path", "hook-secret", "hook-url",
+    const INVENTORY: &[&str] = &["board-add", "browser-start", "dev-star", "device-invite", "device-web-access", "freecad-install-ask", "freecad-path", "tscircuit-path", "hook-secret", "hook-url",
         "kicad-install-ask", "kicad-path", "machine-code", "machine-pair", "notify-quiet", "ob-replay", "open-url", "ring-op", "ring-search", "rule-add", "secret-save",
         "setting:agent.model", "setting:agent.provider", "setting:agent.thinking", "setting:fallback.chain", "setting:fallback.on", "setting:files.max.mb",
         "setting:git.auto_push", "setting:git.off_branch", "setting:kicad.ipc", "setting:mouse.2d", "setting:mouse.3d", "setting:mouse.invert",
@@ -2493,7 +2508,7 @@ mod tests {
         "setting:order.enabled", "setting:order.estimates", "setting:plan.routing", "setting:recall.bots", "setting:restart.continue", "setting:settle.done",
         "setting:settle.idle.minutes", "setting:settle.personal.minutes", "setting:sidebar.attention", "setting:sidebar.groups", "setting:sidebar.view",
         "setting:telemetry.reset", "setting:telemetry.share", "setting:text.model", "setting:text.provider", "setting:thread.env", "setting:ui.theme",
-        "setting:update.channel", "setting:viewer.board3d", "setting:viewer.designMode", "setting:viewer.mech", "setting:voice.always",
+        "setting:eda.backend", "setting:update.channel", "setting:viewer.board3d", "setting:viewer.designMode", "setting:viewer.mech", "setting:voice.always",
         "setting:voice.cmd.auto", "setting:voice.cmd.cancel", "setting:voice.cmd.newline", "setting:voice.cmd.scratch", "setting:voice.cmd.send",
         "setting:voice.device", "setting:voice.engine", "setting:voice.eot", "setting:voice.eot.jev", "setting:voice.eot.threshold", "setting:voice.model",
         "solidcraft-path", "telemetry-on", "tz-set", "voice-jev-model", "voice-op", "voice-phrases", "voice-term"];

@@ -594,6 +594,30 @@ fn tool_text(r: &Value) -> Value { serde_json::from_str(r["result"]["content"][0
     let other = path_of(&m.url("t1700001001-1", "")); assert_eq!(post(m.port, &other.replace("t1700001001-1", T1), body).await.0, 401); // another thread's key
     assert_eq!(post(m.port, &path_of(&m.url(T1, "")), "{not json").await.1, json!({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"parse error"}}).to_string());
 }
+/// The MCP endpoint is recorded in the home and reused: an ACP session is given its URL once (session/new) and a resume never
+/// re-sends it, so a new port or secret would leave every resumed session's tools dead (Nov 30: a restart mid-job did exactly
+/// that). The listener itself dies with the old process (its accept task has no shutdown), so the cross-process reuse is what
+/// the file must carry: port and secret, exactly what `url()` would serve. A second start in the same runtime cannot bind the
+/// held port, and moves (new secret, file updated) — the fallback the file also has to record.
+#[tokio::test(flavor = "multi_thread")] async fn the_mcp_endpoint_is_recorded_and_moved_well() {
+    let sd = dir("m4-bin"); perf_standin(&sd, 1);
+    let (_hub, ag, home, _w) = start("m4", |w| base_log(w, 1, ""), |_| Cli::standin(&sd)).await;
+    let file = home.join("mcp").join("endpoint.json");
+    let saved: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    let (port, secret) = (saved["port"].as_u64().unwrap(), saved["secret"].as_str().unwrap().to_string());
+    let m = ag.mcp.get().unwrap();
+    assert_eq!(m.port as u64, port, "the file says what serves");
+    assert_eq!(m.url(T1, ""), format!("http://127.0.0.1:{port}/mcp/{T1}?k={}", mcp::mcp_key(&secret, &mcp::Mcp::seg(T1, ""))), "the URL the file's fields rebuild is the URL that serves");
+    // a start whose saved port is taken (this runtime still holds it): the endpoint moves, and the file says the new one
+    let hub2 = Hub::start(Cfg { home: home.to_path_buf(), version: "0.1.0-dev".into(), commit: "c".into(), listen: "x".into(), os: "linux".into(), arch: "x64".into() }, Arc::new(Canned { reply: json!({}) })).await.unwrap();
+    let ag2 = Agents::start_with(hub2.clone(), Cli::standin(&sd)).await.unwrap();
+    let m2 = ag2.mcp.get().unwrap();
+    let saved2: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    assert_ne!(m2.port, m.port, "the held port was given up");
+    assert_eq!(m2.port as u64, saved2["port"].as_u64().unwrap(), "the move is recorded");
+    assert_ne!(m2.secret.as_str(), secret.as_str(), "a moved endpoint takes a new secret");
+    assert_eq!(saved2["secret"].as_str(), Some(m2.secret.as_str()), "and the file says it");
+}
 /// #1287: with every connection taken, the next caller is told the hub is busy (503 and a JSON-RPC error), never a connection closed with nothing said
 #[tokio::test(flavor = "multi_thread")] async fn a_full_mcp_endpoint_says_it_is_busy() {
     let sd = dir("m5-bin"); perf_standin(&sd, 1);
@@ -892,9 +916,12 @@ fn tool_text(r: &Value) -> Value { serde_json::from_str(r["result"]["content"][0
     // arguments, prompt and the MCP config (its port, generation and key differ by run)
     let (g, w) = (norm(&got), norm(&want));
     // the MCP config is a private file under the hub's home (its key is on no command line, F-009): the argument is its path, not the JSON
+    // the fixture is the prompt of every platform: the note macOS adds to it (prompt.rs) is taken out before the two are compared
+    let mac_note = prompt::macos_privacy(cfg!(target_os = "macos"));
     for (i, (a, b)) in g.iter().zip(w.iter()).enumerate() { if a.ends_with(".mcp.json") && !a.starts_with('{') { assert!(b.starts_with("mcp:") && std::path::Path::new(a).is_absolute() && !a.contains("k="), "{a}"); continue }
         if a.starts_with('{') && a.contains("mcpServers") { assert!(a.contains("\"pcbparts\":{\"type\":\"http\",\"url\":\"https://pcbparts.dev/mcp\"}") && b.contains("pcbparts")); continue }
-        assert_eq!(a, b, "argument {i}") }
+        let a = if mac_note.is_empty() { a.to_string() } else { a.replacen(&format!("\n\n{mac_note}"), "", 1) };
+        assert_eq!(a[..], b[..], "argument {i}") }
     assert!(got.last().unwrap().ends_with(".mcp.json") && got.iter().all(|a| !a.contains("?k=") && !a.contains("mcpServers")), "no key and no config in argv: {got:?}"); ag.shutdown();
 }
 
@@ -1418,7 +1445,10 @@ const TESTCLI: &str = "#!/bin/sh\nread hello\necho '{\"q\":1}'\nread ans\necho \
     assert!(ev.iter().any(|e| is(e, "ThreadCreated") && e["id"] == child.as_str() && e["title"] == "Child"));
     assert!(ev.iter().any(|e| is(e, "TaskStateSet") && e["state"] == "done"), "{ev:?}");
     let m = ev.iter().find(|e| is(e, "MessagePosted") && e["thread"] == T1 && e["role"] == "system").expect("the result message");
-    assert_eq!(m["msg"], format!("t:{child}:td-{task}")); assert!(m["text"].as_str().unwrap().starts_with(&format!("[Backplane] Delegated task {task} (codex) finished:\n\nre: do the child work")), "{}", m["text"]);
+    assert_eq!(m["msg"], format!("t:{child}:td-{task}")); { // who ran it now also says what it spent ("codex · 110 tok"), so the name and the ending are read apart
+        let t = m["text"].as_str().unwrap(); let rest = t.strip_prefix(&format!("[Backplane] Delegated task {task} (codex")).unwrap_or_else(|| panic!("{t}"));
+        let (who, said) = rest.split_once(") finished:\n\n").unwrap_or_else(|| panic!("{t}"));
+        assert!((who.is_empty() || who.starts_with(" · ")) && said.starts_with("re: do the child work"), "{t}"); }
     tokio::time::sleep(Duration::from_millis(1500)).await; let all = log_from(&hub, from).await;
     let at = |f: &dyn Fn(&Value) -> bool| all.iter().position(|e| f(e)).unwrap();
     assert!(at(&|e| is(e, "TaskStateSet") && e["state"] == "done") < at(&|e| is(e, "MessagePosted") && e["role"] == "system") && at(&|e| is(e, "MessagePosted") && e["role"] == "system") < at(&|e| is(e, "TaskDelivered")), "task_finish_delivered_last");
@@ -3326,5 +3356,42 @@ async fn tool_read_respects_max_bytes_and_keeps_newest_entries() {
     }
     assert_eq!(slow.bots.lock().unwrap().as_slice(), ["b1"]);
     assert_eq!(slow.rooms.lock().unwrap().as_slice(), ["r1"]);
+    ag.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread")] async fn stop_escalates_and_kills_wedged_claude_process_tree() {
+    let sd = dir("wedged-stop-bin"); script(&sd, "claude", DEAF);
+    let (hub, ag, _h, _w) = start("wedged-stop", |w| base_log(w, 1, ""), |_| Cli::standin(&sd)).await;
+    let from = len(&hub).await;
+    rpc(&hub, "turn.start", json!({"thread":T1,"text":"run a hung foreground command"})).await;
+    let end = Instant::now() + Duration::from_secs(15);
+    while ag.stats.procs_spawned.load(Relaxed) == 0 && Instant::now() < end { tokio::time::sleep(Duration::from_millis(20)).await }
+    assert_eq!(ag.stats.procs_spawned.load(Relaxed), 1, "DEAF claude spawned");
+
+    // First Stop sends soft interrupt; DEAF ignores it, so within ~5s escalation terminates the process tree.
+    assert_eq!(rpc(&hub, "turn.interrupt", json!({"thread":T1})).await["ok"], true);
+    let ev = until(&hub, from, 20, |ev| ev.iter().any(|e| is(e, "ActivityLogged") && e["kind"] == "stop" && e["summary"].as_str().unwrap_or("").contains("terminated its process tree"))).await;
+    assert!(ev.iter().any(|e| turn_is(e, "interrupted")), "turn marked interrupted");
+    assert!(ev.iter().any(|e| is(e, "ActivityLogged") && e["kind"] == "stop" && e["summary"].as_str().unwrap_or("").contains("terminated its process tree")), "escalation logged");
+    assert_eq!(ag.stats.procs_exited.load(Relaxed), 1, "wedged process was killed");
+    ag.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread")] async fn second_stop_immediately_terminates_wedged_claude_process() {
+    let sd = dir("wedged-stop2-bin"); script(&sd, "claude", DEAF);
+    let (hub, ag, _h, _w) = start("wedged-stop2", |w| base_log(w, 1, ""), |_| Cli::standin(&sd)).await;
+    let from = len(&hub).await;
+    rpc(&hub, "turn.start", json!({"thread":T1,"text":"run another hung command"})).await;
+    let end = Instant::now() + Duration::from_secs(15);
+    while ag.stats.procs_spawned.load(Relaxed) == 0 && Instant::now() < end { tokio::time::sleep(Duration::from_millis(20)).await }
+
+    // First Stop + immediate second Stop escalates immediately without waiting out the 5s grace.
+    assert_eq!(rpc(&hub, "turn.interrupt", json!({"thread":T1})).await["ok"], true);
+    let t0 = Instant::now();
+    assert_eq!(rpc(&hub, "turn.interrupt", json!({"thread":T1})).await["ok"], true);
+    let ev = until(&hub, from, 10, |ev| ev.iter().any(|e| is(e, "ActivityLogged") && e["kind"] == "stop" && e["summary"].as_str().unwrap_or("").contains("Stopped the agent process tree"))).await;
+    assert!(t0.elapsed() < Duration::from_secs(3), "second Stop escalated immediately, took {:?}", t0.elapsed());
+    assert!(ev.iter().any(|e| is(e, "ActivityLogged") && e["kind"] == "stop"));
+    assert_eq!(ag.stats.procs_exited.load(Relaxed), 1);
     ag.shutdown();
 }

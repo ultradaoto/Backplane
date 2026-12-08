@@ -5749,6 +5749,12 @@ machines.setup.ui.ready	Ready	準備完了	Listo
 machines.setup.ui.attention	Needs attention	対応が必要	Requiere atención
 machines.setup.ui.unknown	Unknown	未確認	Sin confirmar
 machines.setup.ui.readonly	Read-only access	閲覧のみ	Acceso de solo lectura
+machines.setup.ui.busy.moving	Moving…	移動中…	Moviendo…
+machines.setup.ui.busy.sending	Sending…	送信中…	Enviando…
+machines.setup.ui.busy.starting	Starting…	開始中…	Iniciando…
+machines.setup.ui.busy.installing	Installing…	インストール中…	Instalando…
+machines.setup.ui.busy.checking	Checking…	確認中…	Comprobando…
+machines.setup.ui.busy.connecting	Connecting…	接続中…	Conectando…
 web.machines.steps	Finish setting up	セットアップを完了する	Termina la configuración
 web.machines.yours	Your machines	あなたのマシン	Tus máquinas
 web.machines.hint.title	Keep assistant running while {here} sleeps	{here} のスリープ中も Uberbot を動かし続ける	Mantén Uberbot en marcha mientras {here} duerme
@@ -5913,7 +5919,7 @@ settings.sub.notifications	Alerts, sounds, quiet hours, and webhooks.	通知、�
 settings.sub.agents	Default model, permissions, skills, MCP servers, and rules.	既定モデル、権限、スキル、MCP サーバー、ルール。	Modelo predeterminado, permisos, habilidades, servidores MCP y reglas.
 settings.sub.voice	Dictation, microphone, and ring recordings.	音声入力、マイク、リング録音。	Dictado, micrófono y grabaciones del anillo.
 settings.sub.machines	Paired phones, browsers, and linked computers.	ペアリング済みのスマートフォン、ブラウザ、接続マシン。	Teléfonos vinculados, navegadores y equipos enlazados.
-settings.sub.editors	KiCad, SolidCraft, FreeCAD, and routing.	KiCad、SolidCraft、FreeCAD、配線設定。	KiCad, SolidCraft, FreeCAD y enrutado.
+settings.sub.editors	KiCad, tscircuit, SolidCraft, FreeCAD, and routing.	KiCad, tscircuit、SolidCraft、FreeCAD、配線設定。	KiCad, tscircuit, SolidCraft, FreeCAD y enrutado.
 settings.sub.about	Updates, privacy, licences, and setup.	更新、プライバシー、ライセンス、初期設定。	Actualizaciones, privacidad, licencias y configuración.
 settings.accounts.notsetup	Providers not set up	未設定のプロバイダー	Proveedores sin configurar
 settings.about.pkg	Updates install with your system package.	アップデートはシステムパッケージでインストールされます。	Las actualizaciones se instalan con el paquete del sistema.
@@ -6100,6 +6106,10 @@ focus.zone.radar.empty	Nothing drifting. Commitments and active projects are on 
 focus.act.delegate	Delegate	委任	Delegar
 focus.act.drop	Drop	取り下げ	Descartar
 focus.act.park	Park	保留	Pausar
+eda.editors	Editors	エディター	Editores
+eda.backend	EDA backend	EDA バックエンド	Motor EDA
+eda.backend.detail	Choose the source for the Board, Schematic, and 3D tabs.	基板、回路図、3D タブのソースを選択します。	Elige la fuente para las pestañas de placa, esquema y 3D.
+eda.auto	Auto	自動	Automático
 """#
 
     /// thread.count = {n, plural, one {# thread} other {# threads}}
