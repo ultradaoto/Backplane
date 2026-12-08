@@ -1,5 +1,6 @@
 //! Counts-only screen audit. No hub, helpers, agents or writes; bodies are read one indexed page at a time.
 //! Only synthetic logs are accepted; stdout contains counts and fixed refusal labels, never content or ids.
+#[macro_use] #[path = "../devprof_macros.rs"] mod devprof_macros;
 #[path="../state/mod.rs"] mod state;
 #[path="../store.rs"] mod store;
 use bp_plat::plat;
@@ -70,6 +71,8 @@ mod skillx { pub use crate::skillx_model_ as model; }
 #[path="../agents/review_mode.rs"] pub mod review_mode_;
 #[path="../agents/unanswered.rs"] pub mod unanswered_;
 #[path="../agents/budget.rs"] pub mod budget_;
+// (agents/quota.rs names its sibling `super::budget`; its parent here is this file)
+pub use budget_ as budget;
 #[path="../agents/quota.rs"] pub mod quota_;
 #[path="../agents/speed.rs"] pub mod speed_;
 #[path="../agents/ask.rs"] pub mod ask_;

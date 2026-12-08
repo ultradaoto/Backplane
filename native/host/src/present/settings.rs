@@ -33,7 +33,7 @@ pub fn page_meta(id: &str) -> (&'static str, &'static str) {
         "agents" => ("Agents & Permissions", "Default model, permissions, skills, MCP servers, and rules."),
         "voice" => ("Voice & Audio", "Dictation, microphone, and ring recordings."),
         "machines" => ("Machines & Pairing", "Paired phones, browsers, and linked computers."),
-        "editors" => ("Hardware & Editors", "KiCad, SolidCraft, FreeCAD, and routing."),
+        "editors" => ("Hardware & Editors", "KiCad, tscircuit, SolidCraft, FreeCAD, and routing."),
         "about" => ("About & System", "Updates, privacy, licences, and setup."),
         _ => ("Settings", ""),
     }
@@ -166,6 +166,7 @@ fn url_ok(u: &str) -> bool { (u.starts_with("http://") || u.starts_with("https:/
 
 /// Opt-in Executive Focus / Chief-of-Staff settings (Uberbot extension; off by default).
 fn focus_rows(st: &State) -> Vec<Value> {
+    prof!("present.settings.focus");
     let enabled = set(st, crate::bots::focus::SETTING_ENABLED, "off") == "on";
     let mut r = vec![row(
         "Executive Focus (Chief of Staff)",
@@ -201,6 +202,22 @@ fn threads_core(st: &State) -> Vec<Value> {
     ]
 }
 
+/// Shared one-click Plan guardrails preset row (Settings > Accounts).
+fn plan_guardrails_row(st: &State) -> Value {
+    use crate::agents::{budget, quota};
+    let q5 = set(st, quota::FIVE_HOUR_KEY, "");
+    let qw = set(st, quota::WEEKLY_KEY, "");
+    let bdg = set(st, budget::DEFAULT_KEY, "");
+    let eff = set(st, quota::TASK_EFFORT_KEY, "");
+    let active = quota::active_preset(q5, qw, bdg, eff);
+    let btns = vec![
+        btn("Small plan (80% · $2 · med)", quota::PRESET_ACTION, "small", active == "small"),
+        btn("Balanced (90% · $5 · med)", quota::PRESET_ACTION, "balanced", active == "balanced"),
+        btn("Off", quota::PRESET_ACTION, "off", active == "off"),
+    ];
+    row("Plan guardrails", &quota::guardrails_summary(q5, qw, bdg, eff), btns)
+}
+
 /// Power-user thread timers and attachment limits (folded under Advanced on General).
 fn threads_adv(st: &State) -> Vec<Value> {
     let idle = set(st, "settle.idle.minutes", "15");
@@ -234,6 +251,17 @@ fn limits_rows(st: &State, session: &Value) -> Vec<Value> {
         ],
     );
     if !budget_err.is_empty() { budget_row["tone"] = json!("bad"); }
+    let cur_task_effort = quota::stored_task_effort(set(st, quota::TASK_EFFORT_KEY, ""));
+    let task_effort_row = row(
+        "Default subagent effort",
+        "Thinking effort applied to delegated tasks when no effort is passed explicitly. Use medium or low on smaller plans so subagents do not inherit xhigh and drain quota.",
+        vec![
+            btn("Inherit", "setting", &format!("{}=", quota::TASK_EFFORT_KEY), cur_task_effort.is_empty()),
+            btn("Low", "setting", &format!("{}=low", quota::TASK_EFFORT_KEY), cur_task_effort == "low"),
+            btn("Medium", "setting", &format!("{}=medium", quota::TASK_EFFORT_KEY), cur_task_effort == "medium"),
+            btn("High", "setting", &format!("{}=high", quota::TASK_EFFORT_KEY), cur_task_effort == "high"),
+        ],
+    );
     let quota_row = |label: &str, note: &str, key: &str, fld: &str, err_k: &str, act: &str| {
         let cur = quota::parse_pct_stored(set(st, key, "")).map(|n| n.to_string()).unwrap_or_default();
         let fk = format!("@f.{fld}");
@@ -271,7 +299,7 @@ fn limits_rows(st: &State, session: &Value) -> Vec<Value> {
         "@qwk.err",
         quota::WEEKLY_ACTION,
     );
-    vec![budget_row, q5h_row, qwk_row]
+    vec![plan_guardrails_row(st), budget_row, task_effort_row, q5h_row, qwk_row]
 }
 /// Settings > Notifications' webhook (under Advanced).
 fn webhook(st: &State, session: &Value) -> Vec<Value> {
@@ -993,6 +1021,16 @@ fn cad_with(st: &State, session: &Value, info: &Value, pkg: Option<&crate::files
     v.push(row_f("FreeCAD", &free, vec![field("fpath", "Path to freecadcmd", fpath)], vec![btn("Set", "freecad-path", "", true)]));
     v.extend(freecad_install_row(session, info, fc_here));
     v.extend(solidcraft_rows(st, session, info));
+    let backend = set(st, "eda.backend", "auto");
+    v.push(row("EDA backend", "Use either automatically, or prefer one when a project has both.",
+        [("auto", "Either (auto)"), ("kicad", "KiCad"), ("tscircuit", "tscircuit")].iter()
+            .map(|(key, name)| btn(name, "setting", &format!("eda.backend={key}"), backend == *key)).collect()));
+    let path = session["drafts"]["@f.tsci"].as_str().unwrap_or_else(|| set(st, "tscircuit.path", ""));
+    let project = session["sel"].as_str().and_then(|id| st.threads.get(id)).map_or("", |thread| thread.project.as_str());
+    let statuses: Value = serde_json::from_str(info["tscircuit.runtime"].as_str().unwrap_or("")).unwrap_or(Value::Null);
+    let status = statuses[project].as_str().or_else(|| statuses[""].as_str()).unwrap_or("Checking…");
+    v.push(row_f("tscircuit CLI", status,
+        vec![field("tsci", "Path to tsci", path)], vec![btn("Set", "tscircuit-path", "", true)]));
     v.extend([
         row("KiCad over its API", "Edit boards live in a running KiCad instance.", chips(&["on", "off"], set(st, "kicad.ipc", "on"), "kicad.ipc")),
         row("Plan before routing", "Require routing plan approval on complex boards.", chips(&["on", "off"], onoff(crate::plan::is_on(set(st, crate::plan::SETTING, ""))), crate::plan::SETTING)),
@@ -1111,7 +1149,8 @@ fn usage(st: &State) -> Vec<Value> {
     if per.is_empty() { return vec![row("Tokens and cost", "No turns counted yet.", vec![])] }
     let mut all = [0u64; 7]; for a in per.values() { for i in 0..7 { all[i] += a[i]; } }
     let mut v: Vec<Value> = per.iter().map(|(p, a)| row(if p.is_empty() { "Unknown provider" } else { p }, &line(a), vec![])).collect();
-    v.push(row("All threads", &line(&all), vec![])); v
+    v.push(row("All threads", &line(&all), vec![]));
+    v
 }
 
 /// Settings > Ring (docs/ring.md): the rows the phones get too (voice/ringpage.rs), from the hub's `ring.setup` and `ring.notes`, the search field as typed here.
@@ -1395,6 +1434,7 @@ pub fn mark_changed(rows: &mut [Value], fresh: &[Value]) {
 /// The rows shown while the dialog is open: the page menu (no page chosen) or one page, its first row the way back. A page's rows say what
 /// differs from a fresh hub (`mark_changed`), but setup's, which read the disk.
 pub fn view(st: &State, session: &Value, info: &Value) -> Value {
+    prof!("present.settings");
     let p = page(session);
     let rows = if p.is_empty() {
         // `words`, `notes`, `also`: what the page holds, for a client's search (the desktop finds "Group projects" under Appearance, Quiet hours by "night")
@@ -1498,6 +1538,11 @@ pub fn act(hub: &str, session: &Value, action: &str, value: &str) -> Option<Out>
         "freecad-install" => {
             if draft(session, "@finstall") != "ask" { return Some(Out { patch: json!({"drafts": {"@finstall": "ask"}}), cmds }) }
             send(session, hub, "onboard.install", json!({"tool": "freecad"}), &mut cmds, &mut rid); json!({"drafts": {"@finstall": ""}})
+        }
+        "tscircuit-path" => {
+            let raw = session["drafts"]["@f.tsci"].as_str()?.trim();
+            send(session, hub, "setting.set", json!({"key":"tscircuit.path", "value":raw}), &mut cmds, &mut rid);
+            json!({"drafts":{"@f.tsci":raw}})
         }
         "freecad-path" => {
             if !session["drafts"]["@f.fpath"].is_string() { return Some(Out { patch: json!({}), cmds }) }
@@ -1660,6 +1705,18 @@ pub fn act(hub: &str, session: &Value, action: &str, value: &str) -> Option<Out>
                 Ok(v) => { send(session, hub, "setting.set", json!({"key": key, "value": v}), &mut cmds, &mut rid); json!({"drafts": {err_k: "", fld: Value::Null}}) }
                 Err(e) => json!({"drafts": {err_k: e}}),
             }
+        }
+        // Settings › Usage & Threads › One-click plan guardrail presets (agents/quota.rs)
+        a if a == crate::agents::quota::PRESET_ACTION => {
+            let Some(entries) = crate::agents::quota::preset_entries(value) else { return None };
+            for (k, v) in entries {
+                send(session, hub, "setting.set", json!({"key": k, "value": v}), &mut cmds, &mut rid);
+            }
+            json!({"drafts": {
+                "@tbudget.err": "", "@f.tbudget": Value::Null,
+                "@q5h.err": "", "@f.q5h": Value::Null,
+                "@qwk.err": "", "@f.qwk": Value::Null,
+            }})
         }
         "tz-set" => {
             let z = if !value.trim().is_empty() { value.trim().to_string() } else { draft(session, "@f.tzname").trim().to_string() };
@@ -2275,6 +2332,58 @@ mod tests {
         assert!(note("All threads").starts_with("6 turns · input 111"), "{}", note("All threads"));
         assert_eq!(note_of_empty(), "No turns counted yet.");
     }
+    #[test] fn plan_guardrail_presets_set_all_four_keys_and_light_active_chip() {
+        let sent = |o: &Out| -> Vec<(String, String)> {
+            o.cmds.iter().map(|c| {
+                let m: Value = serde_json::from_str(c["text"].as_str().unwrap()).unwrap();
+                (m["p"]["key"].as_str().unwrap().to_string(), m["p"]["value"].as_str().unwrap().to_string())
+            }).collect()
+        };
+        let sm = act("h", &json!({"rid": 1, "drafts": {"@q5h.err": "bad"}}), crate::agents::quota::PRESET_ACTION, "small").unwrap();
+        assert_eq!(sent(&sm), vec![
+            ("quota.stop.five_hour_pct".into(), "80".into()),
+            ("quota.stop.weekly_pct".into(), "85".into()),
+            ("task.budget.default_usd".into(), "2".into()),
+            ("task.effort.default".into(), "medium".into()),
+        ]);
+        assert_eq!(sm.patch["drafts"]["@q5h.err"], "");
+
+        let bal = act("h", &json!({"rid": 1}), crate::agents::quota::PRESET_ACTION, "balanced").unwrap();
+        assert_eq!(sent(&bal), vec![
+            ("quota.stop.five_hour_pct".into(), "90".into()),
+            ("quota.stop.weekly_pct".into(), "90".into()),
+            ("task.budget.default_usd".into(), "5".into()),
+            ("task.effort.default".into(), "medium".into()),
+        ]);
+
+        let off = act("h", &json!({"rid": 1}), crate::agents::quota::PRESET_ACTION, "off").unwrap();
+        assert_eq!(sent(&off), vec![
+            ("quota.stop.five_hour_pct".into(), "".into()),
+            ("quota.stop.weekly_pct".into(), "".into()),
+            ("task.budget.default_usd".into(), "".into()),
+            ("task.effort.default".into(), "".into()),
+        ]);
+        assert!(act("h", &json!({"rid": 1}), crate::agents::quota::PRESET_ACTION, "nope").is_none());
+
+        // Active preset chip lights up on Settings > Accounts (and legacy "usage" slug)
+        let s = st(&[
+            ("quota.stop.five_hour_pct", "80"),
+            ("quota.stop.weekly_pct", "85"),
+            ("task.budget.default_usd", "2"),
+            ("task.effort.default", "medium"),
+        ]);
+        for page in ["usage", "accounts"] {
+            let v = view(&s, &json!({"drafts": {"@settings.page": page}}), &json!({}));
+            let g = v["rows"].as_array().unwrap().iter().find(|r| r["label"] == "Plan guardrails").expect(page);
+            let on: Vec<&str> = g["buttons"].as_array().unwrap().iter().filter(|b| b["on"] == true).map(|b| b["value"].as_str().unwrap()).collect();
+            assert_eq!(on, ["small"], "{page}");
+            assert!(g["note"].as_str().unwrap().contains("Subagent effort: medium"), "{}", g["note"]);
+        }
+        let tv = view(&s, &json!({"drafts": {"@settings.page": "accounts"}}), &json!({}));
+        let eff_row = tv["rows"].as_array().unwrap().iter().find(|r| r["label"] == "Default subagent effort").unwrap();
+        let eff_on: Vec<&str> = eff_row["buttons"].as_array().unwrap().iter().filter(|b| b["on"] == true).map(|b| b["label"].as_str().unwrap()).collect();
+        assert_eq!(eff_on, ["Medium"]);
+    }
     fn note_of_empty() -> String { by(&page_rows(&st(&[]), "usage", json!({})), "Tokens and cost")["note"].as_str().unwrap().to_string() }
     #[test] fn a_page_leads_with_the_way_back_and_marks_the_current_chip() {
         let v = view(&st(&[("settle.idle.minutes", "30"), ("restart.continue", "off")]), &json!({"drafts": {"@settings.page": "threads"}}), &json!({}));
@@ -2485,7 +2594,7 @@ mod tests {
     }
 
     /// Every setting, action and field Settings had before its pages were regrouped (night n1128), frozen: a fresh hub's pages must still reach each one.
-    const INVENTORY: &[&str] = &["board-add", "browser-start", "dev-star", "device-invite", "device-web-access", "freecad-install-ask", "freecad-path", "hook-secret", "hook-url",
+    const INVENTORY: &[&str] = &["board-add", "browser-start", "dev-star", "device-invite", "device-web-access", "freecad-install-ask", "freecad-path", "tscircuit-path", "hook-secret", "hook-url",
         "kicad-install-ask", "kicad-path", "machine-code", "machine-pair", "notify-quiet", "ob-replay", "open-url", "ring-op", "ring-search", "rule-add", "secret-save",
         "setting:agent.model", "setting:agent.provider", "setting:agent.thinking", "setting:fallback.chain", "setting:fallback.on", "setting:files.max.mb",
         "setting:git.auto_push", "setting:git.off_branch", "setting:kicad.ipc", "setting:mouse.2d", "setting:mouse.3d", "setting:mouse.invert",
@@ -2493,7 +2602,7 @@ mod tests {
         "setting:order.enabled", "setting:order.estimates", "setting:plan.routing", "setting:recall.bots", "setting:restart.continue", "setting:settle.done",
         "setting:settle.idle.minutes", "setting:settle.personal.minutes", "setting:sidebar.attention", "setting:sidebar.groups", "setting:sidebar.view",
         "setting:telemetry.reset", "setting:telemetry.share", "setting:text.model", "setting:text.provider", "setting:thread.env", "setting:ui.theme",
-        "setting:update.channel", "setting:viewer.board3d", "setting:viewer.designMode", "setting:viewer.mech", "setting:voice.always",
+        "setting:eda.backend", "setting:update.channel", "setting:viewer.board3d", "setting:viewer.designMode", "setting:viewer.mech", "setting:voice.always",
         "setting:voice.cmd.auto", "setting:voice.cmd.cancel", "setting:voice.cmd.newline", "setting:voice.cmd.scratch", "setting:voice.cmd.send",
         "setting:voice.device", "setting:voice.engine", "setting:voice.eot", "setting:voice.eot.jev", "setting:voice.eot.threshold", "setting:voice.model",
         "solidcraft-path", "telemetry-on", "tz-set", "voice-jev-model", "voice-op", "voice-phrases", "voice-term"];

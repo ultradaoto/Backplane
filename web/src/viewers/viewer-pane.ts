@@ -53,6 +53,8 @@ interface ViewerFilesReply {
   root?: string;
   pcb?: string;
   sch?: string;
+  cad?: string;
+  edaBackends?: string[];
   hasGerbers?: boolean;
 }
 
@@ -797,6 +799,8 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
 
   function setBanner(note: string, warn: boolean): void {
     bannerEl.textContent = note;
+    bannerEl.style.whiteSpace = warn ? "pre-wrap" : "";
+    bannerEl.style.fontFamily = warn && note.includes("\n") ? "monospace" : "";
     bannerEl.hidden = !note;
     bannerEl.classList.toggle("is-warn", warn);
   }
@@ -832,6 +836,39 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
     }
 
     controlsEl.replaceChildren();
+
+    if (
+      Array.isArray(filesInfo.edaBackends) &&
+      filesInfo.edaBackends.length > 1 &&
+      (page === "board" || page === "schematic" || page === "3d" || page === "split")
+    ) {
+      for (const b of filesInfo.edaBackends) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "bp-v-btn" + (filesInfo.cad === b ? " is-on" : "");
+        btn.dataset.edaBackend = b;
+        btn.textContent = b === "kicad" ? "KiCad" : b;
+        btn.setAttribute("aria-pressed", filesInfo.cad === b ? "true" : "false");
+        btn.addEventListener("click", () => {
+          if (filesInfo.cad === b || !threadId) return;
+          void (async () => {
+            try {
+              const updated = await api.hub.rpc<ViewerFilesReply>("viewer.eda", {
+                thread: threadId,
+                backend: b,
+              });
+              if (updated) filesInfo = updated;
+              selectedPath = "";
+              renderHeader();
+              void startWatch(true);
+            } catch (err) {
+              setBanner(err instanceof Error ? err.message : String(err), true);
+            }
+          })();
+        });
+        controlsEl.append(btn);
+      }
+    }
 
     if (page === "mech" && mechParts.length > 1) {
       const sel = document.createElement("select");
