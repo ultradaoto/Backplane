@@ -267,8 +267,8 @@ impl Plots {
               s.root = root.to_string();
               s.file = f;
               let rt = (!s.root.is_empty()).then(|| std::path::Path::new(&s.root));
-              if force { s.plot = None; s.stamp = None; }
-              else if !s.busy && !is_version(&s.file) && s.stamp.as_ref() != Some(&stamp_in(&s.file, rt)) { s.plot = None } // Pv.fresh: a plot of an older file is not sent
+              if force { if !super::tscircuit::is_source(&s.file) { s.plot = None; } s.stamp = None; }
+              else if !s.busy && !super::tscircuit::is_source(&s.file) && !is_version(&s.file) && s.stamp.as_ref() != Some(&stamp_in(&s.file, rt)) { s.plot = None } // Pv.fresh: a plot of an older file is not sent
               todo.push(ky);
           }
           self.gc(&mut st);
@@ -308,7 +308,7 @@ impl Plots {
                   if held { /* a forced re-read of a member: its source is reset below */ } else { st.subs.entry(client).or_default().push(Sub { key: ky.clone(), held: vec![], mesh: vec![], fresh: true, base: String::new(), kept: 0, kept_chunks: Default::default(), with_chunk_hashes: false, parts_at: 0 }); }
                   let s = st.srcs.entry(ky.clone()).or_insert_with(|| Src { kind: k, root: root.to_string(), file: file.clone(), ..Default::default() });
                   s.root = root.to_string(); s.file = file;
-                  if force { s.plot = None; s.stamp = None; }
+                  if force { if !super::tscircuit::is_source(&s.file) { s.plot = None; } s.stamp = None; }
                   todo.push(ky); continue
               }
               if !force {
@@ -319,8 +319,8 @@ impl Plots {
               s.root = root.to_string();
               s.file = file;
               let rt = (!s.root.is_empty()).then(|| std::path::Path::new(&s.root));
-              if force { s.plot = None; s.stamp = None; }
-              else if !s.busy && !is_version(&s.file) && s.stamp.as_ref() != Some(&stamp_in(&s.file, rt)) { s.plot = None }
+              if force { if !super::tscircuit::is_source(&s.file) { s.plot = None; } s.stamp = None; }
+              else if !s.busy && !super::tscircuit::is_source(&s.file) && !is_version(&s.file) && s.stamp.as_ref() != Some(&stamp_in(&s.file, rt)) { s.plot = None }
               todo.push(ky);
           }
           self.gc(&mut st);
@@ -367,8 +367,8 @@ impl Plots {
               s.root = root.to_string();
               s.file = file;
               let rt = (!s.root.is_empty()).then(|| std::path::Path::new(&s.root));
-              if force { s.plot = None; s.stamp = None; }
-              else if !s.busy && !is_version(&s.file) && s.stamp.as_ref() != Some(&stamp_in(&s.file, rt)) { s.plot = None }
+              if force { if !super::tscircuit::is_source(&s.file) { s.plot = None; } s.stamp = None; }
+              else if !s.busy && !super::tscircuit::is_source(&s.file) && !is_version(&s.file) && s.stamp.as_ref() != Some(&stamp_in(&s.file, rt)) { s.plot = None }
               todo.push(ky);
           }
           self.gc(&mut st);
@@ -740,13 +740,40 @@ impl Plots {
             } else { None };
             if solid3 { say(&stage_text(kind, &file, native3d, known > 0, &stepglb::machine(&me.home))) }
             let rt = (!root.is_empty()).then(|| std::path::Path::new(&root));
-            let before = if is_version(&file) { Stamp::default() } else { stamp_in(&file, rt) };
+            let circuit = super::tscircuit::is_source(&file);
+            let circuit_stamp = || {
+                let r = PathBuf::from(&root);
+                async move { Stamp { rev: tokio::task::spawn_blocking(move || super::tscircuit_inputs::revision(&r)).await.unwrap_or_default(), ok: true } }
+            };
+            if circuit { tokio::time::sleep(Duration::from_millis(POLL_MS)).await; }
+            let before = if circuit { circuit_stamp().await } else if is_version(&file) { Stamp::default() } else { stamp_in(&file, rt) };
             let mut parts = None;
-            let out = if native3d { me.run_board3d(&hub, kind, &file, &ky).await.map(|r| match r { Ok((p, plan)) => { parts = plan; (0, String::new(), Some(p)) } Err(e) => (3, e, None) }) }
+            let out = if super::tscircuit::is_source(&file) {
+                let cli = hub.setting("tscircuit.path").await.unwrap_or_default();
+                match super::tscircuit::artifact(&me.home, &root, &file, &before.rev, kind, &cli).await {
+                    Ok(path) if kind == 1 => {
+                        let infos = me.infos(&ky);
+                        tokio::task::spawn_blocking(move || -> Result<_, String> {
+                            let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+                            let forms = super::sexpr::forms(&bytes).ok_or("Invalid compiled schematic")?;
+                            let mut items = plotgen::sch_items(&forms);
+                            items.retain(|item| item.key != "page" && item.layer != 0);
+                            let (plot, info) = plotgen::items_plot(items, 1);
+                            plotgen::write_infos(&infos.to_string_lossy(), &info);
+                            Ok(plot)
+                        }).await.ok().map(|result| match result {
+                            Ok(plot) => (0, String::new(), Some(plot)),
+                            Err(error) => (3, error, None),
+                        })
+                    }
+                    Ok(path) => me.run_native(&hub, kind, &root, &path.to_string_lossy(), &ky, asked).await,
+                    Err(error) => Some((3, error, None)),
+                }
+            } else if native3d { me.run_board3d(&hub, kind, &file, &ky).await.map(|r| match r { Ok((p, plan)) => { parts = plan; (0, String::new(), Some(p)) } Err(e) => (3, e, None) }) }
                 else if !fits { Some((3, solid::big_for(known, solidread::is_step(&file), asked), None)) } else if native() { me.run_native(&hub, kind, &root, &file, &ky, asked).await } else { me.run_child(kind, &root, &file, &ky, asked).await.map(|(c, t)| (c, t, None)) };
-            let after = if is_version(&file) { Stamp::default() } else { stamp_in(&file, rt) };
+            let after = if circuit { circuit_stamp().await } else if is_version(&file) { Stamp::default() } else { stamp_in(&file, rt) };
             let (code, text, made) = match out { Some((c, t, m)) => if before != after { (2, String::new(), None) } else { (c, t, m) }, None => (1, "cannot run the plot reader".into(), None) };
-            let plot = if code == 0 { Some(Arc::new(made.unwrap_or_else(|| plot::parse_child(&text)))) } else { None };
+            let mut plot = if code == 0 { Some(Arc::new(made.unwrap_or_else(|| plot::parse_child(&text)))) } else { None };
             // Keep `s.busy = true` across publication (`send_to_gen` + `revision_gen`) so no concurrent reader can
             // race into publication and reorder frames; also verify `s.read_gen == my_gen` under `self.st`.
             let stale = { let mut st = me.st.lock().unwrap();
@@ -755,7 +782,24 @@ impl Plots {
                       true
                   } else {
                       s.stamp = Some(before.clone());
-                      if let Some(p) = &plot { s.plot = Some(p.clone()) }
+                      let had_warning = s.plot.as_ref().is_some_and(|p| p.warn);
+                      if circuit && code == 3 {
+                          plot = s.plot.take().map(|mut previous| {
+                              let frame = Arc::make_mut(&mut previous);
+                              frame.warn = true;
+                              frame.note = format!("Showing last successful build\n{}", text.trim());
+                              previous
+                          });
+                      }
+                      if let Some(p) = &plot {
+                          s.plot = Some(p.clone());
+                          // An unchanged drawing can gain or lose a compile diagnostic.
+                          if circuit && (had_warning || p.warn) {
+                              for sub in st.subs.values_mut().flatten().filter(|sub| sub.key == ky) {
+                                  sub.fresh = true;
+                              }
+                          }
+                      }
                       false
                   }
               } else { true } };
@@ -860,6 +904,7 @@ impl Plots {
     }
 
     async fn poll(self: Arc<Self>, hub: Arc<Hub>) {
+        let mut backend = project::backend();
         let mut since_look = Duration::ZERO;
         let mut wait = POLL_MS;
         loop {
@@ -874,6 +919,27 @@ impl Plots {
                 since_look += Duration::from_millis(wait);
             }
             if since_look >= WAIT_EVERY { self.look_for_waited(&hub); since_look = Duration::ZERO }
+            let roots: std::collections::BTreeSet<_> = {
+                let st = self.st.lock().unwrap();
+                st.srcs.values().filter(|s| super::tscircuit::is_source(&s.file)).map(|s| s.root.clone()).collect()
+            };
+            let revisions: HashMap<_, _> = if roots.is_empty() { HashMap::new() } else {
+                tokio::task::spawn_blocking(move || roots.into_iter().map(|r| {
+                    let rev = super::tscircuit_inputs::revision(std::path::Path::new(&r));
+                    (r, Stamp { rev, ok: true })
+                }).collect()).await.unwrap_or_default()
+            };
+            let selected = project::backend();
+            if selected != backend {
+                backend = selected;
+                let sources: Vec<_> = self.st.lock().unwrap().srcs.iter().filter(|(k, _)| k.ends_with('|'))
+                    .map(|(k,s)| (k.clone(), s.kind, s.root.clone())).collect();
+                let resolved = tokio::task::spawn_blocking(move || sources.into_iter().map(|(k,kind,root)| (k,own_file(kind,&root))).collect::<Vec<_>>()).await.unwrap_or_default();
+                let mut st = self.st.lock().unwrap();
+                for (k, file) in resolved { if let Some(s) = st.srcs.get_mut(&k) {
+                    if s.file != file { s.file = file; s.stamp = None; s.plot = None; s.again = s.busy; }
+                } }
+            }
             let mut changed = vec![];
             { let mut st = self.st.lock().unwrap();
               // clients that went away
@@ -885,7 +951,7 @@ impl Plots {
               for (k, s) in st.srcs.iter_mut() {
                   if !watched.contains(k) || s.busy || is_version(&s.file) { continue }
                   let rt = (!s.root.is_empty()).then(|| std::path::Path::new(&s.root));
-                  let now = stamp_in(&s.file, rt);
+                  let now = if super::tscircuit::is_source(&s.file) { revisions.get(&s.root).cloned().unwrap_or_default() } else { stamp_in(&s.file, rt) };
                   if s.stamp.as_ref() != Some(&now) { changed.push(k.clone()) }
               } }
             // watch.wait.adapt: a quiet tick waits longer, any change back to the fast pace (a source's first stamp is a change,
@@ -1047,6 +1113,16 @@ pub fn viewer_state(thread: &str) -> (u64, Value) { let (n, _, s) = viewer_snaps
 pub fn viewer_snapshot(thread: &str) -> (u64, u64, Value) { vs().lock().unwrap().get(thread).cloned().unwrap_or((0, 0, Value::Null)) }
 
 pub struct KicadRpc(pub Arc<Plots>);
+/// Whether `board` sits strictly inside `root` without `..` traversal or NUL bytes, accepting `/` and `\` separators on Windows.
+pub fn board_under_root(root: &str, board: &str) -> bool {
+    let r = root.replace('\\', "/");
+    let r = r.trim_end_matches('/');
+    let b = board.replace('\\', "/");
+    if r.is_empty() || b.contains('\0') || b.split('/').any(|x| x == "..") { return false }
+    let prefix = format!("{r}/");
+    if cfg!(windows) { b.len() > prefix.len() && b.is_char_boundary(prefix.len()) && b[..prefix.len()].eq_ignore_ascii_case(&prefix) } else { b.starts_with(&prefix) }
+}
+
 impl RpcHandler for KicadRpc {
     fn methods(&self) -> &'static [&'static str] { &["kicad.watch", "kicad.watch.set", "kicad.refine", "kicad.big", "kicad.info", "kicad.warm", "kicad.probe", "kicad.open", "kicad.install", "viewer.state", "history.steps"] }
     fn call<'a>(&'a self, hub: &'a Arc<Hub>, who: &'a Caller, id: &'a Value, method: &'a str, p: &'a Value) -> Fut<'a, Vec<Value>> {
@@ -1062,7 +1138,7 @@ impl RpcHandler for KicadRpc {
                     // kept: "<key>\t<id>" (an older phone sends the id alone)
                     let k = s("kept");
                     // (a board picked in the Boards menu must be a file of this folder)
-                    let board = s("board"); if !board.is_empty() && !((board.ends_with(".kicad_pcb") || is_altium_board(&board)) && !board.contains("..") && board.starts_with(&format!("{root}/"))) { return vec![json!({"t":"reply","id":id,"ok":false,"error":"that board is not in this project"})] }
+                    let board = s("board"); if !board.is_empty() && !((board.ends_with(".kicad_pcb") || is_altium_board(&board)) && board_under_root(&root, &board)) { return vec![json!({"t":"reply","id":id,"ok":false,"error":"that board is not in this project"})] }
                     let force = p.get("force").and_then(Value::as_bool) == Some(true);
                     if p.get("fresh").and_then(Value::as_bool) == Some(true) { self.0.forget(who.client) }
                     // a connection's set is let go by the presenter's leave to one tile, or when the connection shows another thread; any other plain watch is folded into it
