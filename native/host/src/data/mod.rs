@@ -39,7 +39,7 @@ async fn memory_conflicts(hub: &Arc<Hub>) -> Value {
     let Some(bots) = crate::bots::api::of(hub) else { return Value::Null };
     let names = hub.mirrors().names();
     let here = crate::net::botnet::name().await;
-    let world = bots.world().await;
+    let world = bots.world_read().await;
     memory_conflicts_snapshot(&world.ub, &world.uber_bot(), &here, &names)
 }
 
@@ -1440,7 +1440,7 @@ async fn handle_for(hub: &Arc<Hub>, c: &mut Conn, subs: &mut Subs, v: &Value, is
 /// so a machine that is slow or away holds up nothing else on this phone; its reply comes when it comes.
 fn waits_far(v: &Value) -> bool {
     let (m, p) = (s(v, "m"), v.get("p").unwrap_or(&Value::Null));
-    if m == "machine.term.new" || m.starts_with("term.") { return term::far_wait(m, p) }
+    if matches!(m, "machine.term.new" | "machine.term.signin") || m.starts_with("term.") { return term::far_wait(m, p) }
     if matches!(m, "subscribe" | "unsubscribe" | "thread.entries" | "thread.open" | "link.resolve") { return false }
     if m == "clone.repos" || m == "clone.signin" { return true } // gh may take seconds: answered later, the socket keeps answering meanwhile
     machines::is_far(s(p, "thread")) || machines::is_far(s(p, "project")) || matches!(m, "viewer.info" | "viewer.probe" | "viewer.watch")

@@ -179,7 +179,15 @@ fun DataRoot() {
     Box(Modifier.fillMaxSize().background(dcs.background).windowInsetsPadding(WindowInsets.safeDrawing)) {
         if (demoMode && (DataClient.link == null || DataClient.needsRepair) && !DataClient.adding) {
             DemoWorkspaceScreen { demoMode = false }
-        } else if (DataClient.link == null || DataClient.needsRepair || DataClient.adding) { if (DataClient.adding && DataClient.link != null) BackHandler { DataClient.adding = false }; PairScreen(onDemo = if (!DataClient.adding) ({ demoMode = true }) else null) }
+        } else if (DataClient.link == null || DataClient.needsRepair || DataClient.adding) {
+            if (DataClient.adding && DataClient.link != null) BackHandler { DataClient.adding = false }
+            OnboardingScreen(
+                repair = DataClient.needsRepair,
+                adding = DataClient.adding,
+                onDemo = if (!DataClient.adding) ({ demoMode = true }) else null,
+                onDone = { DataClient.adding = false },
+            )
+        }
         else CompositionLocalProvider(LocalTermOpen provides { k: String -> page = Page.Term(k, page.let { if (it is Page.Term) it.from else it }) }, LocalTermsOpen provides { pr: String? -> page = Page.Terms(pr, page) }) { when (val p = page) {
             Page.Home -> HomeScreen({ page = Page.Thread(it) }, { page = Page.Settings }, { page = Page.Hub(Page.Home) }, { page = Page.Folders() }, { page = Page.New(it) }, { page = Page.Swarm(it) }, { id, file -> page = Page.Viewer(id, file) }, onFocus = { page = Page.Focus }) { page = Page.Room(it) }
             Page.Focus -> { BackHandler { page = Page.Home }; FocusScreen { page = Page.Home } }
@@ -445,11 +453,18 @@ internal fun dFieldLine(line: Color, focused: Boolean): BorderStroke =
     if (line != Color.Unspecified) BorderStroke(1.dp, line) else if (focused) BorderStroke(1.5.dp, dcs.primary) else BorderStroke(1.dp, dcs.outlineVariant)
 
 @Composable
-internal fun DBtn(label: String, primary: Boolean, enabled: Boolean = true, modifier: Modifier = Modifier, danger: Boolean = false, small: Boolean = false, lines: Int = 1, onClick: () -> Unit) {
+internal fun DBtn(label: String, primary: Boolean, enabled: Boolean = true, modifier: Modifier = Modifier, danger: Boolean = false, small: Boolean = false, lines: Int = 1, busy: Boolean = false, onClick: () -> Unit) {
     val bg = if (primary && enabled) dcs.primary else dcs.surfaceContainerHigh
     val fg = if (primary && enabled) dcs.onPrimary else if (!enabled) dfaint else if (danger) dcs.error else dcs.onSurface
-    Box(modifier.clip(dShape).background(bg).border(BorderStroke(1.dp, if (primary && enabled) dcs.primary else dcs.outlineVariant), dShape).clickable(enabled = enabled, onClick = onClick).heightIn(min = if (small) 30.dp else 44.dp).padding(horizontal = if (small) 8.dp else 14.dp, vertical = if (lines > 1) 6.dp else 0.dp), contentAlignment = Alignment.Center) {
-        Text(label, color = fg, fontFamily = BpUi, fontSize = if (small) 12.sp else 14.sp, fontWeight = FontWeight.SemiBold, maxLines = lines)
+    Box(modifier.clip(dShape).background(bg).border(BorderStroke(1.dp, if (primary && enabled) dcs.primary else dcs.outlineVariant), dShape).clickable(enabled = enabled && !busy, onClick = onClick).heightIn(min = if (small) 30.dp else 44.dp).padding(horizontal = if (small) 8.dp else 14.dp, vertical = if (lines > 1) 6.dp else 0.dp), contentAlignment = Alignment.Center) {
+        if (busy) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                CircularProgressIndicator(Modifier.size(if (small) 11.dp else 13.dp), strokeWidth = 1.5.dp, color = fg)
+                Text(label, color = fg, fontFamily = BpUi, fontSize = if (small) 12.sp else 14.sp, fontWeight = FontWeight.SemiBold, maxLines = lines)
+            }
+        } else {
+            Text(label, color = fg, fontFamily = BpUi, fontSize = if (small) 12.sp else 14.sp, fontWeight = FontWeight.SemiBold, maxLines = lines)
+        }
     }
 }
 
@@ -1408,7 +1423,28 @@ private fun ThreadBody(id: String, viewer: () -> Unit, hub: () -> Unit, go: (Str
         }
     }
     var openRuns by remember(id) { mutableStateOf(emptySet<String>()) }
-    thread?.let { t -> ThreadMenus(t, menu, { menu = false }, { back() }, if (DataClient.has("search")) ({ finding = true }) else null, buy?.label?.let { it to startBuy }, opened = { go(it) }); if (models) PickerSheet(t.id, DNewThreadChoice(), {}) { models = false } }
+    var usageOpen by remember(id) { mutableStateOf(false) }
+    thread?.let { t ->
+        ThreadMenus(
+            t,
+            menu,
+            { menu = false },
+            { back() },
+            if (DataClient.has("search")) ({ finding = true }) else null,
+            buy?.label?.let { it to startBuy },
+            opened = { go(it) },
+            onUsage = { usageOpen = true },
+        )
+        if (models) PickerSheet(t.id, DNewThreadChoice(), {}) { models = false }
+    }
+    if (usageOpen) {
+        UsageSheetDialog(
+            thread = id,
+            close = { usageOpen = false },
+            onSwitchModel = { usageOpen = false; models = true },
+            onCompact = { usageOpen = false; scope.launch { runCatching { DataClient.send(id, "/compact") } } },
+        )
+    }
     // go to a message (a find match, a home search hit): its row, loading earlier pages until it is there; marked until the next one or the find bar closes
     var jumping by remember(id) { mutableStateOf<kotlinx.coroutines.Job?>(null) }
     fun jump(msg: String, fade: Boolean) { jumping?.cancel(); jumping = scope.launch {
@@ -1553,7 +1589,6 @@ private fun ThreadBody(id: String, viewer: () -> Unit, hub: () -> Unit, go: (Str
             thread?.memory?.let { MemoryBar(it) }
             // the context & usage meter over the composer: tapping opens the Usage & Models sheet
             thread?.ctxPct?.takeIf { it >= 0 }?.let { pct ->
-                var usageOpen by remember(id) { mutableStateOf(false) }
                 val tone = if (pct >= 85) dcs.error else if (pct >= 60) dwarn else dcs.primary
                 Row(
                     Modifier.fillMaxWidth().clickable { usageOpen = true }.testTag("thread.ctx"),
@@ -1566,14 +1601,6 @@ private fun ThreadBody(id: String, viewer: () -> Unit, hub: () -> Unit, go: (Str
                     DMono(Msg.android_ctx_pct(pct), if (pct >= 85) dcs.error else if (pct >= 60) dwarn else dcs.onSurfaceVariant, 11)
                     Spacer(Modifier.weight(1f))
                     DMono(Tr.t("Usage") + " ›", dcs.onSurfaceVariant, 11)
-                }
-                if (usageOpen) {
-                    UsageSheetDialog(
-                        thread = id,
-                        close = { usageOpen = false },
-                        onSwitchModel = { usageOpen = false; models = true },
-                        onCompact = { usageOpen = false; scope.launch { runCatching { DataClient.send(id, "/compact") } } },
-                    )
                 }
             }
             Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {

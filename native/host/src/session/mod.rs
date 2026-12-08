@@ -22,8 +22,40 @@ pub mod event_type;
 pub use event_type::event_type;
 #[cfg(test)] pub use actor::set_target_for_test;
 pub use actor::{target_thread, begin_watch, finish_watch, forget, is_job, record_answer, record_read, record_read_bound, record_reply, record_reply_bound, record_reply_bound_m, replied, replied_late, take_reads};
-/// Registers this lane's handlers: `thread.search` and `thread.find` (search.rs), what was said in every thread or in one, and starts their index (index.rs).
-pub fn start(hub: &Arc<Hub>) { index::start(&hub.store); hub.register_rpc(Arc::new(search::Search)); hub.register_rpc(Arc::new(msgdel::MsgDelete)); }
+/// Registers this lane's handlers: `thread.search`, `thread.find`, `composer.popup` (sub-ms sigil/slash completion), and message delete, and starts their index (index.rs).
+pub fn start(hub: &Arc<Hub>) {
+    index::start(&hub.store);
+    hub.register_rpc(Arc::new(search::Search));
+    hub.register_rpc(Arc::new(msgdel::MsgDelete));
+    hub.register_rpc(Arc::new(ComposerPopup));
+}
+
+/// Sub-millisecond composer sigil/slash popup RPC (`composer.popup {thread, draft, caret, seq}` -> `{thread, draft, caret, seq, skills}`):
+/// bypasses full `view.action("draft")` presentation (`NativeSidebar`, `window_for`, `thread_object_checked`, `delta_reply`) so GPUI sigil popups open in < 1 ms.
+pub struct ComposerPopup;
+impl crate::api::RpcHandler for ComposerPopup {
+    fn methods(&self) -> &'static [&'static str] { &["composer.popup"] }
+    fn call<'a>(&'a self, hub: &'a Arc<Hub>, _who: &'a crate::api::Caller, id: &'a Value, _method: &'a str, p: &'a Value) -> crate::api::Fut<'a, Vec<Value>> {
+        Box::pin(async move {
+            let thread = p["thread"].as_str().unwrap_or("").to_string();
+            let draft = p["draft"].as_str().unwrap_or("").to_string();
+            let raw_caret = p["caret"].as_u64().map(|n| n as usize).unwrap_or(draft.len());
+            let caret = slash::clamp_caret(&draft, raw_caret);
+            let seq = p["seq"].as_u64().unwrap_or(0);
+            let skills = crate::statehost::policies().and_then(|pol| {
+                pol.with_state(|st| {
+                    let claude = st.threads.get(&thread).is_none_or(|t| t.provider == "claude");
+                    if slash::typing_at(&draft, caret) {
+                        composer::slash_rows_at(claude, &draft, caret)
+                    } else {
+                        Value::Array(composer::mention::rows_at(st, &thread, &draft, caret))
+                    }
+                })
+            }).unwrap_or_else(|| Value::Array(vec![]));
+            vec![json!({"t":"reply","id":id,"ok":true,"result":{"thread":thread,"draft":draft,"caret":caret,"seq":seq,"skills":skills}})]
+        })
+    }
+}
 
 pub const REPLY_BYTES: usize = 262144;
 pub const CONTROL_CHARS: usize = 32768 / 6; // core Part.take(text, 32768): left / 6 characters a part
@@ -99,7 +131,7 @@ impl Hub {
         // and back: a view of the far copy once the home came back here, when that machine no longer has it
         if crate::net::far::is(&id) {
             let local = crate::net::far::local(&id); let me = self.arc();
-            let here = if kind == "bot" { (match crate::bots::api::of(&me) { Some(b) => b.world().await.bot(&local).map_or(false, |x| !x.deleted), None => false }) && !self.mirrors().has_bot(&crate::net::far::link(&id), &local) }
+            let here = if kind == "bot" { (match crate::bots::api::of(&me) { Some(b) => b.world_read().await.bot(&local).map_or(false, |x| !x.deleted), None => false }) && !self.mirrors().has_bot(&crate::net::far::link(&id), &local) }
                 else { self.model().await.threads.get(&local).map_or(false, |t| !t.deleted && t.project.is_empty()) && !self.far().map_or(false, |f| f.has(&id)) };
             return (here && self.setting("home.at").await.unwrap_or_default().is_empty()).then(|| json!({"kind": kind, "id": local}))
         }
@@ -107,7 +139,7 @@ impl Hub {
         let link = serde_json::from_str::<Value>(&at).ok().and_then(|v| v["link"].as_str().map(str::to_string)).filter(|l| !l.is_empty())?;
         let moved = if kind == "bot" {
             let me = self.arc();
-            let gone = match crate::bots::api::of(&me) { Some(b) => b.world().await.bot(&id).map_or(true, |x| x.deleted), None => true };
+            let gone = match crate::bots::api::of(&me) { Some(b) => b.world_read().await.bot(&id).map_or(true, |x| x.deleted), None => true };
             (gone && self.mirrors().has_bot(&link, &id)).then(|| crate::net::far::id(&link, &id))
         } else {
             let project = self.model().await.threads.get(&id).map(|t| t.project.clone()); let far = self.far();
@@ -151,21 +183,25 @@ impl Hub {
         }
         // a thread's window: the page out of the Rust index, the fold/context logic in native
         // view.page: the cursor names the page (`before`, an ordinal); the reply is a view.open-shaped one
-        // a bot target's owner is its chat thread, which the bots lane knows (U.Bots.chat.of)
-        let bot = match (p["target"]["kind"].as_str(), p["target"]["id"].as_str()) {
-            (Some("bot"), Some(id)) => { let me = self.arc(); crate::bots::chat_thread(&me, id).await.map(|t| (id.to_string(), t)) }
-            _ => None,
+        // a bot target's owner is its chat thread, which the bots lane knows (U.Bots.chat.of).
+        // Fetch both the chat thread and the bot page in a single `bots.world_read()` acquisition.
+        let (bot, bot_page) = match (p["target"]["kind"].as_str(), p["target"]["id"].as_str()) {
+            (Some("bot"), Some(id)) => {
+                let tab = if p["action"] == "bot-tab" { p["value"].as_str().unwrap_or("").to_string() } else { actor::route_tab(&p).unwrap_or_default() };
+                let from = if p["action"] == "bot-memory" { p["value"].as_str() } else if p["action"] == "bot-tab" { None } else { p["session"]["memoryFrom"].as_str() }.and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
+                let tab = if p["action"] == "bot-memory" { "memory".to_string() } else { tab };
+                let me = self.arc();
+                let (th, pg) = Box::pin(crate::bots::bot_view_from(&me, id, &tab, now_ms() / 1000, from)).await;
+                (th.map(|t| (id.to_string(), t)), pg)
+            }
+            _ => (None, None),
         };
         actor::set_bot(c.client, bot.clone());
-        // the bot's page (the presenter holds neither memories nor routines): the tab the action picks, else the one the page's route names
-        if let (Some((id, _)), Some(o)) = (&bot, params.as_object_mut()) {
-            let tab = if p["action"] == "bot-tab" { p["value"].as_str().unwrap_or("").to_string() } else { actor::route_tab(&p).unwrap_or_default() };
-            let from = if p["action"] == "bot-memory" { p["value"].as_str() } else if p["action"] == "bot-tab" { None } else { p["session"]["memoryFrom"].as_str() }.and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
-            let tab = if p["action"] == "bot-memory" { "memory".to_string() } else { tab };
-            let me = self.arc(); if let Some(pg) = crate::bots::bot_page_from(&me, id, &tab, now_ms() / 1000, from).await { o.insert("botPage".into(), pg); }
+        if let (Some(_), Some(pg), Some(o)) = (&bot, bot_page, params.as_object_mut()) {
+            o.insert("botPage".into(), pg);
         }
         if let (("room", id), Some(o)) = ((p["target"]["kind"].as_str().unwrap_or(""), p["target"]["id"].as_str().unwrap_or("")), params.as_object_mut()) {
-            let me = self.arc(); if let Some(pg) = crate::bots::room_page(&me, id, now_ms() / 1000).await { o.insert("roomPage".into(), pg); }
+            let me = self.arc(); if let Some(pg) = Box::pin(crate::bots::room_page(&me, id, now_ms() / 1000)).await { o.insert("roomPage".into(), pg); }
         }
         let before = actor::page(c.client, &view_id, m, p["action"].as_str().unwrap_or(""), &p["target"], if m == "view.page" { page_before(&p) } else { 0 });
         // the conversation the target shows: a thread's own, a bot's chat thread (a bot view without its window stays on "Updating conversation...")
@@ -174,7 +210,7 @@ impl Hub {
             Some("room") => Some(crate::present::swarmform::viewer_thread(&params["roomPage"])).filter(|t| !t.is_empty()), _ => None };
         // infinite context (bots/recall/progress.rs): how far the shown thread's memory is written, for its context chip
         if let (Some(th), Some(o)) = (shown.as_deref(), params.as_object_mut()) { if let Some(m) = crate::bots::recall::progress::shown(&self.cfg.home, th) { o.insert("memory".into(), m); } }
-        let (window, page, bb) = match self.window_for(&p, before, shown.as_deref()).await { Some((w, pg, bb)) => (Some(w), Some(pg), bb), None => (None, None, false) };
+        let (window, page, bb) = match { prof!("view.window_for"); self.window_for(&p, before, shown.as_deref()).await } { Some((w, pg, bb)) => (Some(w), Some(pg), bb), None => (None, None, false) };
         if let (Some(w), Some(o)) = (&window, params.as_object_mut()) { o.insert("window".into(), w.clone()); }
         if let (Some(pg), Some(_)) = (&page, params.as_object_mut()) {
             let th = shown.as_deref().unwrap_or("");
@@ -196,6 +232,11 @@ impl Hub {
         let mut rev = rev;
         if m == "view.open" {
             let th = match p["target"]["kind"].as_str() { Some("thread") => p["target"]["id"].as_str().map(str::to_string), Some("bot") => bot.as_ref().map(|(_, t)| t.clone()), _ => None };
+            if let (Some(th_id), Some(pol)) = (th.as_deref().filter(|t| !t.is_empty()), crate::statehost::policies()) {
+                if let Some(cwd) = pol.with_state(|st| composer::mention::thread_skill_facts(st, th_id).0).filter(|c| !c.is_empty()) {
+                    crate::agents::skills::warm_popup_index(cwd);
+                }
+            }
             if let (Some(th), Some(pol)) = (th.filter(|t| !t.is_empty() && acknowledges(m, self.far().map_or(false, |f| f.has(t)))), crate::statehost::policies()) {
                 let evs = pol.read(&th, now_ms() / 1000).await;
                 if !evs.is_empty() && self.commit_many(&evs).await.is_ok() {
@@ -206,9 +247,12 @@ impl Hub {
         actor::set_local(&mut params, actor::local_in(c.client, &view_id, m, &p["target"]));
         // the picture is built on the blocking pool: the Rust screens are synchronous (tens of ms of sidebar for a big home, and a wait on the policies'
         // lock while a commit holds it), and on a runtime worker they held up every other connection's reads and writes scheduled there
-        let presented = { let pr = self.presenter.clone(); let pp = params.clone(); let rt = tokio::runtime::Handle::current();
-            match tokio::task::spawn_blocking(move || rt.block_on(pr.view(&pp))).await { Ok(r) => r, Err(e) => Err(anyhow::anyhow!("presenter task: {e}")) } };
-        let mut pol = match presented { Ok(v) => v, Err(e) => { eprintln!("view unavailable: target {} action {:?}{}: {e:#}", params["target"]["kind"].as_str().unwrap_or("?"), params["action"].as_str().unwrap_or(""), field_of(&params)); return vec![unavailable(&id)] } }; // (content-free: kind, action and the presenter's reason)
+        let err_kind = params["target"]["kind"].as_str().unwrap_or("?").to_string();
+        let err_action = params["action"].as_str().unwrap_or("").to_string();
+        let err_field = field_of(&params);
+        let presented = { let pr = self.presenter.clone(); let rt = tokio::runtime::Handle::current();
+            match tokio::task::spawn_blocking(prof_carry!(move || { prof!("present.view"); rt.block_on(pr.view(&params)) })).await { Ok(r) => r, Err(e) => Err(anyhow::anyhow!("presenter task: {e}")) } };
+        let mut pol = match presented { Ok(v) => v, Err(e) => { eprintln!("view unavailable: target {err_kind} action {err_action:?}{err_field}: {e:#}"); return vec![unavailable(&id)] } }; // (content-free: kind, action and the presenter's reason)
         // the policy's verdicts on the request: a refused native-sidebar-page action (Hub.thin.act.native) and a target that does not exist
         // (an unknown bot, room or project: STALE_VIEW), answered before anything is stored
         if let Some(code) = policy_error(&pol) { return vec![error(&id, code)] }
@@ -220,30 +264,10 @@ impl Hub {
         if m == "view.open" { c.view_id = view_id.clone(); c.target = target.clone(); }
         c.lastrev = rev;
         // a view.open keeps the bodies held: the next thread's picture is ops from the last one (the sidebar and chrome are the same), not the whole of it again
-        let mut result = self.assemble(&p, &view_id, rev, &pol);
+        let mut result = { prof!("view.assemble"); self.assemble(&p, &view_id, rev, &pol) };
         // the home (docs/PHONE-DATA.md, The home): where the uberbot lives, for the away row under Bub; a field of the picture, so the keyed delta carries it
         if let Some(o) = result.get_mut("shown").and_then(Value::as_object_mut) {
-            o.insert("home".into(), crate::net::home::now(&self.arc()).await);
-            o.insert("presence".into(), crate::net::presence::now(&self.arc()).await);
-            o.insert("fleet".into(), crate::present::fleet::fleet_now(&self.arc()).await);
-            let bot_name = o.get("bots")
-                .and_then(Value::as_array)
-                .and_then(|bs| bs.first())
-                .and_then(|b| b["name"].as_str())
-                .filter(|s| !s.is_empty())
-                .map(str::to_string);
-            if let Some(bot_name) = bot_name {
-                let here_name = crate::net::botnet::name().await;
-                if let Some(sm) = crate::present::fleet::prompts::second_machine_prompt_now(&self.arc(), &bot_name, &here_name).await {
-                    o.insert("secondMachinePrompt".into(), json!(sm));
-                }
-            }
-            let conflict_uid = self.setting("uber.uid").await.filter(|u| !u.is_empty()).unwrap_or_else(|| "uber".into());
-            let conflicts = crate::present::fleet::mem_conflict::conflict_cards_now(&self.arc(), &conflict_uid).await;
-            if !conflicts.is_empty() {
-                o.insert("memoryConflicts".into(), json!(conflicts));
-                o.insert("memoryConflictUid".into(), json!(conflict_uid));
-            }
+            Box::pin(self.enrich_shown(o)).await;
         }
         if let (Some(w), Some(o)) = (window, result.as_object_mut()) { if o.contains_key("window") { o.insert("window".into(), w); } }
         let result = Self::delta_reply(c, &p, result);
@@ -273,6 +297,32 @@ impl Hub {
         picture.insert("controlId".into(), id.clone());
         out.push(json!({"t":"reply","id":id,"ok":true,"result":picture}));
         out
+    }
+
+    async fn enrich_shown(&self, o: &mut Map<String, Value>) {
+        let me = self.arc();
+        let home_facts = crate::net::home::read(&me).await;
+        let conflict_uid = self.setting("uber.uid").await.filter(|u| !u.is_empty()).unwrap_or_else(|| "uber".into());
+        let meta = crate::bots::view_bots_meta(&me, &conflict_uid, &home_facts.me_name).await;
+        o.insert("home".into(), crate::net::home::now_with_facts(&me, &home_facts, meta.has_local_uber, &meta.uber_named.1).await);
+        o.insert("presence".into(), crate::net::presence::now_with(&me, home_facts, meta.uber_named).await);
+        o.insert("fleet".into(), crate::present::fleet::fleet_now(&me).await);
+        let bot_name = o.get("bots")
+            .and_then(Value::as_array)
+            .and_then(|bs| bs.first())
+            .and_then(|b| b["name"].as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if let Some(bot_name) = bot_name {
+            let here_name = crate::net::botnet::name().await;
+            if let Some(sm) = crate::present::fleet::prompts::second_machine_prompt_now(&me, &bot_name, &here_name).await {
+                o.insert("secondMachinePrompt".into(), json!(sm));
+            }
+        }
+        if !meta.conflicts.is_empty() {
+            o.insert("memoryConflicts".into(), json!(meta.conflicts));
+            o.insert("memoryConflictUid".into(), json!(conflict_uid));
+        }
     }
 
     /// The window object for a thread target (newest page); None for other targets or without program.
@@ -482,5 +532,41 @@ mod read_tests {
         assert!(acknowledges("view.open", false));
         assert!(!acknowledges("view.open", true));
         for m in ["view.update", "view.page", "view.action", "view.search", "view.message"] { assert!(!acknowledges(m, false), "{m}") }
+    }
+
+    #[test] fn composer_popup_computes_all_sigils_and_slash_sub_30ms() {
+        let mut st = crate::state::State::new();
+        for p in 0..20usize {
+            st.apply_line(&json!({"$":"ProjectCreated","id":format!("p{p}"),"title":format!("Project Alpha {p}"),"root":format!("/tmp/proj-{p}"),"at":100 + p}).to_string());
+        }
+        for i in 0..500usize {
+            st.apply_line(&json!({"$":"ThreadCreated","id":format!("t-{i:04}"),"project":format!("p{}", i % 20),"title":format!("Board layout rev {i}"),"env":"local","branch":"","worktree":"","provider":"claude","model":"","at":1000 + i}).to_string());
+        }
+        st.apply_line(&json!({"$":"BotSet","id":"b1","name":"Helper","thread":"t-bot-1","persona":"helper bot","look":0,"color":"blue","at":500}).to_string());
+        st.apply_line(&json!({"$":"RoomSet","id":"r1","name":"Hardware Lab","kind":"room","members":"b1","at":501}).to_string());
+        st.rebuild_pebble_index();
+        for (draft, want_non_empty) in [
+            ("%", true),
+            ("@", true),
+            (">", true),
+            ("#", true),
+            ("/", true),
+            ("$", false),
+            ("&", false),
+            ("~", false),
+        ] {
+            let t0 = std::time::Instant::now();
+            let caret = slash::clamp_caret(draft, draft.len());
+            let rows = if slash::typing_at(draft, caret) {
+                composer::slash_rows_at(true, draft, caret)
+            } else {
+                Value::Array(composer::mention::rows_at(&st, "t-0001", draft, caret))
+            };
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            assert!(ms < 30.0, "sigil '{draft}' took {ms:.2} ms (limit 30 ms)");
+            if want_non_empty {
+                assert!(!rows.as_array().unwrap().is_empty(), "sigil '{draft}' must return rows");
+            }
+        }
     }
 }
