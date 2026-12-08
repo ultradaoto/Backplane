@@ -4,6 +4,7 @@
 // bottom-anchored chat timeline, tall composer + toolbar row, hub-driven right rail
 // with PR #1367 `has` reconciliation + `railGen` staleness guard, and Settings › Devices modal.
 import { AddProjectDialog } from "./addproject";
+import { DEV_PROFILE, devStart } from "./dev-profile";
 import { FocusView } from "./focus";
 import { ChatView, type EntryItem, type ReviewBar, type UnansweredNotice } from "./chat";
 import type { MessageRef } from "./user-refs";
@@ -1355,6 +1356,9 @@ function mountApp(): void {
 
   function executePaletteAction(act: PaletteAction): void {
     switch (act.type) {
+      case "project":
+        openProjectHome(act.id);
+        break;
       case "thread":
         void openThread(act.id);
         break;
@@ -1599,7 +1603,7 @@ function mountApp(): void {
     hasSkills: () => hub.hasFeature("skillsettings"),
     onSkillsPage: async (ui, fields) => hub.rpc("skill.page", { ui, fields }),
     onSkillsAct: async (action, value, ui, fields) => hub.rpc("skill.page.act", { action, value, ui, fields }),
-    onLoadLimits: async () => hub.rpc("limits.get", {}),
+    onLoadLimits: async editors => hub.rpc("limits.get", {editors, thread:selectedThreadId}),
     onLoadEnterprise: async () => hub.rpc("enterprise", { op: "status" }),
     onAccountsPage: async () => hub.rpc("accounts.page", {}),
     onAccountView: async (profile) => hub.rpc("account.view", { profile }),
@@ -3580,6 +3584,7 @@ function mountApp(): void {
   if (isStreamerOn()) applyStreamer();
 
   hub.connect();
+  if (DEV_PROFILE) devStart((m, p) => hub.rpc(m, p));
 }
 
 /** The popped-out viewer window (`/#bp-popout=…`, viewer-popout.ts): the whole viewer pane on its own hub connection, no chat.

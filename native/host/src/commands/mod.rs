@@ -101,7 +101,7 @@ pub(crate) fn fresh_moves(f: &fold::Fold, have: &[&str], to: &str) -> Vec<String
 }
 
 impl RpcHandler for Commands {
-    fn methods(&self) -> &'static [&'static str] { &["bots.give", "thread.pin", "thread.unpin", "thread.settle", "thread.unsettle", "thread.archive", "thread.unarchive", "thread.rename", "thread.delete", "thread.snooze",
+    fn methods(&self) -> &'static [&'static str] { &["bots.give", "thread.pin", "thread.unpin", "thread.settle", "thread.unsettle", "thread.goal", "thread.archive", "thread.unarchive", "thread.rename", "thread.delete", "thread.snooze",
         "thread.reorder", "thread.detach", "thread.reparent", "thread.create", "thread.move_project", "thread.modes", "thread.planonce", "thread.effort", "thread.speed", "thread.provider", "accounts.select", "accounts.move_all", "accounts.choose", "fallback.switch", "thread.fork", "thread.back", "project.remove", "project.rename",
         "project.reorder", "project.move", "project.add", "project.new", "project.create", "project.start", "project.home", "todos.edit", "queue.edit", "queue.remove", "queue.move", "queue.steer", "queue.resume", "order.buy", "fs.list", "fs.mkdir", "fs.find", "agents.fresh"] }
     fn call<'a>(&'a self, hub: &'a Arc<Hub>, who: &'a Caller, id: &'a Value, method: &'a str, p: &'a Value) -> Fut<'a, Vec<Value>> {
@@ -253,12 +253,12 @@ pub(crate) async fn entries_of(hub: &Arc<Hub>, th: &str) -> Ctx { entries_upto(h
 async fn entries_upto(hub: &Arc<Hub>, th: &str, max: usize) -> Ctx {
     let mut out = vec![]; let mut before = 0u64;
     loop {
-        let (page, rows) = { let m = hub.model().await; match m.page(&hub.store, th, before, 32) {
+        let (page, rows) = match hub.page(th, before, 32).await {
             Ok(p) => { // the page cuts activity text at 513 characters; the handoff cuts its own (Hand.line)
                 let rows: Vec<_> = p.rows.iter().filter(|r| p.ids.contains(&r.ord.to_string()) && r.thread == th)
-                    .filter_map(|r| m.row(&hub.store, crate::model::Ent { seq: r.seq as u32, ord: r.ord as u32 }, th, false).ok()).collect();
+                    .filter_map(|r| crate::model::Model::hydrate_row(&hub.store, crate::model::Ent { seq: r.seq as u32, ord: r.ord as u32 }, false).ok()).collect();
                 (p, rows) }
-            Err(_) => break } };
+            Err(_) => break };
         for r in rows { out.push(Line { id: r.id.clone(), msg: r.kind == "msg", role: r.role.clone(), kind: r.akind.clone(), text: r.text.clone() }) }
         if out.len() >= max { break }
         match page.ids.last().and_then(|l| l.parse::<u64>().ok()) { Some(l) if page.ids.len() == 32 && l > 1 => before = l, _ => break }

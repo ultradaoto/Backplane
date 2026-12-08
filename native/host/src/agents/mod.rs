@@ -188,15 +188,16 @@ impl Agents {
     }
 
     /// The world, caught up with the log.
-    pub async fn world(&self) -> tokio::sync::MutexGuard<'_, World> {
-        let mut w = self.world.lock().await;
-        { if let Err(e) = w.sync(&self.hub.store) { eprintln!("agents: reading the log: {e:#}") } }
+    pub async fn world(&self) -> impl std::ops::DerefMut<Target = World> + Send + '_ {
+        let mut w = prof_lock!("agents.world", self.world.lock().await);
+        { prof!("agents.world.sync"); if let Err(e) = w.sync(&self.hub.store) { eprintln!("agents: reading the log: {e:#}") } }
         w
     }
     /// The exact context Backplane prepares for this provider, shared by the launch paths and inspector.
     async fn prompt_context(&self, th: &str, cwd: &str, provider: &str, model: &str, isolated: bool) -> context::Prompt {
         let bot_prompt = match self.mailroom() { Some(m) => m.prompt(th).await, None => String::new() };
-        let base = format!("{}{bot_prompt}", self.prompt_base(th, cwd).await);
+        let goal = self.hub.setting(&format!("goal.{th}")).await.unwrap_or_default();
+        let base = crate::agents::prompt_text::with_goal(&format!("{}{bot_prompt}", self.prompt_base(th, cwd).await), &goal);
         let (project, bot_id) = {
             let w = self.world().await;
             (
@@ -923,6 +924,21 @@ struct Actor {
     /// Infinite context (agents/recall.rs): the process being started is a new turn's, in a fresh session that gets the view; `steering`: the Codex-shaped run being
     /// started is a steer of the running turn, which keeps its session
     recall_fresh: bool, steering: bool,
+    /// When Stop sent a soft `control_request: interrupt` to a Claude process, escalate to a full process-tree kill
+    /// (`proc::terminate` -> Job Object / process group) if Claude does not acknowledge within `INTERRUPT_GRACE_MS`
+    /// (for example while blocked inside a long foreground Bash/tool call).
+    interrupt_deadline: Option<(u32, Instant)>,
+}
+
+/// Default grace period after a soft Claude `interrupt` before escalating to a full process-tree kill.
+pub(crate) const INTERRUPT_GRACE_MS: u64 = 5_000;
+fn interrupt_grace() -> Duration {
+    let ms = std::env::var("BACKPLANE_INTERRUPT_MS").ok().and_then(|s| s.parse().ok()).unwrap_or(INTERRUPT_GRACE_MS);
+    Duration::from_millis(ms.max(50))
+}
+/// Whether a Claude stream-json line confirms the CLI acknowledged Stop (so the warm process can be kept).
+pub(crate) fn interrupt_acked(v: &Value) -> bool {
+    matches!(v["type"].as_str(), Some("control_response" | "result"))
 }
 
 /// The state a line's events end the turn in.
@@ -941,12 +957,13 @@ async fn recv_opt(r: &mut Option<mpsc::Receiver<String>>) -> Option<Vec<String>>
 async fn exit_opt(r: &mut Option<oneshot::Receiver<Exit>>) -> Result<Exit, oneshot::error::RecvError> { match r { Some(rx) => rx.await, None => std::future::pending().await } }
 
 impl Actor {
-    fn new(ag: Arc<Agents>, th: String) -> Actor { Actor { early: None, hist_ends: ag.ends_of(&th), hist_tx: None, person: false, pressed: false, cx: Cx::new(&th), ag, th, live_proc: None, lines: None, exit: None, live: String::new(), live_gen: 0, ahead: String::new(), last_user: String::new(), recent: VecDeque::new(), pacing: None, rid: 0, cwd: String::new(), cmds: cmds::Cmds::new(), sent: VecDeque::new(), wait: String::new(), prog: bg::Prog::default(), heard: Instant::now(), codex: false, prov: String::new(), model: String::new(), next_ride: false, driver: None, asked: HashMap::new(), steer_now: false, resumed: String::new(), spawn_in: None, spawn_n: 0, acct_tries: 0, handover: false, limit_seen: None, recall_fresh: false, steering: false } }
+    fn new(ag: Arc<Agents>, th: String) -> Actor { Actor { early: None, hist_ends: ag.ends_of(&th), hist_tx: None, person: false, pressed: false, cx: Cx::new(&th), ag, th, live_proc: None, lines: None, exit: None, live: String::new(), live_gen: 0, ahead: String::new(), last_user: String::new(), recent: VecDeque::new(), pacing: None, rid: 0, cwd: String::new(), cmds: cmds::Cmds::new(), sent: VecDeque::new(), wait: String::new(), prog: bg::Prog::default(), heard: Instant::now(), codex: false, prov: String::new(), model: String::new(), next_ride: false, driver: None, asked: HashMap::new(), steer_now: false, resumed: String::new(), spawn_in: None, spawn_n: 0, acct_tries: 0, handover: false, limit_seen: None, recall_fresh: false, steering: false, interrupt_deadline: None } }
 
     async fn run(mut self, mut rx: mpsc::Receiver<Cmd>) {
         let mut tick = tokio::time::interval(Duration::from_secs(1)); tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             let pace = self.pacing;
+            let esc = self.interrupt_deadline.map(|(_, t)| t);
             tokio::select! {
                 c = rx.recv() => match c { None => break, Some(c) => self.cmd(c).await },
                 b = recv_opt(&mut self.lines), if self.lines.is_some() && pace.map_or(true, |t| Instant::now() >= t) => match b {
@@ -955,13 +972,14 @@ impl Actor {
                 },
                 e = exit_opt(&mut self.exit), if self.exit.is_some() => { self.exit = None; let e = e.unwrap_or(Exit { code: None, signal: None, stderr: String::new() }); self.gone(e).await }
                 _ = tokio::time::sleep_until(pace.unwrap_or_else(Instant::now).into()), if pace.is_some() => { self.pacing = None }
+                _ = tokio::time::sleep_until(esc.unwrap_or_else(Instant::now).into()), if esc.is_some() => { self.interrupt_escalate(false).await }
                 _ = tick.tick(), if self.cx.running || !self.prog.pend.is_empty() => { self.beat().await }
             }
         }
         self.stop().await;
     }
 
-    async fn stop(&mut self) { if let Some(p) = self.live_proc.take() { proc::terminate(p.pid, Duration::from_secs(2)) } }
+    async fn stop(&mut self) { self.interrupt_deadline = None; if let Some(p) = self.live_proc.take() { proc::terminate(p.pid, Duration::from_secs(2)) } }
 
     /// The speed a turn was started at (`turn.tier.<thread>`: "" Normal, "fast", "ultrafast"), for the thread's usage; Claude's result then says what it ran at (lines.rs).
     async fn tier_set(&mut self, th: &str, mode: &str, now: u64) {
@@ -1065,7 +1083,7 @@ impl Actor {
     /// Hub.turn.go + Hub.post.go (the Claude path: the message goes straight to the process, running or not).
     async fn user(&mut self, person: bool, msg: String, text: String, role: String, origin: Option<(String, String, String)>, extra: Vec<Value>) -> Result<(), String> {
         if self.recent.contains(&msg) { return Ok(()) } // Hub.dup: a message resent is stored once
-        if !msg.is_empty() && self.ag.hub.model().await.has_recent_message(&self.ag.hub.store, &self.th, &msg) {
+        if !msg.is_empty() && self.ag.hub.has_recent_message(&self.th, &msg).await {
             self.recent.push_back(msg); if self.recent.len() > RECENT { self.recent.pop_front(); }
             return Ok(());
         }
@@ -1359,6 +1377,7 @@ impl Actor {
         let resumed_session = session.clone();
         let orig_text = text.to_string();
         let text = if fresh { let v = self.ag.recall_view(&th).await; if v.is_empty() { text.to_string() } else { format!("{v}\n\n{text}") } } else { text.to_string() };
+        let text = if !session.is_empty() { let g = self.ag.hub.setting(&format!("goal.{th}")).await.unwrap_or_default(); crate::agents::prompt_text::goal_prefix(&g, &text) } else { text };
         let url = self.ag.mcp.get().map(|m| m.url(&th, &gen)).unwrap_or_default();
         let t_ctx = Instant::now();
         // Resumed standalone `agy` CLI turns do not send `a.prompt` (`agy_cli::input` only prepends instructions when session is empty).
@@ -1421,7 +1440,7 @@ impl Actor {
     /// A permission/question the process asked (providers::Driver docs): allowed-for-session answers at once, else an ask for the person.
     async fn driver_ask(&mut self, request: &Value, at: u64) -> Option<Vec<Value>> {
         let info = self.driver.as_ref()?.ask_info(request)?; let th = self.th.clone();
-        let session_ok = info.kind == "approval" && self.ag.world().await.sessions.contains(&(th.clone(), info.tool.clone())); // Perm.session_ok
+        let session_ok = info.kind == "approval" && !crate::google::tools::never_auto_approve(&info.tool) && self.ag.world().await.sessions.contains(&(th.clone(), info.tool.clone())); // Perm.session_ok
         if session_ok { let lines = self.driver.as_mut().map(|d| d.answer(request, "accept")).unwrap_or_default(); if let Some(p) = &self.live_proc { for l in lines { let _ = p.input.try_send(l); } } return None }
         if self.asked.len() >= 16 { let lines = self.driver.as_mut().map(|d| d.answer(request, "deny")).unwrap_or_default(); if let Some(p) = &self.live_proc { for l in lines { let _ = p.input.try_send(l); } } return None } // bounded: too many waiting
         let ask = hub_id("q", at, self.ag.seq());
@@ -1549,13 +1568,18 @@ impl Actor {
         // the speed dial too: a thread turned to Fast starts Claude again at its next turn with fast mode in its settings, on the same session
         let model = crate::settings::models::sanitize_model_now("claude", &t.model);
         let want = self.ag.world().await.setting(&format!("speed.{th}")).to_string(); let tier = speed::effective(&speed::info_now(), "claude", &model, &want);
-        let key = format!("{}|speed:{tier}|mcp:{}|skills:{}{}|cli:{}", rules::agent_key(&model, &t.runtime, &t.interaction, self.cx.think), crate::mcpx::svc::fingerprint(&th, "claude", &cwd).await, crate::skillx::svc::fingerprint(&th, "claude").await, if self.ag.in_review(&th).await { "|review" } else { "" }, // a review runs with deny rules for design files (snapguard.rs): a change of mode starts Claude again
+        let goal_key = self.ag.hub.setting(&format!("goal.{th}")).await.unwrap_or_default();
+        let key = format!("{}|speed:{tier}|mcp:{}|skills:{}{}|goal:{}|cli:{}", rules::agent_key(&model, &t.runtime, &t.interaction, self.cx.think), crate::mcpx::svc::fingerprint(&th, "claude", &cwd).await, crate::skillx::svc::fingerprint(&th, "claude").await, if self.ag.in_review(&th).await { "|review" } else { "" }, // a review runs with deny rules for design files (snapguard.rs): a change of mode starts Claude again
+            crate::files::kicad::watch::fnv(&goal_key),
             if self.person { self.person_prog("claude").map(|p| proc::path_stamp(&p)).unwrap_or_default() } else { self.ag.cli.cli_stamp("claude") }); // a CLI updated while the hub runs starts again at its next turn
         self.tier_set(&th, tier, now).await; self.cx.tier_want = tier.to_string(); self.cx.tier = tier.to_string();
         // a live process with a command still open (a turn in flight) is never replaced for a changed model/mode key: the message goes on its input (the CLI queues it) and the new key applies from the next process
         // infinite context (agents/recall.rs): a new turn (no command open: a message into a running turn goes on its input) starts a fresh session with the view
+        // If an earlier Stop is still waiting on a wedged Claude process, kill that process tree immediately so the new message never queues into a blocked stdin.
+        let wedged = self.interrupt_deadline.take().is_some();
         let fresh = !self.person && !self.cmds.open("") && self.ag.recall_on(&th);
-        if fresh || self.live_proc.as_ref().map_or(true, |p| p.person != self.person || (p.key != key && !self.cmds.open(""))) {
+        if wedged || fresh || self.live_proc.as_ref().map_or(true, |p| p.person != self.person || (p.key != key && !self.cmds.open(""))) {
+            if wedged { self.cmds = cmds::Cmds::new(); self.wait.clear(); }
             self.stop().await; self.lines = None; self.exit = None;
             self.recall_fresh = fresh;
             if let Err(e) = self.spawn(t, &cwd, key).await {
@@ -1839,11 +1863,18 @@ impl Actor {
         self.live_close().await; self.commit(ev).await; self.cx.running = false; self.jobs_end();
     }
 
-    /// Hub.interrupt: only a running turn is stopped. What streamed so far is posted as the reply; Claude keeps its process.
+    /// Hub.interrupt: only a running turn is stopped (or a second Stop / Stop with hung background shells escalates immediately).
+    /// What streamed so far is posted as the reply; Claude keeps its process when it acknowledges Stop cleanly within `INTERRUPT_GRACE_MS`,
+    /// otherwise Backplane terminates the whole process tree (Job Object / process group) so blocked tool calls never hang or leak children.
     async fn interrupt(&mut self) {
         self.ag.stats.interrupts.fetch_add(1, Relaxed);
         let running = { let w = self.ag.world().await; w.running(&self.th) };
-        if !running { return }
+        if !running {
+            if self.interrupt_deadline.is_some() || (self.live_proc.is_some() && bg::running(&self.cx.bg) > 0) {
+                self.interrupt_escalate(true).await;
+            }
+            return
+        }
         let (now, th) = (now_s(), self.th.clone()); let mut ev = vec![];
         if !self.live.trim().is_empty() && self.live.len() < LIVE_CAP {
             ev.push(json!({"$":"MessagePosted","thread":th,"msg":format!("live:{th}:{}:stopped", self.live_gen),"role":"assistant","text":self.live,"at":now}));
@@ -1866,6 +1897,28 @@ impl Actor {
         self.live_close().await; self.commit(ev).await; self.cx.running = false; self.jobs_end();
         if let (Some(d), Some(p)) = (self.driver.as_mut(), self.live_proc.as_ref()) { for s in d.on_stop() { let _ = p.input.try_send(s); } }
         if self.codex { self.stop().await; self.lines = None; self.exit = None; self.next_ride = false; self.codex_next().await } // AgentStop ends the process; mail waiting starts the next turn (ride_interrupted_starts)
+        else if let Some(p) = &self.live_proc { self.interrupt_deadline = Some((p.pid, Instant::now() + interrupt_grace())); }
+    }
+
+    /// Escalate an unacknowledged Claude Stop (or a second Stop / Stop during hung background shells) to a full process-tree termination.
+    async fn interrupt_escalate(&mut self, forced: bool) {
+        let expected = self.interrupt_deadline.take().map(|(pid, _)| pid);
+        if self.cx.running { return }
+        let Some(cur_pid) = self.live_proc.as_ref().map(|p| p.pid) else { return };
+        if let Some(pid) = expected { if cur_pid != pid { return } }
+        self.ag.stats.procs_exited.fetch_add(1, Relaxed);
+        self.stop().await;
+        self.lines = None; self.exit = None; self.next_ride = false; self.asked.clear();
+        self.cmds = cmds::Cmds::new(); self.wait.clear();
+        let now = now_s();
+        let mut ev = self.cx.bg_clear(now);
+        let msg = if forced {
+            "Stopped the agent process tree and its background tasks. Send a message to resume the session."
+        } else {
+            "The agent did not respond to Stop (blocked in a tool call), so Backplane terminated its process tree. Send a message to resume the session."
+        };
+        ev.push(json!({"$":"ActivityLogged","thread":self.th,"act":hub_id("st", now, self.ag.seq()),"tone":"info","kind":"stop","summary":msg,"at":now}));
+        self.commit(ev).await;
     }
 
     /// One read's lines: deltas merged, each line judged by the command ledger and turned into events, the events committed together.
@@ -1877,6 +1930,7 @@ impl Actor {
         for l in ls {
             if l.trim().is_empty() { continue }
             let Ok(v) = serde_json::from_str::<Value>(&crate::store::clean(&l)) else { self.ag.stats.bad_lines.fetch_add(1, Relaxed); continue };
+            if self.interrupt_deadline.is_some() && interrupt_acked(&v) { self.interrupt_deadline = None }
             if v["type"] == "system" && v["subtype"] == "init" { self.resumed.clear() } // the session it resumed (or made) exists
             if v["type"] == "result" && v["is_error"] == true && self.can_retry_lost() && session_gone(&lines::Cx::why_of(&v)) { lost = true; continue } // the CLI never had the session: not a failed turn yet (session_lost)
             if let Some(p) = crate::statehost::policies() { events.extend(p.line(&self.th, at, &v)) } // Watchdog.line: a long streamed turn is not silent to the liveness record
@@ -1974,6 +2028,7 @@ impl Actor {
         if let Some(mut rx) = self.lines.take() { while let Ok(Some(b)) = tokio::time::timeout(Duration::from_millis(200), next_batch(&mut rx)).await { self.batch(b).await } }
         if self.spawn_n != n0 { return } // what it wrote was its lost session: another process runs the message now (session_lost)
         let gone_pid = self.live_proc.as_ref().map_or(0, |l| l.pid);
+        self.interrupt_deadline = None;
         self.live_proc = None; self.ag.stats.procs_exited.fetch_add(1, Relaxed);
         if self.cx.running && session_gone(&e.stderr) && self.can_retry_lost() && self.session_lost().await { return } // it said so on stderr only
         if self.cx.running { // it ended on a limit or a failed login: what the turn's end would have done
@@ -2076,6 +2131,13 @@ mod remake_tests {
         assert!(super::remake_folder(r, r).await.is_err());
         std::fs::create_dir_all(&root).unwrap();
         super::remake_folder(r, r).await.unwrap();
+    }
+    #[test] fn interrupt_ack_recognizes_control_response_and_result_only() {
+        use serde_json::json;
+        assert!(super::interrupt_acked(&json!({"type": "control_response", "response": {"subtype": "success"}})));
+        assert!(super::interrupt_acked(&json!({"type": "result", "subtype": "error_during_execution"})));
+        assert!(!super::interrupt_acked(&json!({"type": "stream_event"})));
+        assert!(!super::interrupt_acked(&json!({"type": "system", "subtype": "task_progress"})));
     }
 }
 fn turn_timing_on() -> bool {
