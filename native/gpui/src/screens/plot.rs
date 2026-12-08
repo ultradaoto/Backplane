@@ -195,17 +195,34 @@ pub struct Frame { pub key: String, pub fam: String, pub bbox: [f32; 4], pub edg
 #[derive(Default)]
 /* i18n-ok: kept in English in the frame; viewer.rs draws it through trs */ pub struct Store { pub sheets: Vec<Sheet>, /** each sheet file's references (Hier.refs), for "C39 is on the sheet ..." */ pub sheet_refs: Vec<(String, Vec<String>)>, held: std::collections::HashMap<String, Vec<Arc<Chunk>>>, held_key: String, pub frame: Option<Frame>, pub frames: std::collections::HashMap<String, Frame>, /** source keys currently waiting on a Retry with their start time (cleared only by a frame for that exact key, or after 15 s) */ pub retrying: std::collections::HashMap<String, std::time::Instant> }
 
-const MAX_SOURCES: usize = 16;
+const MAX_SOURCES: usize = 64;
+
+fn source_family(key: &str) -> (&str, &str) {
+    let mut it = key.splitn(3, '|');
+    (it.next().unwrap_or(""), it.next().unwrap_or(""))
+}
 
 impl Store {
     pub fn reset(&mut self) { self.held.clear(); self.held_key.clear(); self.frame = None; self.frames.clear(); self.retrying.clear(); }
-    /// Drop sources the acknowledged watch set no longer streams, including their delta bases.
+    /// Drop displayed frames the acknowledged watch set no longer streams.
+    /// Keeps `held` delta bases intact (bounded by `MAX_SOURCES`) because the hub's `watch.rs`
+    /// carries the previous source's chunks as `base` across step/Live switches, and keeps
+    /// `self.frame` when switching between versions of the same file family so stepping does not
+    /// blink to "Loading…".
     pub fn retain_keys(&mut self, keys: &[String]) {
         self.frames.retain(|key, _| keys.contains(key));
-        self.held.retain(|key, _| keys.contains(key));
         self.retrying.retain(|key, _| keys.contains(key));
-        if !self.held.contains_key(&self.held_key) { self.held_key.clear(); }
-        if self.frame.as_ref().is_some_and(|frame| !keys.contains(&frame.key)) { self.frame = None; }
+        if self.frame.as_ref().is_some_and(|frame| {
+            !keys.contains(&frame.key) && {
+                let ff = source_family(&frame.key);
+                !keys.iter().any(|k| {
+                    let kf = source_family(k);
+                    !ff.0.is_empty() && ff == kf
+                })
+            }
+        }) {
+            self.frame = None;
+        }
     }
     fn fail(&mut self, key: String, fam: String, why: &str, retryable: Option<bool>) {
         self.retrying.remove(&key);
@@ -257,7 +274,13 @@ impl Store {
         // can never evict a chunk that appears later in the same frame's `cs` array.
         for (h, ch) in to_cache { cache_chunk(&h, &ch); }
         let four = |k: &str| -> [f32; 4] { match o.get(k) { Some(C::Arr(a)) if a.len() >= 4 => [0, 1, 2, 3].map(|i| a[i].int().unwrap_or(0) as f32), _ => [0.; 4] } };
-        if self.held.len() >= MAX_SOURCES && !self.held.contains_key(&key) { self.held.clear(); self.frames.clear(); }
+        if self.held.len() >= MAX_SOURCES && !self.held.contains_key(&key) {
+            // Evict one older source that is neither the current base nor the incoming key,
+            // instead of wiping the entire held map (which would break delta bases on Live/step switches).
+            if let Some(evict) = self.held.keys().find(|k| *k != &key && *k != &from && *k != &self.held_key).cloned() {
+                self.held.remove(&evict);
+            }
+        }
         self.held.insert(key.clone(), cs.clone()); self.held_key = key.clone();
         let f = Frame { key: key.clone(), fam, bbox: four("box"), edge: four("edge"), thick: o.get("thick").and_then(C::int).unwrap_or(1600) as f32, chunks: cs, none: String::new(), retryable: None,
             note: o.get("note").and_then(C::text).unwrap_or("").to_string(), warn: o.get("warn").and_then(C::int).unwrap_or(0) != 0 };
@@ -268,9 +291,60 @@ impl Store {
 }
 
 
+/// Minimum bounding-box area (in `Pick::area` units of 100 µm²) treated as a background copper pour / zone (25 mm², matching `plotview::EDGED`).
+pub const ZONE_AREA: u64 = 250_000;
+
+/// Compare two consecutive frames of the same board/schematic (e.g. step `i-1` -> step `i`) using
+/// `Arc::ptr_eq` on shared chunks. Returns `(dominant_changed_layer, padded_bbox_um)` for newly
+/// added or modified geometry, ignoring full-board zone/plane fills so zone refills never jerk
+/// the camera out to the full board while tracing between two parts.
+pub fn changed_region(prev: &Frame, next: &Frame, preferred_layers: &[u32]) -> Option<(Option<u32>, [f32; 4])> {
+    if prev.chunks.is_empty() || next.chunks.is_empty() { return None }
+    let prev_ptrs: std::collections::HashSet<*const Chunk> = prev.chunks.iter().map(Arc::as_ptr).collect();
+    let board_w = (next.bbox[2] - next.bbox[0]).abs().max(1.0);
+    let board_h = (next.bbox[3] - next.bbox[1]).abs().max(1.0);
+    let mut layer_counts: HashMap<u32, usize> = HashMap::new();
+    let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+    let mut changed_pieces = 0usize;
+    for ch in &next.chunks {
+        if prev_ptrs.contains(&Arc::as_ptr(ch)) { continue }
+        let mut chunk_added = 0usize;
+        for p in &ch.pieces {
+            if p.bbox[0] > p.bbox[2] || p.bbox[1] > p.bbox[3] { continue }
+            let pw = p.bbox[2] - p.bbox[0];
+            let ph = p.bbox[3] - p.bbox[1];
+            // Skip full-board copper pours / plane refills (fill pieces spanning > 55% of the board)
+            // so a zone refill during routing never snaps the camera out to the entire board.
+            if p.kind == 0 && (pw > board_w * 0.55 || ph > board_h * 0.55) { continue }
+            x0 = x0.min(p.bbox[0]);
+            y0 = y0.min(p.bbox[1]);
+            x1 = x1.max(p.bbox[2]);
+            y1 = y1.max(p.bbox[3]);
+            changed_pieces += 1;
+            chunk_added += 1;
+        }
+        if chunk_added > 0 && (preferred_layers.is_empty() || preferred_layers.contains(&ch.layer)) {
+            *layer_counts.entry(ch.layer).or_insert(0) += chunk_added;
+        }
+    }
+    if changed_pieces == 0 || x0 > x1 || y0 > y1 { return None }
+    let dom_layer = layer_counts.into_iter().max_by_key(|(_, c)| *c).map(|(l, _)| l);
+    // Keep at least a 12 mm x 10 mm context window around the changed traces/parts so playback
+    // frames the two parts being connected instead of micro-zooming onto a single via.
+    let cx = (x0 + x1) * 0.5;
+    let cy = (y0 + y1) * 0.5;
+    let half_w = ((x1 - x0) * 0.65).max(6000.0);
+    let half_h = ((y1 - y0) * 0.65).max(5000.0);
+    Some((dom_layer, [cx - half_w, cy - half_h, cx + half_w, cy + half_h]))
+}
+
 /// A piece a tap lies on: the chunk it is in (its index in the frame, which is the hub's `at`), its info index, its layer and its area (100 square micrometres).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Pick { pub chunk: usize, pub info: u32, pub layer: u32, pub area: u64, pub kind: u8, pub pts: Vec<f32>, pub r: f32 }
+impl Pick {
+    /// True when this pick is a large filled region (copper pour / plane zone >= 25 mm²) rather than a trace, via, or small pad.
+    pub fn is_zone(&self) -> bool { self.kind == 0 && self.area >= ZONE_AREA }
+}
 
 fn seg_dist(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
     let (dx, dy) = (bx - ax, by - ay); let l2 = dx * dx + dy * dy;
@@ -291,10 +365,11 @@ fn distance(c: &Chunk, p: &Piece, x: f32, y: f32) -> f32 {
         _ => (pts.windows(4).step_by(2).map(|w| seg_dist(x, y, w[0], w[1], w[2], w[3])).fold(f32::MAX, f32::min) - c.r).max(0.),
     }
 }
-/// View.pick / Pick.best: of the pieces within `tol` micrometres of the tap on layers not hidden (`off` mask), one the tap is on beats one it is only near
-/// (a trace clicked beside a part's outline or text is the trace), then the smallest wins (a pad over the zone it sits in), then the one drawn on top.
+/// View.pick / Pick.best: of the pieces within `tol` micrometres of the tap on layers not hidden (`off` mask), traces/pads/vias and small fills
+/// always beat background copper pours (`>= ZONE_AREA`), then one the tap is directly on beats one it is only near (a trace clicked beside a part's
+/// outline or text is the trace), then the smallest wins, then the one drawn on top.
 pub fn hit(f: &Frame, x: f32, y: f32, tol: f32, off: u32) -> Option<Pick> {
-    let (mut best, mut best_on): (Option<Pick>, bool) = (None, false);
+    let mut best: Option<(Pick, (bool, bool, std::cmp::Reverse<u64>, u32))> = None;
     for (ci, c) in f.chunks.iter().enumerate() {
         if c.layer < 32 && (off >> c.layer) & 1 == 1 { continue }
         if c.has_bbox && (x < c.bbox[0] - tol || x > c.bbox[2] + tol || y < c.bbox[1] - tol || y > c.bbox[3] + tol) { continue }
@@ -303,12 +378,16 @@ pub fn hit(f: &Frame, x: f32, y: f32, tol: f32, off: u32) -> Option<Pick> {
             if x < b[0] - tol || x > b[2] + tol || y < b[1] - tol || y > b[3] + tol { continue }
             let d = distance(c, p, x, y);
             if d > tol { continue }
-            let (area, on) = ((((b[2] - b[0]).max(1.) * (b[3] - b[1]).max(1.)) / 100.).min(4e9) as u64, d <= tol * 0.25);
-            let take = match &best { None => true, Some(o) => (on && !best_on) || (on == best_on && (area < o.area || (area == o.area && c.layer >= o.layer))) };
-            if take { best_on = on; best = Some(Pick { chunk: ci, info: p.info, layer: c.layer, area, kind: p.kind, pts: c.pts[p.at as usize..p.at as usize + p.n as usize * 2].to_vec(), r: c.r }) }
+            let area = (((b[2] - b[0]).max(1.) * (b[3] - b[1]).max(1.)) / 100.).min(4e9) as u64;
+            let non_zone = !(p.kind == 0 && area >= ZONE_AREA);
+            let on = non_zone && d <= tol * 0.25;
+            let rank = (non_zone, on, std::cmp::Reverse(area), c.layer);
+            if best.as_ref().map_or(true, |(_, r)| rank >= *r) {
+                best = Some((Pick { chunk: ci, info: p.info, layer: c.layer, area, kind: p.kind, pts: c.pts[p.at as usize..p.at as usize + p.n as usize * 2].to_vec(), r: c.r }, rank));
+            }
         }
     }
-    best
+    best.map(|(p, _)| p)
 }
 
 /// The versions history.refs lists (the Compare menu): where the repository is, its top folder, and a row (kind, label, commit) for HEAD, the branch point, branches, tags and commits.
@@ -578,6 +657,16 @@ mod tests {
         let (trace, text) = (mk(5, 1, &[0., 0., 10000., 0.], 8), mk(16, 1, &[5000., 140., 5300., 140.], 9));
         let h = Frame { chunks: vec![Arc::new(trace), Arc::new(text)], ..Default::default() };
         assert_eq!(hit(&h, 5100., 10., 100., 0).map(|p| p.info), Some(8)); assert_eq!(hit(&h, 5100., 130., 100., 0).map(|p| p.info), Some(9), "on the text: the text");
+        // near-click next to a trace sitting over a full-board copper pour: the trace must win over the zone (even when d > tol * 0.25)
+        let gnd = mk(5, 0, &[0., 0., 20000., 0., 20000., 20000., 0., 20000.], 10);
+        let sig = mk(12, 1, &[1000., 5000., 9000., 5000.], 11);
+        let board = Frame { chunks: vec![Arc::new(gnd), Arc::new(sig)], ..Default::default() };
+        let near = hit(&board, 5000., 5120., 100., 0).expect("trace within tolerance");
+        assert_eq!(near.info, 11, "a trace within tap tolerance beats the underlying copper pour");
+        assert!(!near.is_zone());
+        let empty_pour = hit(&board, 15000., 15000., 100., 0).expect("open copper pour");
+        assert_eq!(empty_pour.info, 10);
+        assert!(empty_pour.is_zone(), "copper pour >= 25 mm^2 is classified as a zone");
     }
     #[test] fn the_card_is_a_title_and_key_value_rows_without_the_group() {
         let c = card("Pad;ref=U1;pin=3;net=GND;g=7").unwrap();
