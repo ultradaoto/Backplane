@@ -188,7 +188,7 @@ impl Backplane {
             Event::Picture(r,timing)=>{
                 let t_apply=Instant::now();self.ui_epoch+=1;
                 if let Some(w)=self.wake_at.take(){self.reconnected=true;self.m("net",serde_json::json!({"event":"reconnected","ms":(w.elapsed().as_secs_f64()*1e6).round()/1e3}));}
-                let mut r=r;let prev=self.data["thread"].take();let prev_bot=self.data["bot"].take();self.data=r["shown"].take();self.room_picture(&prev_bot);screens::sound::on_data(&self.data);if self.screens.streamer.why.is_some(){self.streamer_apply(cx);}mousecfg::apply(&self.data["mouse"]);crate::viewers::kicad_pane::test_hold_key(&mut self.data);screens::picker::reconcile_fav_pending(&self.data["thread"],&mut self.screens.pick.fav_pending);self.picker_migrate_local_favs();self.picture_applied(cx);self.kicad_warm();screens::histbar::picture(self);
+                let mut r=r;let prev=self.data["thread"].take();let prev_bot=self.data["bot"].take();self.data=r["shown"].take();self.room_picture(&prev_bot);screens::sound::on_data(&self.data);if self.screens.streamer.why.is_some(){self.streamer_apply(cx);}mousecfg::apply(&self.data["mouse"]);crate::viewers::kicad_pane::test_hold_key(&mut self.data);screens::picker::reconcile_fav_pending(&self.data["thread"],&mut self.screens.pick.fav_pending);self.screens.settings_ui.in_flight.reconcile(&self.data["settings"]);self.picker_migrate_local_favs();self.picture_applied(cx);self.kicad_warm();screens::histbar::picture(self);
                 self.timeline_picture(prev,&r["window"]);
                 if self.data["deleting"].is_object(){eprintln!("GPUI_LOG {{\"deleting\":{}}}",self.data["deleting"]["id"]);}let selected=string(&self.data["thread"],"id");
                 screens::accounts::thread_changed(self,&selected);if !selected.is_empty() {let selected=screens::attach::raw_id(&selected).to_string();self.picture_arrived(&selected,cx);self.selected=selected;}
@@ -234,13 +234,32 @@ impl Backplane {
             // holds something: the Add project dialog opens on it, where Add takes it as it is
             Event::Data(tag,v) if tag=="project-made" => { let now=self.input.read(cx).content.to_string(); if screens::sidebox::makes_project(&now) { self.input.update(cx,|i,cx|i.set(String::new(),cx)); self.drafts.remove(&self.selected); self.screens.drafts.set(&self.selected,""); let _=self.tx.try_send(Command::Draft(String::new())); } if let Some(n)=v.as_str().filter(|n|!n.is_empty()) { self.note=crate::i18n::trs(n); } cx.notify(); }
             Event::Data(tag,v) if tag=="project-exists" => { self.arm_new=None; if let Some(d)=v.as_str() { let _=self.tx.try_send(Command::Action("proj-exists".into(),d.to_string())); } cx.notify(); }
-            Event::Data(tag, v) if tag == "dock-probe" => screens::plotview::dock_probe_reply(self, &v),
+            Event::Data(tag, v) if tag == "dock-probe" => screens::plotview::dock_probe_reply(self, &v, cx),
             Event::Data(tag, v) if tag == "dock-watch" => self.dock_watch(&v, cx),
             Event::Data(tag,v) if tag==streamer::TAG => self.streamer_ids(&v,cx),
             Event::Data(tag,v) if tag=="hubupd" => { if self.hub_upd_ready && selfupdate::hub_said(&v) { self.app_check(cx); } cx.notify(); }
             Event::Data(tag,v) if tag=="names" => { screens::xprobe::got_names(self,&v); cx.notify(); }
             Event::Data(tag,v) if tag=="xsel" => { screens::xprobe::got_select(self,&v); cx.notify(); }
             Event::Data(tag,v) if tag=="xsel-tap" => { eprintln!("GPUI_LOG {}",serde_json::json!({"event":"xprobe_tap","ok":v["ok"],"kicad":v["kicad"],"found":v["found"],"error":v["error"]})); }
+            Event::Data("composer-popup", v) => {
+                let seq = v["seq"].as_u64().unwrap_or(0);
+                let th = v["thread"].as_str().unwrap_or("");
+                let box_th = screens::box_thread(&self.selected, self.project_page.is_some());
+                let cur_seq = self.screens.popup_fast.as_ref().map_or(0, |f| f.seq);
+                if th == box_th && seq >= cur_seq {
+                    let draft = v["draft"].as_str().unwrap_or("").to_string();
+                    let caret = v["caret"].as_u64().map_or(draft.len(), |n| n as usize);
+                    let rows = v["skills"].as_array().cloned().unwrap_or_default();
+                    self.screens.popup_fast = Some(screens::PopupFast {
+                        thread: th.to_string(),
+                        draft,
+                        caret,
+                        seq,
+                        rows,
+                    });
+                    cx.notify();
+                }
+            }
             Event::Data("thread-context", v) => screens::thread_context::got(self, v, cx),
             Event::Data("approval-grants" | "approval-grant-revoke", v) => { approval_cards_view::set_grants_data(&v); cx.notify(); }
             Event::Data("push-status", v) => { screens::notify_diag::on_status(&v); cx.notify(); }
@@ -307,20 +326,20 @@ impl Backplane {
                 self.close_window();
             },
             Event::ViewShow(thread,kind,path,frame,token)=>{self.view_show(&thread,&kind,&path,&token,cx);self.kicad_bring(&thread,&frame,cx);self.solidcraft_follow(&thread,&path,cx);},
-            Event::Pick(info)=>{ let slot=self.screens.pick_slot.unwrap_or(0); let card=screens::plot::card(&info); let pv=self.screens.pv(slot); if pv.picked.is_some() { pv.card=card.clone(); } if let Some(c)=card { screens::plotview::cross_probe(self,slot,&c); } screens::plotview::report_state(self); cx.notify(); }
+            Event::Pick(info)=>{ let slot=self.screens.pick_slot.unwrap_or(0); let card=screens::plot::card(&info); let still_picked={ let pv=self.screens.pv(slot); if pv.picked.is_some() { pv.card=card.clone(); true } else { false } }; if still_picked { if let Some(c)=card { screens::plotview::cross_probe(self,slot,&c); } } screens::plotview::flush_pending_ctx(self, slot, cx); screens::plotview::report_state(self); cx.notify(); }
             Event::Probe(slot,m) if slot>=3=>{ screens::plotview::frame_on(self,slot-3,&m); cx.notify(); }
-            Event::Probe(slot,m)=>{ eprintln!("GPUI_LOG {}",serde_json::json!({"event":"probe_lit","slot":slot,"n":m.len()})); let pv=self.screens.pv(slot); if pv.lit.len()<20000 { pv.lit.extend(m); } cx.notify(); }
+            Event::Probe(slot,m)=>{ eprintln!("GPUI_LOG {}",serde_json::json!({"event":"probe_lit","slot":slot,"n":m.len()})); let pv=self.screens.pv(slot); if (pv.picked.is_some() || !pv.probe_at.ends_with('\u{1}')) && pv.lit.len()<20000 { pv.lit.extend(m); } cx.notify(); }
             Event::Status(s)=>{if s!="Connected" {self.remote_disconnected();}let back=s!=self.status;if s!=self.status {eprintln!("GPUI_LOG {}",serde_json::json!({"status":s})); /* always-on dictation: the hub says whether it is wanted here */ if s=="Connected" {let _=self.tx.try_send(Command::Rpc("bots.voice".into(),screens::settings::Secret(serde_json::json!({"op":"always"})),"voice"));}}self.status=s;if self.status=="Connected"{/* (every shown view says Connected: while setup is up its refusal stays until the person presses something there, or it would be gone before it was read) */ if hub::clears_on_connect(&self.error,self.data["tour"].is_object(),back){self.error.clear();}screens::hubbar::connected(&mut self.screens.hubbar);self.send_unsent();self.sync_unsent_bubbles();}},
             Event::Accepted if self.sent_wait.take().is_some()=>{self.voice_sent(cx);self.timeline_to_end();},
             Event::Accepted=>{self.input.update(cx,|input,cx|input.set(String::new(),cx));let _=self.tx.try_send(Command::Draft(String::new())); /* a /give keeps its text in the hub until it took it: the box is empty now, so is that copy */ self.drafts.remove(&self.selected);self.screens.drafts.set(&self.selected,"");self.voice_sent(cx);self.timeline_to_end();}, // (the file too: the box's own change comes after the map entry is gone, and would not clear it)
             Event::Older(cursor,page)=>self.older_landed(cursor,page,cx),
             // a hub that said it is restarting: the strip says so, calmly, in place of the red disconnect line, and any in-flight send queues for reconnect
             Event::Restarting(t)=>{eprintln!("GPUI_LOG {}",serde_json::json!({"restarting":t}));screens::hubbar::restarting(&mut self.screens.hubbar,&t);self.screens.unsent.lost();self.sync_unsent_bubbles();cx.notify();},
-            Event::Error(e)=>{if screens::hubbar::restart_bar(self.screens.hubbar.restarting.as_ref(),false,std::time::Instant::now()).is_none(){self.error=e;}self.screens.unsent.lost();self.sent_back(cx);self.clear_room_echoes();self.sync_unsent_bubbles();},
+            Event::Error(e)=>{if screens::hubbar::restart_bar(self.screens.hubbar.restarting.as_ref(),false,std::time::Instant::now()).is_none(){self.error=e;}self.screens.unsent.lost();self.screens.settings_ui.in_flight.clear();self.sent_back(cx);self.clear_room_echoes();self.sync_unsent_bubbles();},
             Event::Unpaired=>screens::pair::revoked(self,cx),
             // a refused view leaves no page to wait for: the pressed tab gives way at once, and the window says why
             // while Settings is open the refusal is a press of its own (a Pair, a Save): said there, not left on the thread's line for after it shuts
-            Event::Refused(e)=>{eprintln!("GPUI_LOG {}",serde_json::json!({"refused":e.chars().take(160).collect::<String>()}));if let Some(p)=screens::proposal_modal::first(&self.data["thread"]["asks"]){self.screens.proposal_modal.set_refused(&p.ask,e);}else if screens::settings::is_open(self){self.screens.settings_ui.refused=Some(e);}else{self.error=e;}self.sent_back(cx);screens::viewer::forget_press();self.screens.rail_pending=None;self.screens.rail_at=None;self.ui_epoch+=1;cx.notify();}, // drawn now: a composer command's refusal (/project, /btw) came with no picture to repaint it
+            Event::Refused(e)=>{eprintln!("GPUI_LOG {}",serde_json::json!({"refused":e.chars().take(160).collect::<String>()}));if let Some(p)=screens::proposal_modal::first(&self.data["thread"]["asks"]){self.screens.proposal_modal.set_refused(&p.ask,e);}else if screens::settings::is_open(self){self.screens.settings_ui.refused=Some(e);self.screens.settings_ui.in_flight.on_refused();}else{self.error=e;}self.sent_back(cx);screens::viewer::forget_press();self.screens.rail_pending=None;self.screens.rail_at=None;self.ui_epoch+=1;cx.notify();}, // drawn now: a composer command's refusal (/project, /btw) came with no picture to repaint it
             Event::Note(n)=>{eprintln!("GPUI_LOG {}",serde_json::json!({"note":n}));self.note=n;self.ui_epoch+=1;cx.notify();},
             // the hub moved the composer on: a command left it, or the conversation's draft came back after an intent was saved. Another thread's is kept for when it opens
             Event::Compose(th,text)=>{if th==self.selected {self.input.update(cx,|input,cx|input.set(text.clone(),cx));}if text.is_empty(){self.drafts.remove(&th);}else{self.drafts.insert(th.clone(),text.clone());}self.screens.drafts.set(&th,&text);},
@@ -543,7 +562,7 @@ impl Backplane {
         let now_ms=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0,|d|d.as_millis() as u64);
         // a dictated draft (no picture, no command): it goes as a spoken message through the durable outbox, the agent told so
         if !has_att&&!replying&&!text.trim().is_empty()&&self.status=="Connected"&&!command&&self.voice_send_dictated(&text,cx) {
-            self.drafts.remove(&self.selected);self.screens.drafts.set(&self.selected,"");self.screens.pending_draft=None;self.screens.last_caret=0;
+            self.drafts.remove(&self.selected);self.screens.drafts.set(&self.selected,"");self.screens.pending_draft=None;self.screens.popup_fast=None;self.screens.last_caret=0;
             self.input.update(cx,|i,cx|i.set(String::new(),cx));
             let _=self.tx.try_send(Command::Draft(String::new()));cx.notify();return;
         }
@@ -554,7 +573,7 @@ impl Backplane {
             let bot=(self.data["bot"]["kind"]=="bot").then(||string(&self.data["bot"],"id")).filter(|s|!s.is_empty());
             self.screens.unsent.push_bot(&th,bot.as_deref(),&text,now_ms);
             self.voice_cut(self.status=="Connected");
-            self.drafts.remove(&self.selected);self.screens.drafts.set(&self.selected,"");self.screens.pending_draft=None;self.screens.last_caret=0;
+            self.drafts.remove(&self.selected);self.screens.drafts.set(&self.selected,"");self.screens.pending_draft=None;self.screens.popup_fast=None;self.screens.last_caret=0;
             self.input.update(cx,|i,cx|i.set(String::new(),cx));
             if self.status=="Connected" { let _=self.tx.try_send(Command::Draft(String::new())); }
             self.send_unsent();
@@ -567,7 +586,7 @@ impl Backplane {
             // a message leaves the box at the press (the hub can take a while to answer, and a box still holding it was sent again); a command keeps the
             // hub's own handling (it may leave text in the box). Clear the local draft state BEFORE emptying the input so the input observer does not fire
             // a redundant `view.action("draft", "")` right after `Command::Send`. The hub's yes then leaves the box alone: the person may be typing the next one.
-            if !command&&!text.trim().is_empty() {self.sent_wait=Some((self.selected.clone(),text.clone(),echo_id));self.drafts.remove(&self.selected);self.screens.drafts.set(&self.selected,"");self.screens.pending_draft=None;self.screens.last_caret=0;self.input.update(cx,|i,cx|i.set(String::new(),cx));}
+            if !command&&!text.trim().is_empty() {self.sent_wait=Some((self.selected.clone(),text.clone(),echo_id));self.drafts.remove(&self.selected);self.screens.drafts.set(&self.selected,"");self.screens.pending_draft=None;self.screens.popup_fast=None;self.screens.last_caret=0;self.input.update(cx,|i,cx|i.set(String::new(),cx));}
             let _=self.tx.try_send(Command::Send(text));self.error.clear();self.note.clear();}cx.notify();
     }
     /// The message is drawn at the end of the open thread the moment it is sent; the hub's picture, which has the real entry, replaces it (history::merge
