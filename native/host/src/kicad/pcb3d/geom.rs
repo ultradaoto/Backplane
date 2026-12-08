@@ -3,9 +3,11 @@
 //! Rings are `Vec<[f64; 2]>` in board coordinates. `norm` turns a ring to the orientation the overlay library wants for a filled outer
 //! contour (found once at run time, so a library change cannot flip us); a set of such rings unions with the non-zero rule.
 use super::{Drill, P2, Shape};
+use i_triangle::i_overlay::core::extract::BooleanExtractionBuffer;
 use i_triangle::i_overlay::core::fill_rule::FillRule;
 use i_triangle::i_overlay::core::overlay_rule::OverlayRule;
 use i_triangle::i_overlay::float::overlay::FloatOverlay;
+use i_triangle::i_overlay::i_shape::source::float::resource::ShapeResource;
 use i_triangle::i_overlay::mesh::float::outline::offset::OutlineOffset;
 use i_triangle::i_overlay::mesh::float::style::{LineJoin, OutlineStyle};
 use i_triangle::float::triangulatable::Triangulatable;
@@ -221,10 +223,37 @@ pub fn offset_ring(r: &Ring, m: f64) -> Shapes {
     out
 }
 
+/// Boolean of two shape resources (non-zero fill): subj op clip (zero-clone over `&[Ring]` or `&Shapes`).
+pub fn bool_op_res<R0: ShapeResource<Pt> + ?Sized, R1: ShapeResource<Pt> + ?Sized>(subj: &R0, clip: &R1, rule: OverlayRule) -> Shapes {
+    if subj.iter_paths().next().is_none() { return vec![] }
+    FloatOverlay::<Pt>::with_subj_and_clip(subj, clip).overlay(rule, FillRule::NonZero)
+}
+/// Compute both `(subj ∩ clip, subj \ clip)` from a single overlay graph sweep.
+pub fn intersect_and_difference_res<R0: ShapeResource<Pt> + ?Sized, R1: ShapeResource<Pt> + ?Sized>(subj: &R0, clip: &R1) -> (Shapes, Shapes) {
+    if subj.iter_paths().next().is_none() { return (vec![], vec![]) }
+    if clip.iter_paths().next().is_none() { return (vec![], FloatOverlay::<Pt>::with_subj(subj).overlay(OverlayRule::Subject, FillRule::NonZero)) }
+    let mut overlay = FloatOverlay::<Pt>::with_subj_and_clip(subj, clip);
+    let Some(graph) = overlay.build_graph_view(FillRule::NonZero) else { return (vec![], vec![]) };
+    rayon::join(
+        || { let mut buf = BooleanExtractionBuffer::default(); graph.extract_shapes(OverlayRule::Intersect, &mut buf) },
+        || { let mut buf = BooleanExtractionBuffer::default(); graph.extract_shapes(OverlayRule::Difference, &mut buf) },
+    )
+}
+pub fn difference_res<R0: ShapeResource<Pt> + ?Sized, R1: ShapeResource<Pt> + ?Sized>(subj: &R0, clip: &R1) -> Shapes {
+    if clip.iter_paths().next().is_none() {
+        if subj.iter_paths().next().is_none() { return vec![] }
+        return FloatOverlay::<Pt>::with_subj(subj).overlay(OverlayRule::Subject, FillRule::NonZero)
+    }
+    bool_op_res(subj, clip, OverlayRule::Difference)
+}
+pub fn intersect_res<R0: ShapeResource<Pt> + ?Sized, R1: ShapeResource<Pt> + ?Sized>(subj: &R0, clip: &R1) -> Shapes {
+    if clip.iter_paths().next().is_none() { return vec![] }
+    bool_op_res(subj, clip, OverlayRule::Intersect)
+}
 /// Boolean of two ring sets (non-zero fill): subj op clip.
 pub fn bool_op(subj: &[Ring], clip: &[Ring], rule: OverlayRule) -> Shapes {
     if subj.is_empty() { return vec![] }
-    FloatOverlay::<Pt>::with_subj_and_clip(&subj.to_vec(), &clip.to_vec()).overlay(rule, FillRule::NonZero)
+    FloatOverlay::<Pt>::with_subj_and_clip(subj, clip).overlay(rule, FillRule::NonZero)
 }
 pub fn union(rings: &[Ring]) -> Shapes { bool_op(rings, &[], OverlayRule::Subject) }
 pub fn difference(subj: &[Ring], clip: &[Ring]) -> Shapes { if clip.is_empty() { union(subj) } else { bool_op(subj, clip, OverlayRule::Difference) } }
@@ -236,7 +265,7 @@ pub fn flat(s: &Shapes) -> Vec<Ring> { s.iter().flat_map(|sh| sh.iter().cloned()
 /// Even-odd union of nested loops (outline loops, cutouts).
 pub fn even_odd(loops: &[Ring]) -> Shapes {
     if loops.is_empty() { return vec![] }
-    FloatOverlay::<Pt>::with_subj(&loops.to_vec()).overlay(OverlayRule::Subject, FillRule::EvenOdd)
+    FloatOverlay::<Pt>::with_subj(loops).overlay(OverlayRule::Subject, FillRule::EvenOdd)
 }
 
 /// Area of a shape set, mm2.
@@ -248,16 +277,22 @@ pub fn area(s: &Shapes) -> f64 {
 /// triangulate on their own cores.
 pub fn triangulate(s: &Shapes) -> (Vec<Pt>, Vec<u32>) {
     const CHUNK: usize = 400;
-    let parts: Vec<(Vec<Pt>, Vec<u32>)> = s.par_chunks(CHUNK).map(|ch| {
-        let t = ch.triangulate().to_triangulation::<u32>();
+    let (pts, mut idx) = if s.len() <= CHUNK {
+        let t = s.triangulate().to_triangulation::<u32>();
         (t.points, t.indices)
-    }).collect();
-    let (mut pts, mut idx) = (Vec::with_capacity(parts.iter().map(|p| p.0.len()).sum()), Vec::with_capacity(parts.iter().map(|p| p.1.len()).sum()));
-    for (p, i) in parts {
-        let base = pts.len() as u32;
-        pts.extend(p);
-        idx.extend(i.into_iter().map(|x| x + base));
-    }
+    } else {
+        let parts: Vec<(Vec<Pt>, Vec<u32>)> = s.par_chunks(CHUNK).map(|ch| {
+            let t = ch.triangulate().to_triangulation::<u32>();
+            (t.points, t.indices)
+        }).collect();
+        let (mut pts, mut idx) = (Vec::with_capacity(parts.iter().map(|p| p.0.len()).sum()), Vec::with_capacity(parts.iter().map(|p| p.1.len()).sum()));
+        for (p, i) in parts {
+            let base = pts.len() as u32;
+            pts.extend(p);
+            idx.extend(i.into_iter().map(|x| x + base));
+        }
+        (pts, idx)
+    };
     for t in idx.chunks_exact_mut(3) {
         let (a, b, c) = (pts[t[0] as usize], pts[t[1] as usize], pts[t[2] as usize]);
         if (b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1]) < 0.0 { t.swap(1, 2) }
@@ -287,9 +322,13 @@ pub fn centerline(s: &Shape) -> Ring {
 
 // Outline joining ---------------------------------------------------------------------------------------------------------------
 
-/// Joins strokes (segments, arcs, circles, rects, polygons) into closed loops by matching endpoints within 1 um. Closed shapes
-/// are loops by themselves. Returns the loops and whether anything was left open.
-pub fn join_outline(shapes: &[Shape]) -> (Vec<Ring>, bool) {
+/// Joins strokes (segments, arcs, circles, rects, polygons) into closed loops by matching endpoints. Closed shapes are loops by
+/// themselves. Endpoints are matched first within 1 um, then — over what is still open — within 10 um, and finally within 100 um
+/// (0.1 mm): a board whose outline was drawn or edited by a script, DXF import, or arc-endpoint rounding can carry a seam tens of
+/// microns wide, too wide for an exact match and invisible at board scale. Each wider pass only runs when the stricter ones left
+/// chains open, matching KiCad's own 0.1 mm outline tolerance without risking closing a real gap.
+/// Returns the closed loops and the chains that stayed open.
+pub fn join_outline(shapes: &[Shape]) -> (Vec<Ring>, Vec<Ring>) {
     let mut loops = Vec::new();
     let mut open: Vec<Ring> = Vec::new();
     for s in shapes {
@@ -301,35 +340,99 @@ pub fn join_outline(shapes: &[Shape]) -> (Vec<Ring>, bool) {
             Shape::Poly { pts, .. } => if pts.len() >= 3 { loops.push(pts.iter().map(|p| pt(*p)).collect()) } else if pts.len() == 2 { open.push(pts.iter().map(|p| pt(*p)).collect()) },
         }
     }
-    const E: f64 = 1e-3;
-    let near = |a: Pt, b: Pt| (a[0] - b[0]).abs() <= E && (a[1] - b[1]).abs() <= E;
-    let mut leftover = false;
-    while let Some(mut cur) = open.pop() {
-        loop {
-            if cur.len() > 2 && near(cur[0], *cur.last().unwrap()) { cur.pop(); loops.push(cur); break }
-            let end = *cur.last().unwrap();
-            let mut found = None;
-            for (i, o) in open.iter().enumerate() {
-                if near(o[0], end) { found = Some((i, false)); break }
-                if near(*o.last().unwrap(), end) { found = Some((i, true)); break }
-            }
-            match found {
-                Some((i, rev)) => { let mut o = open.swap_remove(i); if rev { o.reverse() } cur.pop(); cur.extend(o) }
-                None => {
-                    // try the other end
-                    let start = cur[0];
-                    let mut f2 = None;
-                    for (i, o) in open.iter().enumerate() {
-                        if near(*o.last().unwrap(), start) { f2 = Some((i, false)); break }
-                        if near(o[0], start) { f2 = Some((i, true)); break }
-                    }
-                    match f2 {
-                        Some((i, rev)) => { let mut o = open.swap_remove(i); if rev { o.reverse() } o.pop(); o.extend(cur); cur = o }
-                        None => { leftover = true; break }
+    let near = |e: f64| move |a: Pt, b: Pt| (a[0] - b[0]).abs() <= e && (a[1] - b[1]).abs() <= e;
+    // each pass drains `open`; what a pass could not place waits in `left` for the next (wider) one. The chains start in `open`.
+    let mut left: Vec<Ring> = open;
+    for (_k, e) in [1e-3, 1e-2, 1e-1].into_iter().enumerate() {
+        let near = near(e);
+        let mut open = std::mem::take(&mut left);
+        while let Some(mut cur) = open.pop() {
+            loop {
+                if cur.len() > 2 && near(cur[0], *cur.last().unwrap()) { cur.pop(); loops.push(cur); break }
+                let end = *cur.last().unwrap();
+                let mut found = None;
+                for (i, o) in open.iter().enumerate() {
+                    if near(o[0], end) { found = Some((i, false)); break }
+                    if near(*o.last().unwrap(), end) { found = Some((i, true)); break }
+                }
+                match found {
+                    Some((i, rev)) => { let mut o = open.swap_remove(i); if rev { o.reverse() } cur.pop(); cur.extend(o) }
+                    None => {
+                        // try the other end
+                        let start = cur[0];
+                        let mut f2 = None;
+                        for (i, o) in open.iter().enumerate() {
+                            if near(*o.last().unwrap(), start) { f2 = Some((i, false)); break }
+                            if near(o[0], start) { f2 = Some((i, true)); break }
+                        }
+                        match f2 {
+                            Some((i, rev)) => { let mut o = open.swap_remove(i); if rev { o.reverse() } o.pop(); o.extend(cur); cur = o }
+                            None => { left.push(cur); break }
+                        }
                     }
                 }
             }
         }
+        left.extend(open);
+        if left.is_empty() { break }
     }
-    (loops, leftover)
+    let open = left;
+    (loops, open)
+}
+
+#[cfg(test)]
+mod join_tests {
+    use super::*;
+
+    fn seg(a: (f64, f64), b: (f64, f64)) -> Shape { Shape::Seg { a: P2::new(a.0, a.1), b: P2::new(b.0, b.1), w: 0.05 } }
+
+    #[test]
+    fn a_micron_wide_seam_closes_on_the_wider_pass() {
+        // a square whose last corner was left 2.5 um short (two endpoints that differ in the fourth decimal): the exact pass
+        // cannot close it, the 10 um one does, so the whole square comes back as one loop and nothing is left open
+        let shapes = vec![seg((0.0, 0.0), (10.0, 0.0)), seg((10.0, 0.0), (10.0, 10.0)), seg((10.0, 10.0), (0.0, 10.0)), seg((0.0, 9.9975), (0.0, 0.0))];
+        let (loops, open) = join_outline(&shapes);
+        assert_eq!(loops.len(), 1, "one loop: {loops:?}");
+        assert!(open.is_empty());
+        assert!((area2(&loops[0]) / 2.0 - 100.0).abs() < 0.5, "{}", area2(&loops[0]) / 2.0);
+    }
+
+    #[test]
+    fn the_exact_pass_still_wins_and_genuinely_open_edges_stay_open() {
+        // 1 um is inside the first pass: the loop closes there, the wider pass never runs
+        let shapes = vec![seg((0.0, 0.0), (10.0, 0.0)), seg((10.0, 0.0), (10.0, 10.0)), seg((10.0, 10.0), (0.0, 10.0)), seg((0.0, 10.0), (0.0, 0.0))];
+        let (loops, open) = join_outline(&shapes);
+        assert_eq!(loops.len(), 1);
+        assert!(open.is_empty());
+        // three sides only: no pass can close it
+        let shapes = vec![seg((0.0, 0.0), (10.0, 0.0)), seg((10.0, 0.0), (10.0, 10.0)), seg((10.0, 10.0), (0.0, 10.0))];
+        let (loops, open) = join_outline(&shapes);
+        assert!(loops.is_empty());
+        assert_eq!(open.len(), 1);
+    }
+
+    #[test]
+    fn a_fifty_micron_seam_closes_on_the_hundred_micron_pass_while_a_real_gap_stays_open() {
+        // 50 um seam (common from DXF/arc rounding): 1 um and 10 um leave it open, 100 um closes it
+        let shapes = vec![seg((0.0, 0.0), (10.0, 0.0)), seg((10.0, 0.0), (10.0, 10.0)), seg((10.0, 10.0), (0.0, 10.0)), seg((0.0, 9.95), (0.0, 0.0))];
+        let (loops, open) = join_outline(&shapes);
+        assert_eq!(loops.len(), 1, "50 um seam should close: {loops:?}");
+        assert!(open.is_empty());
+        // 2 mm gap: stays open even after the 100 um pass
+        let shapes = vec![seg((0.0, 0.0), (10.0, 0.0)), seg((10.0, 0.0), (10.0, 10.0)), seg((10.0, 10.0), (0.0, 10.0)), seg((0.0, 8.0), (0.0, 0.0))];
+        let (loops, open) = join_outline(&shapes);
+        assert!(loops.is_empty());
+        assert_eq!(open.len(), 1);
+    }
+
+    #[test]
+    fn intersect_and_difference_single_graph_matches_separate_passes() {
+        let subj = vec![norm(vec![[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]])];
+        let clip = vec![norm(vec![[4.0, 4.0], [12.0, 4.0], [12.0, 12.0], [4.0, 12.0]])];
+        let (inter, diff) = intersect_and_difference_res(&subj, &clip);
+        assert!((area(&inter) - area(&intersect(&subj, &clip))).abs() < 1e-6);
+        assert!((area(&diff) - area(&difference(&subj, &clip))).abs() < 1e-6);
+        assert!((area(&inter) - 36.0).abs() < 1e-6);
+        assert!((area(&diff) - 64.0).abs() < 1e-6);
+    }
 }

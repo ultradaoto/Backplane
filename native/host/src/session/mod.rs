@@ -22,8 +22,40 @@ pub mod event_type;
 pub use event_type::event_type;
 #[cfg(test)] pub use actor::set_target_for_test;
 pub use actor::{target_thread, begin_watch, finish_watch, forget, is_job, record_answer, record_read, record_read_bound, record_reply, record_reply_bound, record_reply_bound_m, replied, replied_late, take_reads};
-/// Registers this lane's handlers: `thread.search` and `thread.find` (search.rs), what was said in every thread or in one, and starts their index (index.rs).
-pub fn start(hub: &Arc<Hub>) { index::start(&hub.store); hub.register_rpc(Arc::new(search::Search)); hub.register_rpc(Arc::new(msgdel::MsgDelete)); }
+/// Registers this lane's handlers: `thread.search`, `thread.find`, `composer.popup` (sub-ms sigil/slash completion), and message delete, and starts their index (index.rs).
+pub fn start(hub: &Arc<Hub>) {
+    index::start(&hub.store);
+    hub.register_rpc(Arc::new(search::Search));
+    hub.register_rpc(Arc::new(msgdel::MsgDelete));
+    hub.register_rpc(Arc::new(ComposerPopup));
+}
+
+/// Sub-millisecond composer sigil/slash popup RPC (`composer.popup {thread, draft, caret, seq}` -> `{thread, draft, caret, seq, skills}`):
+/// bypasses full `view.action("draft")` presentation (`NativeSidebar`, `window_for`, `thread_object_checked`, `delta_reply`) so GPUI sigil popups open in < 1 ms.
+pub struct ComposerPopup;
+impl crate::api::RpcHandler for ComposerPopup {
+    fn methods(&self) -> &'static [&'static str] { &["composer.popup"] }
+    fn call<'a>(&'a self, hub: &'a Arc<Hub>, _who: &'a crate::api::Caller, id: &'a Value, _method: &'a str, p: &'a Value) -> crate::api::Fut<'a, Vec<Value>> {
+        Box::pin(async move {
+            let thread = p["thread"].as_str().unwrap_or("").to_string();
+            let draft = p["draft"].as_str().unwrap_or("").to_string();
+            let raw_caret = p["caret"].as_u64().map(|n| n as usize).unwrap_or(draft.len());
+            let caret = slash::clamp_caret(&draft, raw_caret);
+            let seq = p["seq"].as_u64().unwrap_or(0);
+            let skills = crate::statehost::policies().and_then(|pol| {
+                pol.with_state(|st| {
+                    let claude = st.threads.get(&thread).is_none_or(|t| t.provider == "claude");
+                    if slash::typing_at(&draft, caret) {
+                        composer::slash_rows_at(claude, &draft, caret)
+                    } else {
+                        Value::Array(composer::mention::rows_at(st, &thread, &draft, caret))
+                    }
+                })
+            }).unwrap_or_else(|| Value::Array(vec![]));
+            vec![json!({"t":"reply","id":id,"ok":true,"result":{"thread":thread,"draft":draft,"caret":caret,"seq":seq,"skills":skills}})]
+        })
+    }
+}
 
 pub const REPLY_BYTES: usize = 262144;
 pub const CONTROL_CHARS: usize = 32768 / 6; // core Part.take(text, 32768): left / 6 characters a part
@@ -174,7 +206,7 @@ impl Hub {
             Some("room") => Some(crate::present::swarmform::viewer_thread(&params["roomPage"])).filter(|t| !t.is_empty()), _ => None };
         // infinite context (bots/recall/progress.rs): how far the shown thread's memory is written, for its context chip
         if let (Some(th), Some(o)) = (shown.as_deref(), params.as_object_mut()) { if let Some(m) = crate::bots::recall::progress::shown(&self.cfg.home, th) { o.insert("memory".into(), m); } }
-        let (window, page, bb) = match self.window_for(&p, before, shown.as_deref()).await { Some((w, pg, bb)) => (Some(w), Some(pg), bb), None => (None, None, false) };
+        let (window, page, bb) = match { prof!("view.window_for"); self.window_for(&p, before, shown.as_deref()).await } { Some((w, pg, bb)) => (Some(w), Some(pg), bb), None => (None, None, false) };
         if let (Some(w), Some(o)) = (&window, params.as_object_mut()) { o.insert("window".into(), w.clone()); }
         if let (Some(pg), Some(_)) = (&page, params.as_object_mut()) {
             let th = shown.as_deref().unwrap_or("");
@@ -196,6 +228,11 @@ impl Hub {
         let mut rev = rev;
         if m == "view.open" {
             let th = match p["target"]["kind"].as_str() { Some("thread") => p["target"]["id"].as_str().map(str::to_string), Some("bot") => bot.as_ref().map(|(_, t)| t.clone()), _ => None };
+            if let (Some(th_id), Some(pol)) = (th.as_deref().filter(|t| !t.is_empty()), crate::statehost::policies()) {
+                if let Some(cwd) = pol.with_state(|st| composer::mention::thread_skill_facts(st, th_id).0).filter(|c| !c.is_empty()) {
+                    crate::agents::skills::warm_popup_index(cwd);
+                }
+            }
             if let (Some(th), Some(pol)) = (th.filter(|t| !t.is_empty() && acknowledges(m, self.far().map_or(false, |f| f.has(t)))), crate::statehost::policies()) {
                 let evs = pol.read(&th, now_ms() / 1000).await;
                 if !evs.is_empty() && self.commit_many(&evs).await.is_ok() {
@@ -207,7 +244,7 @@ impl Hub {
         // the picture is built on the blocking pool: the Rust screens are synchronous (tens of ms of sidebar for a big home, and a wait on the policies'
         // lock while a commit holds it), and on a runtime worker they held up every other connection's reads and writes scheduled there
         let presented = { let pr = self.presenter.clone(); let pp = params.clone(); let rt = tokio::runtime::Handle::current();
-            match tokio::task::spawn_blocking(move || rt.block_on(pr.view(&pp))).await { Ok(r) => r, Err(e) => Err(anyhow::anyhow!("presenter task: {e}")) } };
+            match tokio::task::spawn_blocking(prof_carry!(move || { prof!("present.view"); rt.block_on(pr.view(&pp)) })).await { Ok(r) => r, Err(e) => Err(anyhow::anyhow!("presenter task: {e}")) } };
         let mut pol = match presented { Ok(v) => v, Err(e) => { eprintln!("view unavailable: target {} action {:?}{}: {e:#}", params["target"]["kind"].as_str().unwrap_or("?"), params["action"].as_str().unwrap_or(""), field_of(&params)); return vec![unavailable(&id)] } }; // (content-free: kind, action and the presenter's reason)
         // the policy's verdicts on the request: a refused native-sidebar-page action (Hub.thin.act.native) and a target that does not exist
         // (an unknown bot, room or project: STALE_VIEW), answered before anything is stored
@@ -220,7 +257,7 @@ impl Hub {
         if m == "view.open" { c.view_id = view_id.clone(); c.target = target.clone(); }
         c.lastrev = rev;
         // a view.open keeps the bodies held: the next thread's picture is ops from the last one (the sidebar and chrome are the same), not the whole of it again
-        let mut result = self.assemble(&p, &view_id, rev, &pol);
+        let mut result = { prof!("view.assemble"); self.assemble(&p, &view_id, rev, &pol) };
         // the home (docs/PHONE-DATA.md, The home): where the uberbot lives, for the away row under Bub; a field of the picture, so the keyed delta carries it
         if let Some(o) = result.get_mut("shown").and_then(Value::as_object_mut) {
             o.insert("home".into(), crate::net::home::now(&self.arc()).await);
@@ -482,5 +519,41 @@ mod read_tests {
         assert!(acknowledges("view.open", false));
         assert!(!acknowledges("view.open", true));
         for m in ["view.update", "view.page", "view.action", "view.search", "view.message"] { assert!(!acknowledges(m, false), "{m}") }
+    }
+
+    #[test] fn composer_popup_computes_all_sigils_and_slash_sub_30ms() {
+        let mut st = crate::state::State::new();
+        for p in 0..20usize {
+            st.apply_line(&json!({"$":"ProjectCreated","id":format!("p{p}"),"title":format!("Project Alpha {p}"),"root":format!("/tmp/proj-{p}"),"at":100 + p}).to_string());
+        }
+        for i in 0..500usize {
+            st.apply_line(&json!({"$":"ThreadCreated","id":format!("t-{i:04}"),"project":format!("p{}", i % 20),"title":format!("Board layout rev {i}"),"env":"local","branch":"","worktree":"","provider":"claude","model":"","at":1000 + i}).to_string());
+        }
+        st.apply_line(&json!({"$":"BotSet","id":"b1","name":"Helper","thread":"t-bot-1","persona":"helper bot","look":0,"color":"blue","at":500}).to_string());
+        st.apply_line(&json!({"$":"RoomSet","id":"r1","name":"Hardware Lab","kind":"room","members":"b1","at":501}).to_string());
+        st.rebuild_pebble_index();
+        for (draft, want_non_empty) in [
+            ("%", true),
+            ("@", true),
+            (">", true),
+            ("#", true),
+            ("/", true),
+            ("$", false),
+            ("&", false),
+            ("~", false),
+        ] {
+            let t0 = std::time::Instant::now();
+            let caret = slash::clamp_caret(draft, draft.len());
+            let rows = if slash::typing_at(draft, caret) {
+                composer::slash_rows_at(true, draft, caret)
+            } else {
+                Value::Array(composer::mention::rows_at(&st, "t-0001", draft, caret))
+            };
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            assert!(ms < 30.0, "sigil '{draft}' took {ms:.2} ms (limit 30 ms)");
+            if want_non_empty {
+                assert!(!rows.as_array().unwrap().is_empty(), "sigil '{draft}' must return rows");
+            }
+        }
     }
 }
