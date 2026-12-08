@@ -20,15 +20,25 @@ pub fn record(out: &str, entry: &str, when: &str) -> String {
     json!({"e":entry,"c":at(0),"p":at(1),"g":at(2),"t":at(3),"f":files(&rest),"w":when}).to_string()
 }
 
+/// Where a thread's design history steps are captured: the main checkout when a worktree thread edits canonical design files in main
+/// (agents/design.rs: worktrees omit `boards/` on disk), else the thread's own folder.
+pub fn design_dir(cwd: &str) -> String { crate::files::kicad::canonical::design_root(cwd) }
+
 /// StepJob.run: one capture, logged as an Act when something changed.
 pub async fn step(hub: std::sync::Arc<crate::hub::Hub>, thread: String, cwd: String, entry: String, home: String, when: &str) {
     if cwd.is_empty() || crate::copy::on() { return } // a copy runs no git that writes (Copy.git.reads): no hidden refs, no .backplane/history.git in a real folder
+    let design_cwd = design_dir(&cwd);
     let reg = format!("{home}/history.trusted");
     if let Some(old) = crate::import014::source(std::path::Path::new(&home)) { adopt(&reg, &old.join("history.trusted")) }
-    let out = fgit::step_capture(&cwd, &thread, &reg).await;
+    let out = fgit::step_capture(&design_cwd, &thread, &reg).await;
     let rec = record(&out, &entry, when); if rec.is_empty() { return }
     let commit = out.split('\n').next().unwrap_or("").trim().to_string();
-    let _ = hub.commit(&json!({"$":"ActivityLogged","thread":thread,"act":format!("step:{commit}"),"tone":"step","kind":"kicad","summary":rec,"at":super::now_s()})).await;
+    let at = super::now_s();
+    let _ = hub.commit(&json!({"$":"ActivityLogged","thread":thread,"act":format!("step:{commit}"),"tone":"step","kind":"kicad","summary":rec,"at":at})).await;
+    if let Some(ag) = super::handle() {
+        let files = serde_json::from_str::<Value>(&rec).ok().and_then(|v| v.get("f").cloned()).unwrap_or_else(|| json!([]));
+        ag.finetune.on_env_delta(&thread, "design.commit", json!({"commit": commit, "files": files}), at);
+    }
 }
 /// The history folders 0.14 made are trusted here too: its registry's lines this one lacks are added (without them the next step in a
 /// project 0.14 worked on moved its history.git aside and the bar lost every step before).
@@ -72,5 +82,10 @@ mod tests {
         assert_eq!(v, json!({"e":"tool1","c":"c1","p":"p0","g":"/r/.git","t":"/r","f":["M\ta.kicad_pcb","A\tb.kicad_sch"],"w":"start"}));
         assert_eq!(record("", "x", "start"), ""); assert_eq!(record("  \nx", "x", "start"), "");
         assert_eq!(serde_json::from_str::<Value>(&record("c1\n\n/g\n/t\n", "", "start")).unwrap()["f"], json!([]));
+    }
+    #[test] fn design_dir_keeps_plain_checkout_and_resolves_worktree_to_main() {
+        let plain = crate::plat::tmp::dir("hist-plain");
+        let p = plain.to_string_lossy().into_owned();
+        assert_eq!(design_dir(&p), p);
     }
 }

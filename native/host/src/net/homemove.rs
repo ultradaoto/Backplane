@@ -20,7 +20,142 @@ use std::{collections::{HashMap, HashSet}, path::{Path, PathBuf}, sync::{Arc, Mu
 
 fn now_s() -> u64 { now_ms() / 1000 }
 /// The uberbot of this hub, as the bots lane folds it (UberSet is not a SettingSet: `Hub::setting` does not have it); "" for none.
-pub async fn uber(hub: &Arc<Hub>) -> String { match crate::bots::api::of(hub) { Some(b) => b.world().await.uber_bot(), None => String::new() } }
+pub async fn uber(hub: &Arc<Hub>) -> String { match crate::bots::api::of(hub) { Some(b) => b.world_read().await.uber_bot(), None => String::new() } }
+/// Whether this hub has an uberbot and whether it is an untouched/empty default vs an active one with user history or config.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UberStatus {
+    /// Active uberbot id on this hub ("" when none).
+    pub uber: String,
+    /// True when there is no uberbot, or only an untouched/empty default uberbot
+    /// (zero user/assistant messages, empty persona, no other bots/rooms/hooks/memories/routines/spaces).
+    pub empty: bool,
+    /// Human-readable summary of what makes the uberbot non-empty ("" when empty).
+    pub used: String,
+}
+/// Pure classifier for an uberbot's usage counts on a hub.
+#[allow(clippy::too_many_arguments)]
+pub fn classify_uber(uber: String, messages: usize, other_bots: usize, rooms: usize, hooks: usize, mems: usize, routines: usize, has_space: bool, has_persona: bool) -> UberStatus {
+    if uber.is_empty() {
+        return UberStatus { uber, empty: true, used: String::new() };
+    }
+    let mut parts = Vec::new();
+    if messages > 0 { parts.push(if messages == 1 { "1 message".into() } else { format!("{messages} messages") }); }
+    if other_bots > 0 { parts.push(if other_bots == 1 { "1 other bot".into() } else { format!("{other_bots} other bots") }); }
+    if rooms > 0 { parts.push(if rooms == 1 { "1 room".into() } else { format!("{rooms} rooms") }); }
+    if routines > 0 { parts.push(if routines == 1 { "1 routine".into() } else { format!("{routines} routines") }); }
+    if mems > 0 { parts.push(if mems == 1 { "1 memory".into() } else { format!("{mems} memories") }); }
+    if hooks > 0 { parts.push(if hooks == 1 { "1 webhook".into() } else { format!("{hooks} webhooks") }); }
+    if has_space { parts.push("a custom space".into()); }
+    if has_persona { parts.push("a custom persona".into()); }
+    let empty = parts.is_empty();
+    UberStatus { uber, empty, used: parts.join(", ") }
+}
+/// Inspects this hub's local uberbot, excluding any entities in `exclude_*` (used during `home.finish` after `home.import` has already landed incoming lines).
+async fn uber_status_excluding(hub: &Arc<Hub>, exclude_bots: &HashSet<String>, exclude_rooms: &HashSet<String>, exclude_hooks: &HashSet<String>) -> UberStatus {
+    let Some(bots) = crate::bots::api::of(hub) else {
+        return UberStatus { uber: String::new(), empty: true, used: String::new() };
+    };
+    let (uber, uber_thread, other_bots, rooms, hooks, mems, routines, has_space, has_persona) = {
+        let w = bots.world().await;
+        let uber = w.uber_bot();
+        if uber.is_empty() {
+            return UberStatus { uber, empty: true, used: String::new() };
+        }
+        let uber_thread = w.bot(&uber).map(|b| b.thread.clone()).unwrap_or_default();
+        let has_persona = w.bot(&uber).is_some_and(|b| !b.persona.trim().is_empty());
+        let other_bots = w.bots.values().filter(|b| !b.deleted && b.id != uber && !b.id.contains('~') && !exclude_bots.contains(&b.id)).count();
+        let rooms = w.rooms.values().filter(|r| !r.deleted && !r.id.contains('~') && !exclude_rooms.contains(&r.id)).count();
+        let hooks = w.hooks.values().filter(|h| !h.revoked && !h.id.contains('~') && !exclude_hooks.contains(&h.id)).count();
+        let mems = w.mems.values().filter(|m| !m.bot.contains('~') && !exclude_bots.contains(&m.bot)).count();
+        let routines = w.routines.values().filter(|r| !r.deleted && !r.bot.contains('~') && !exclude_bots.contains(&r.bot)).count();
+        let has_space = w.spaces.iter().any(|(b, s)| !b.contains('~') && !exclude_bots.contains(b) && !s.trim().is_empty())
+            || w.pages.iter().any(|(b, (h, _))| !b.contains('~') && !exclude_bots.contains(b) && !h.trim().is_empty());
+        (uber, uber_thread, other_bots, rooms, hooks, mems, routines, has_space, has_persona)
+    };
+    let mut messages = 0usize;
+    if !uber_thread.is_empty() {
+        let (picks, has_last_user) = {
+            let m = hub.model().await;
+            match m.threads.get(&uber_thread).filter(|th| !th.deleted) {
+                Some(th) => (Some(m.page_picks(&uber_thread, 0, 64)), !th.last_user_msg.is_empty()),
+                None => (None, false),
+            }
+        };
+        if let Some(picks) = picks {
+            if let Ok(pg) = crate::model::Model::hydrate_page(&hub.store, picks) {
+                messages = pg.rows.iter().filter(|r| r.kind == "msg" && matches!(r.role.as_str(), "user" | "assistant")).count();
+            }
+            if messages == 0 && has_last_user {
+                messages = 1;
+            }
+        }
+    }
+    classify_uber(uber, messages, other_bots, rooms, hooks, mems, routines, has_space, has_persona)
+}
+/// Inspects this hub's local uberbot for `home.state`.
+pub async fn uber_status(hub: &Arc<Hub>) -> UberStatus {
+    let empty_set = HashSet::new();
+    uber_status_excluding(hub, &empty_set, &empty_set, &empty_set).await
+}
+/// Checks `home.state` from `name` before copying: returns `None` when the move may proceed
+/// (no uberbot on `name`, an untouched/empty default uberbot that `home.finish` will replace, or `replace == true`),
+/// and `Some(error)` when `name` has an active/used uberbot to protect.
+pub fn target_uber_error(name: &str, st: &Value, replace: bool) -> Option<String> {
+    if gs(st, "uber").is_empty() || replace {
+        return None;
+    }
+    if st["uber_empty"] == true {
+        return None;
+    }
+    let used = gs(st, "uber_used");
+    if !used.is_empty() {
+        Some(format!("{name} already has an active Uberbot ({used}). Remove it on {name} first, or replace it."))
+    } else if st.get("uber_empty").is_some() {
+        Some(format!("{name} already has an active Uberbot. Remove it on {name} first, or replace it."))
+    } else {
+        Some(format!("{name} has an uberbot of its own (update {name} if it is an unused default, or remove it there first)"))
+    }
+}
+/// On the receiver during `home.finish`: if this hub already has a different uberbot, verify it is untouched/empty (or `replace == true`)
+/// and return the cleanup events that retire it (and its empty thread) atomically before `revive` commits.
+async fn existing_uber_cleanup(hub: &Arc<Hub>, revive: &[Value], replace: bool, now: u64) -> Result<Vec<Value>, String> {
+    let incoming_uber = revive.iter().find(|e| e["$"] == "UberSet").map_or("", |e| gs(e, "bot"));
+    let incoming_bots: HashSet<String> = revive.iter().filter(|e| e["$"] == "BotSet").map(|e| gs(e, "id").to_string()).filter(|s| !s.is_empty()).collect();
+    let incoming_threads: HashSet<String> = revive.iter().filter(|e| e["$"] == "BotSet").map(|e| gs(e, "thread").to_string()).filter(|s| !s.is_empty()).collect();
+    let incoming_rooms: HashSet<String> = revive.iter().filter(|e| e["$"] == "RoomSet").map(|e| gs(e, "id").to_string()).filter(|s| !s.is_empty()).collect();
+    let incoming_hooks: HashSet<String> = revive.iter().filter(|e| e["$"] == "HookSet").map(|e| gs(e, "id").to_string()).filter(|s| !s.is_empty()).collect();
+    let status = uber_status_excluding(hub, &incoming_bots, &incoming_rooms, &incoming_hooks).await;
+    if status.uber.is_empty() || status.uber == incoming_uber {
+        return Ok(vec![]);
+    }
+    if !status.empty && !replace {
+        return Err(if status.used.is_empty() {
+            "this machine already has an active Uberbot".into()
+        } else {
+            format!("this machine already has an active Uberbot ({})", status.used)
+        });
+    }
+    let Some(bots) = crate::bots::api::of(hub) else { return Ok(vec![]) };
+    let w = bots.world().await;
+    let mut cleanup = Vec::new();
+    for b in w.bots.values().filter(|b| !b.deleted && !b.id.contains('~') && !incoming_bots.contains(&b.id)) {
+        if b.id == status.uber || replace {
+            cleanup.push(json!({"$":"BotDeleted","id":b.id,"at":now}));
+            if !b.thread.is_empty() && !incoming_threads.contains(&b.thread) {
+                cleanup.push(json!({"$":"ThreadDeleted","id":b.thread,"at":now}));
+            }
+        }
+    }
+    if replace {
+        for r in w.rooms.values().filter(|r| !r.deleted && !r.id.contains('~') && !incoming_rooms.contains(&r.id)) {
+            cleanup.push(json!({"$":"RoomDeleted","id":r.id,"at":now}));
+        }
+        for h in w.hooks.values().filter(|h| !h.revoked && !h.id.contains('~') && !incoming_hooks.contains(&h.id)) {
+            cleanup.push(json!({"$":"HookSet","id":h.id,"bot":"","name":"","revoked":true,"at":now}));
+        }
+    }
+    Ok(cleanup)
+}
 fn gs<'a>(v: &'a Value, k: &str) -> &'a str { v.get(k).and_then(Value::as_str).unwrap_or("") }
 /// A far request's JSON body is at most 256 KiB (net/rpc.rs `body_max`): what one carries.
 const CHUNK: usize = 150 << 10;
@@ -299,9 +434,9 @@ pub async fn serve(hub: &Arc<Hub>, link: &str, m: &str, p: &Value) -> Value {
         "home.thread_adopt" => return super::threadmove::serve_adopt(hub, link, p).await,
         "home.thread_pull" => return super::threadmove::serve_pull(hub, link, p).await,
         "home.state" => {
-            let uber = uber(hub).await;
+            let status = uber_status(hub).await;
             let mid = crate::bots::api::of(hub).map(|bots| bots.my_mid()).unwrap_or_default();
-            ok(json!({"mid":mid,"uber": uber, "version": hub.cfg.version, "commit": hub.cfg.commit, "features": super::peerver::PEER_FEATURES, "lines": hub.store.len(), "here": hub.setting("home.here").await.unwrap_or_default(), "at": hub.setting("home.at").await.unwrap_or_default(), "move": STATE.lock().unwrap().clone().unwrap_or(Value::Null)}))
+            ok(json!({"mid":mid,"uber": status.uber, "uber_empty": status.empty, "uber_used": status.used, "version": hub.cfg.version, "commit": hub.cfg.commit, "features": super::peerver::PEER_FEATURES, "lines": hub.store.len(), "here": hub.setting("home.here").await.unwrap_or_default(), "at": hub.setting("home.at").await.unwrap_or_default(), "move": STATE.lock().unwrap().clone().unwrap_or(Value::Null)}))
         }
         "home.adopt" => {
             let ds = p["devices"].as_array().cloned().unwrap_or_default();
@@ -411,6 +546,16 @@ pub async fn serve(hub: &Arc<Hub>, link: &str, m: &str, p: &Value) -> Value {
             *SEEN.lock().unwrap() = None;
             let mut ev: Vec<Value> = p["revive"].as_array().cloned().unwrap_or_default().into_iter().filter(|e| matches!(gs(e, "$"), "BotSet" | "RoomSet" | "HookSet" | "UberSet")).collect();
             let now = now_s();
+            let replace = p["replace"] == true;
+            let cleanup = match existing_uber_cleanup(hub, &ev, replace, now).await {
+                Ok(c) => c,
+                Err(e) => return no(&e),
+            };
+            if !cleanup.is_empty() {
+                let mut combined = cleanup;
+                combined.append(&mut ev);
+                ev = combined;
+            }
             ev.push(json!({"$":"SettingSet","key":"home.here","value":json!({"from":link,"at":now}).to_string(),"at":now}));
             ev.push(json!({"$":"SettingSet","key":"home.at","value":"","at":now}));
             // APNs: the sender's key, written into apns/ above, named here
@@ -481,7 +626,7 @@ pub async fn serve(hub: &Arc<Hub>, link: &str, m: &str, p: &Value) -> Value {
         "home.deliver" => {
             let (th, msg) = (gs(p, "thread"), gs(p, "msg"));
             if hub.model().await.threads.get(th).map_or(true, |t| t.deleted) { return no("that thread is not here") }
-            let seen = { let m = hub.model().await; m.page(&hub.store, th, 0, 64).map(|pg| pg.rows.iter().any(|r| r.id == msg)).unwrap_or(false) };
+            let seen = hub.page(th, 0, 64).await.map(|pg| pg.rows.iter().any(|r| r.id == msg)).unwrap_or(false);
             if seen { return ok(json!({"seen": true})) }
             match hub.rpc_for("thread.deliver") { Some(h) => { let r = h.call(hub, &Caller { gen: "home".into(), client: 0 }, &json!(0), "thread.deliver", p).await.into_iter().next().unwrap_or(Value::Null); if r["ok"] == true { ok(json!({})) } else { no(gs(&r, "error")) } } None => no("agents are not running") }
         }
@@ -612,7 +757,7 @@ pub async fn recover(hub: &Arc<Hub>) {
 /// Whether `thread` here has the message `msg` already (a delivery made once, whatever restarts came between).
 async fn has_msg(hub: &Arc<Hub>, thread: &str, msg: &str) -> bool {
     if msg.is_empty() { return false }
-    let m = hub.model().await; m.page(&hub.store, thread, 0, 64).map(|pg| pg.rows.iter().any(|r| r.id == msg)).unwrap_or(false)
+    hub.page(thread, 0, 64).await.map(|pg| pg.rows.iter().any(|r| r.id == msg)).unwrap_or(false)
 }
 async fn deliver_held(hub: &Arc<Hub>, mut m: Moving, moved: bool) {
     let mut failed: Vec<Value> = vec![];
@@ -908,7 +1053,17 @@ pub async fn dismiss(hub: &Arc<Hub>) -> Value {
 /// The check's warnings for the move running now (or the last one), shown with its state: what the bots there wait for (`warnings`).
 static WARN: Mutex<Vec<String>> = Mutex::new(Vec::new());
 async fn tell(hub: &Arc<Hub>, state: &str, step: &str, note: &str) {
-    let v = json!({"state": state, "step": step, "note": note, "warnings": WARN.lock().unwrap().clone(), "at": now_s()});
+    tell_detail(hub, state, step, note, None).await;
+}
+async fn tell_detail(hub: &Arc<Hub>, state: &str, step: &str, note: &str, detail: Option<(&str, &str, bool)>) {
+    let mut v = json!({"state": state, "step": step, "note": note, "warnings": WARN.lock().unwrap().clone(), "at": now_s()});
+    if let Some((link, target, replace_needed)) = detail {
+        v["link"] = json!(link);
+        v["to"] = json!(target);
+        if replace_needed {
+            v["replace_needed"] = json!(true);
+        }
+    }
     *STATE.lock().unwrap() = Some(v.clone());
     hub.set_info("home.move", &v.to_string()).await;
     eprintln!("backplane: home move: {state} {step} {note}");
@@ -1001,14 +1156,23 @@ async fn send_lines(hub: &Arc<Hub>, link: &str, lines: &[String]) -> Result<usiz
 }
 
 /// The whole move of the home from this hub to `link`. Err with what went wrong; a failure after the sender retired is undone.
-pub async fn move_to(hub: &Arc<Hub>, link: &str) -> Result<Value, String> {
+pub async fn move_to(hub: &Arc<Hub>, link: &str) -> Result<Value, String> { move_to_with(hub, link, false).await }
+/// Like `move_to`, with an explicit `replace` flag to replace even an active/used Uberbot on `link`.
+pub async fn move_to_with(hub: &Arc<Hub>, link: &str, replace: bool) -> Result<Value, String> {
     let Some((_, name, url)) = hub.far_machines().into_iter().find(|(id, _, _)| id == link) else { return Err("no such machine is linked".into()) };
-    tell(hub, "moving", "checking", &name).await;
-    let st = match ask(hub, link, &name, "home moves", "home.state", &json!({})).await { Ok(v) => v, Err(e) => { tell(hub, "failed", "checking", &e).await; return Err(e) } };
+    tell_detail(hub, "moving", "checking", &name, Some((link, &name, false))).await;
+    let st = match ask(hub, link, &name, "home moves", "home.state", &json!({})).await { Ok(v) => v, Err(e) => { tell_detail(hub, "failed", "checking", &e, Some((link, &name, false))).await; return Err(e) } };
     let bots = crate::bots::api::of(hub).ok_or("bots are not running")?;
     let (uber_here, uid) = { let w = bots.world().await; (w.uber_bot(), w.uid()) };
-    if uber_here.is_empty() { tell(hub, "failed", "checking", "Uberbot does not run on this computer").await; return Err("Uberbot does not run on this computer".into()) }
-    if !gs(&st, "uber").is_empty() { tell(hub, "failed", "checking", &format!("{name} has an uberbot of its own")).await; return Err(format!("{name} has an uberbot of its own")) }
+    if uber_here.is_empty() { tell_detail(hub, "failed", "checking", "Uberbot does not run on this computer", Some((link, &name, false))).await; return Err("Uberbot does not run on this computer".into()) }
+    if let Some(why) = target_uber_error(&name, &st, replace) {
+        let replace_needed = !replace && st.get("uber_empty").is_some();
+        tell_detail(hub, "failed", "checking", &why, Some((link, &name, replace_needed))).await;
+        return Err(why);
+    }
+    if !gs(&st, "uber").is_empty() {
+        eprintln!("backplane: home move: replacing {} uberbot {} on {name}", if replace { "existing" } else { "untouched default" }, gs(&st, "uber"));
+    }
     // a rehearsal (test/e2e/homemove/everywhere.py) holds the copy open a moment, so a message can be sent mid-move
     if let Some(ms) = std::env::var("BACKPLANE_MOVE_PAUSE_MS").ok().and_then(|v| v.parse::<u64>().ok()) { tokio::time::sleep(std::time::Duration::from_millis(ms.min(30_000))).await; }
     let home = hub.cfg.home.clone();
@@ -1093,7 +1257,7 @@ pub async fn move_to(hub: &Arc<Hub>, link: &str) -> Result<Value, String> {
         if let Some((file, path)) = apns.as_ref().map(|a| (gs(a, "file").to_string(), PathBuf::from(gs(a, "path")))) { if path.is_file() { send_file(hub, link, "apns", &file, &path).await?; } }
         send_lines(hub, link, &extra).await?;
         send_lines(hub, link, &uber_lines(&later, &uid)).await?;
-        far_move(hub, link, "home.finish", &json!({"revive": c.revive, "leaseTerm":lease_term, "hooks": c.hooks, "apns": apns.clone().unwrap_or(Value::Null)})).await?;
+        far_move(hub, link, "home.finish", &json!({"revive": c.revive, "leaseTerm":lease_term, "hooks": c.hooks, "apns": apns.clone().unwrap_or(Value::Null), "replace": replace})).await?;
         Ok(())
     }.await;
     let at = json!({"link": link, "mid": gs(&st, "mid"), "name": name, "url": url, "at": now_s()}).to_string();
@@ -1175,7 +1339,9 @@ pub async fn publish_offer(hub: &Arc<Hub>) { let at = hub.setting("home.at").awa
 
 /// A move from this hub to `l`, checked first (a move that would leave Bub where it cannot answer is refused before anything is copied, and says why),
 /// then run in the background with the person's messages to the moving threads held.
-pub async fn begin(hub: &Arc<Hub>, l: &str) -> Result<(), String> {
+pub async fn begin(hub: &Arc<Hub>, l: &str) -> Result<(), String> { begin_with(hub, l, false).await }
+/// Like `begin`, with an explicit `replace` flag to replace an active/used Uberbot on `l`.
+pub async fn begin_with(hub: &Arc<Hub>, l: &str, replace: bool) -> Result<(), String> {
     if hub.setting("home.switching").await.is_some_and(|link| !link.is_empty()) {
         return Err("a previous home move is awaiting confirmation".into());
     }
@@ -1197,7 +1363,7 @@ pub async fn begin(hub: &Arc<Hub>, l: &str) -> Result<(), String> {
     { let m = Moving { link: l.clone(), threads, held: vec![], path: Some(held_path(&hub.cfg.home)) }; m.save(); *MOVING.lock().unwrap() = Some(m); }
     set_moving(hub, json!({"to": name, "state": "moving", "at": now_s()})).await;
     let h = hub.clone(); tokio::spawn(async move {
-        let r = move_to(&h, &l).await;
+        let r = move_to_with(&h, &l, replace).await;
         match &r {
             Ok(_) => set_moving(&h, Value::Null).await,
             Err(e) => {
@@ -1214,7 +1380,9 @@ pub async fn begin(hub: &Arc<Hub>, l: &str) -> Result<(), String> {
     Ok(())
 }
 /// One press: `to` a linked machine (its link id or name) moves the home there; "back" asks the machine that holds it to move it here.
-pub async fn start(hub: &Arc<Hub>, to: &str) -> Result<Value, String> {
+pub async fn start(hub: &Arc<Hub>, to: &str) -> Result<Value, String> { start_with(hub, to, false).await }
+/// Like `start`, with an explicit `replace` flag to replace an active/used Uberbot on the target machine.
+pub async fn start_with(hub: &Arc<Hub>, to: &str, replace: bool) -> Result<Value, String> {
     if hub.setting("home.switching").await.is_some_and(|link| !link.is_empty()) {
         return Err("a previous home move is awaiting confirmation".into());
     }
@@ -1247,7 +1415,7 @@ pub async fn start(hub: &Arc<Hub>, to: &str) -> Result<Value, String> {
     // the machine asked for already holds it: nothing to do, and no failed move is recorded "to" where it already lives
     let at: Value = serde_json::from_str(&hub.setting("home.at").await.unwrap_or_default()).unwrap_or(Value::Null);
     if gs(&at, "link") == l { return Ok(already_here()) }
-    begin(hub, &l).await?;
+    begin_with(hub, &l, replace).await?;
     Ok(json!({"started": true}))
 }
 /// `home.move`'s answer when the home is already where it was asked to go.
@@ -1276,7 +1444,15 @@ pub fn rows(uber: bool, at: &str, mv: &str, offer: &Value) -> Vec<Value> {
     // (a move that is done says nothing more: the row above says where the uberbot runs now)
     if !matches!(gs(&mv, "state"), "" | "idle" | "done") {
         let note = match gs(&mv, "state") { "moving" if gs(&mv, "step") == "back" => "Moving back to this computer now.".to_string(), "moving" => format!("Moving now: {} {}", gs(&mv, "step"), gs(&mv, "note")), _ => format!("The move did not finish: {}", gs(&mv, "note")) };
-        let mut x = row("Uberbot move", note.trim(), vec![]); if gs(&mv, "state") == "failed" { x["tone"] = json!("bad") } r.push(x);
+        let mut buttons = vec![];
+        if gs(&mv, "state") == "failed" && mv["replace_needed"] == true && uber && gs(&at, "name").is_empty() {
+            let link = gs(&mv, "link");
+            if let Some(t) = targets.iter().find(|l| gs(l, "id") == link) {
+                let target_name = if gs(t, "name").is_empty() { gs(&mv, "to") } else { gs(t, "name") };
+                buttons.push(json!({"label": format!("Replace and move to {target_name}"), "action": "machine-home-replace", "value": link, "on": false}));
+            }
+        }
+        let mut x = row("Uberbot move", note.trim(), buttons); if gs(&mv, "state") == "failed" { x["tone"] = json!("bad") } r.push(x);
         if let Some(w) = warn_note(&mv) { let mut x = row("Not signed in there yet", &w, vec![]); x["tone"] = json!("warn"); r.push(x); }
     }
     r
@@ -1290,7 +1466,7 @@ impl RpcHandler for HomeRpc {
             let fail = |e: &str| vec![json!({"t":"reply","id":id,"ok":false,"error":e})];
             match m {
                 "home.status" => reply(STATE.lock().unwrap().clone().unwrap_or(json!({"state":"idle"}))),
-                "home.move" => match start(hub, gs(p, "to")).await { Ok(v) => reply(v), Err(e) => fail(&e) },
+                "home.move" => match start_with(hub, gs(p, "to"), p["replace"] == true).await { Ok(v) => reply(v), Err(e) => fail(&e) },
                 "home.move.dismiss" => reply(dismiss(hub).await),
                 // the dry check alone (Settings, Machines and scripts/home-move-check.sh): what a move there would find, nothing moved
                 "home.check" => { let to = gs(p, "to"); match hub.far_machines().into_iter().find(|(lid, n, _)| lid == to || n.eq_ignore_ascii_case(to)).map(|(lid, _, _)| lid) { Some(l) => match check(hub, &l).await { Ok(v) => reply(v), Err(e) => fail(&e) }, None => fail("no machine of yours by that name is linked") } }
@@ -2050,5 +2226,174 @@ mod tests {
             p50(&get_cold_us), p95(&get_cold_us), p99(&get_cold_us),
             p50(&page_cold_us), p95(&page_cold_us), p99(&page_cold_us),
             p50(&page_warm_us), p95(&page_warm_us), p99(&page_warm_us));
+    }
+
+    struct DummyInbox;
+    impl crate::bots::Inbox for DummyInbox {
+        fn deliver<'a>(&'a self, _t: &'a str, _m: &'a str, _tx: &'a str, _o: Option<(String, String, String)>) -> Fut<'a, Result<(), String>> { Box::pin(async { Ok(()) }) }
+        fn stop<'a>(&'a self, _t: &'a str) -> Fut<'a, ()> { Box::pin(async {}) }
+        fn ride<'a>(&'a self, _t: &'a str, _id: &'a str, _tx: &'a str) -> Fut<'a, Result<(), String>> { Box::pin(async { Ok(()) }) }
+        fn note<'a>(&'a self, _t: &'a str, _id: &'a str, _tx: &'a str) -> Fut<'a, Result<(), String>> { Box::pin(async { Ok(()) }) }
+    }
+
+    #[test]
+    fn target_uber_error_adopts_empty_default_and_protects_used_uberbot() {
+        // No uberbot on target: allowed.
+        assert_eq!(target_uber_error("bot-home", &json!({"uber": "", "uber_empty": true, "uber_used": ""}), false), None);
+
+        // Untouched/empty default uberbot on target: seamlessly adopted.
+        assert_eq!(target_uber_error("bot-home", &json!({"uber": "b1", "uber_empty": true, "uber_used": ""}), false), None);
+
+        // Active/used uberbot on target: protected by default with a clear summary.
+        let used_st = json!({"uber": "b1", "uber_empty": false, "uber_used": "3 messages, 1 routine"});
+        let err = target_uber_error("bot-home", &used_st, false).expect("used uberbot must be protected");
+        assert!(err.contains("bot-home already has an active Uberbot (3 messages, 1 routine)"), "{err}");
+        assert!(err.contains("replace"), "{err}");
+
+        // Explicit replace=true overrides the guard.
+        assert_eq!(target_uber_error("bot-home", &used_st, true), None);
+
+        // Older target without `uber_empty` field: protected by default with update guidance.
+        let old_st = json!({"uber": "b1"});
+        let old_err = target_uber_error("bot-home", &old_st, false).expect("legacy uberbot must be protected");
+        assert!(old_err.contains("update bot-home"), "{old_err}");
+        assert_eq!(target_uber_error("bot-home", &old_st, true), None);
+
+        // Pure classifier checks.
+        assert!(classify_uber(String::new(), 5, 2, 1, 1, 1, 1, true, true).empty);
+        assert!(classify_uber("b1".into(), 0, 0, 0, 0, 0, 0, false, false).empty);
+        let u = classify_uber("b1".into(), 1, 1, 2, 1, 3, 1, true, true);
+        assert!(!u.empty);
+        assert_eq!(u.used, "1 message, 1 other bot, 2 rooms, 1 routine, 3 memories, 1 webhook, a custom space, a custom persona");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn home_finish_replaces_untouched_default_uberbot_cleanly() {
+        let home = crate::plat::tmp::dir("hm-empty-uber");
+        let hub = Hub::start(
+            crate::hub::Cfg { home: home.to_path_buf(), version: "0.1.0-dev".into(), commit: "c".into(), listen: "x".into(), os: "linux".into(), arch: "x64".into() },
+            Arc::new(crate::presenter::Canned { reply: json!({}) }),
+        ).await.unwrap();
+        let bots = crate::bots::Bots::start_with(hub.clone(), Arc::new(DummyInbox)).await;
+
+        // Seed target with an untouched default Bub uberbot + a system restart wake and failed activity (zero human/assistant messages).
+        hub.commit_many(&[
+            json!({"$":"ThreadCreated","id":"t-old","project":"","title":"Bub","env":"local","branch":"","worktree":"","provider":"claude","model":"","at":1}),
+            json!({"$":"BotSet","id":"b-old","name":"Bub","thread":"t-old","look":8,"persona":"","at":1}),
+            json!({"$":"UberSet","bot":"b-old","uid":"u-old","at":1}),
+            json!({"$":"MessagePosted","thread":"t-old","msg":"sys1","role":"system","text":"You were restarted.","at":2}),
+            json!({"$":"ActivityLogged","thread":"t-old","act":"a1","tone":"error","kind":"error","summary":"No AI provider connected","at":3}),
+        ]).await.unwrap();
+
+        let st = serve(&hub, "L1", "home.state", &json!({})).await;
+        assert_eq!(st["ok"], true, "{st}");
+        assert_eq!(st["uber"], "b-old");
+        assert_eq!(st["uber_empty"], true, "system wake / error activity alone must still count as untouched: {st}");
+        assert_eq!(st["uber_used"], "");
+        assert_eq!(target_uber_error("bot-home", &st, false), None);
+
+        // Simulate home.import of the incoming home (which has its own Bub, a second bot, a memory, and user messages).
+        let incoming_lines = vec![
+            l(json!({"$":"ThreadCreated","id":"t-src","project":"","title":"Bub","env":"local","branch":"","worktree":"","provider":"claude","model":"","at":10})),
+            l(json!({"$":"BotSet","id":"b-src","name":"Bub","thread":"t-src","look":8,"persona":"helpful","at":10})),
+            l(json!({"$":"MessagePosted","thread":"t-src","msg":"m-src","role":"user","text":"hello from desktop","at":11})),
+            l(json!({"$":"BotSet","id":"b-helper","name":"Scout","thread":"t-helper","look":7,"persona":"","at":12})),
+            l(json!({"$":"MemorySaved","bot":"b-src","key":"pref","kind":"user","text":"likes tea","tags":"","at":13})),
+        ];
+        let imp = serve(&hub, "L1", "home.import", &json!({"lines": incoming_lines})).await;
+        assert_eq!(imp["ok"], true, "{imp}");
+
+        // home.finish with replace=false must succeed, retire b-old + t-old, and activate b-src without duplicate Bub bots.
+        let revive = vec![
+            json!({"$":"BotSet","id":"b-src","name":"Bub","thread":"t-src","look":8,"persona":"helpful","at":20}),
+            json!({"$":"BotSet","id":"b-helper","name":"Scout","thread":"t-helper","look":7,"persona":"","at":20}),
+            json!({"$":"UberSet","bot":"b-src","uid":"u-src","at":20}),
+        ];
+        let fin = serve(&hub, "L1", "home.finish", &json!({"revive": revive, "leaseTerm": 2, "hooks": [], "replace": false})).await;
+        assert_eq!(fin["ok"], true, "home.finish must seamlessly replace untouched default uberbot: {fin}");
+
+        let w = bots.world().await;
+        assert_eq!(w.uber_bot(), "b-src");
+        assert!(!w.live("b-old"), "old untouched default uberbot must be deleted");
+        assert!(w.live("b-src") && w.live("b-helper"));
+        drop(w);
+        assert!(hub.model().await.threads.get("t-old").is_some_and(|t| t.deleted), "old empty uberbot thread must be deleted");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn home_state_and_finish_protect_used_uberbot_unless_replace_is_true() {
+        let home = crate::plat::tmp::dir("hm-used-uber");
+        let hub = Hub::start(
+            crate::hub::Cfg { home: home.to_path_buf(), version: "0.1.0-dev".into(), commit: "c".into(), listen: "x".into(), os: "linux".into(), arch: "x64".into() },
+            Arc::new(crate::presenter::Canned { reply: json!({}) }),
+        ).await.unwrap();
+        let bots = crate::bots::Bots::start_with(hub.clone(), Arc::new(DummyInbox)).await;
+
+        // Seed target with a real, used uberbot (a human message + a second custom bot).
+        hub.commit_many(&[
+            json!({"$":"ThreadCreated","id":"t-used","project":"","title":"Bub","env":"local","branch":"","worktree":"","provider":"claude","model":"","at":1}),
+            json!({"$":"BotSet","id":"b-used","name":"Bub","thread":"t-used","look":8,"persona":"","at":1}),
+            json!({"$":"UberSet","bot":"b-used","uid":"u-used","at":1}),
+            json!({"$":"MessagePosted","thread":"t-used","msg":"u1","role":"user","text":"keep my history","at":2}),
+            json!({"$":"BotSet","id":"b-extra","name":"Ada","thread":"t-ada","look":31,"persona":"","at":3}),
+        ]).await.unwrap();
+
+        let st = serve(&hub, "L1", "home.state", &json!({})).await;
+        assert_eq!(st["ok"], true, "{st}");
+        assert_eq!(st["uber"], "b-used");
+        assert_eq!(st["uber_empty"], false, "used uberbot must NOT be marked empty: {st}");
+        let used = st["uber_used"].as_str().unwrap_or("");
+        assert!(used.contains("1 message") && used.contains("1 other bot"), "{st}");
+        assert!(target_uber_error("bot-home", &st, false).is_some());
+
+        let revive = vec![
+            json!({"$":"BotSet","id":"b-src","name":"Bub","thread":"t-src","look":8,"persona":"","at":20}),
+            json!({"$":"UberSet","bot":"b-src","uid":"u-src","at":20}),
+        ];
+        // Default (replace=false) must refuse and keep b-used intact.
+        let refused = serve(&hub, "L1", "home.finish", &json!({"revive": revive, "leaseTerm": 2, "hooks": [], "replace": false})).await;
+        assert_eq!(refused["ok"], false, "used uberbot must be refused by default: {refused}");
+        assert!(refused["error"].as_str().unwrap_or("").contains("active Uberbot"), "{refused}");
+        assert_eq!(bots.world().await.uber_bot(), "b-used");
+
+        // Explicit replace=true succeeds and cleans up b-used and b-extra.
+        let replaced = serve(&hub, "L1", "home.finish", &json!({"revive": revive, "leaseTerm": 2, "hooks": [], "replace": true})).await;
+        assert_eq!(replaced["ok"], true, "explicit replace=true must succeed: {replaced}");
+        let w = bots.world().await;
+        assert_eq!(w.uber_bot(), "b-src");
+        assert!(!w.live("b-used") && !w.live("b-extra"));
+        assert!(w.live("b-src"));
+    }
+
+    #[test]
+    fn rows_offers_replace_and_move_button_when_target_has_active_uberbot() {
+        let offer = json!([{"id": "p1", "name": "bot-home", "state": "paired"}]);
+        let mv = json!({
+            "state": "failed",
+            "step": "checking",
+            "note": "bot-home already has an active Uberbot (2 messages). Remove it on bot-home first, or use Replace and move.",
+            "link": "p1",
+            "to": "bot-home",
+            "replace_needed": true
+        }).to_string();
+        let rs = rows(true, "", &mv, &offer);
+        let err_row = rs.iter().find(|r| r["label"] == "Uberbot move").expect("Uberbot move row");
+        assert_eq!(err_row["tone"], "bad");
+        assert_eq!(
+            err_row["buttons"],
+            json!([{"label": "Replace and move to bot-home", "action": "machine-home-replace", "value": "p1", "on": false}])
+        );
+
+        // Other failures (without replace_needed) must NOT show a replace button.
+        let other = json!({"state": "failed", "step": "checking", "note": "disk full", "link": "p1", "to": "bot-home"}).to_string();
+        let rs_other = rows(true, "", &other, &offer);
+        let err_other = rs_other.iter().find(|r| r["label"] == "Uberbot move").expect("Uberbot move row");
+        assert!(err_other["buttons"].as_array().unwrap().is_empty(), "{err_other}");
+
+        // Unmatched link must NOT show a replace button.
+        let wrong_link = json!({"state": "failed", "step": "checking", "note": "active Uberbot", "link": "p99", "to": "other", "replace_needed": true}).to_string();
+        let rs_wrong = rows(true, "", &wrong_link, &offer);
+        let err_wrong = rs_wrong.iter().find(|r| r["label"] == "Uberbot move").expect("Uberbot move row");
+        assert!(err_wrong["buttons"].as_array().unwrap().is_empty(), "{err_wrong}");
     }
 }
