@@ -126,10 +126,14 @@ fn with_unsent(q: &mut Value, thread: &str) {
 /// Who holds what: every lock with a holder or a queue.
 pub async fn locks_now(hub: &Hub) -> Value { let g = hub.model().await; let now = crate::agents::now_s(); json!(crate::statehost::policies().and_then(|p| p.with_state(|st| crate::present::panels::locks(st, now, |t| g.threads.get(t).map_or_else(|| t.to_string(), |x| x.title.clone())))).unwrap_or_default()) }
 async fn thread_now(hub: &Arc<Hub>, id: &str) -> Result<Value, Value> {
-    if machines::is_far(id) { let g = hub.model().await; return thread_row(hub, &g, id, &HashMap::new(), &HashMap::new()).ok_or_else(|| err("unknown thread")) }
+    if machines::is_far(id) {
+        let snap = { let g = hub.model().await; ThreadSnap::capture(hub.store.path(), &g, id) };
+        return thread_row_from_snap(hub, snap.as_ref(), id, &HashMap::new(), &HashMap::new()).ok_or_else(|| err("unknown thread"))
+    }
     // the planner's events are committed before its reply; read the model again for the thread as it is now
-    let g = hub.model().await; let asks = open_ask_counts(hub);
-    thread_json(hub, &g, id, &asks).ok_or_else(|| err("unknown thread"))
+    let snap = { let g = hub.model().await; ThreadSnap::capture(hub.store.path(), &g, id) }.ok_or_else(|| err("unknown thread"))?;
+    let asks = open_ask_counts(hub);
+    Ok(thread_json_from_snap(hub, id, &snap, &asks))
 }
 fn known_thread(m: &crate::model::Model, id: &str) -> bool { m.threads.get(id).map_or(false, |t| !t.deleted) }
 /// A thread's provider: this hub's from its model, a linked machine's from that machine's mirror ("" for one neither has).
@@ -362,7 +366,7 @@ pub async fn call(hub: &Arc<Hub>, c: &mut Conn, m: &str, p: &Value, is_browser: 
             let mut refs = if mn::has_ref_word(&text) { crate::statehost::with_state_of(hub, |st| mn::refs_plain(st, &text)).unwrap_or_default() } else { vec![] };
             if mn::has_skill_word(&text) { refs.extend(tokio::task::spawn_blocking(move || super::skill_scope_of(&th).map(|sc| mn::skill_refs(&sc, &text)).unwrap_or_default()).await.unwrap_or_default()); }
             Ok(json!({"refs": refs})) }
-        "viewer.files" | "viewer.watch" | "viewer.probe" | "viewer.info" | "viewer.layers" | "viewer.refs" | "viewer.compare" | "viewer.rail" | "viewer.follow" | "viewer.layout" | "viewer.layout.act" | "files.entries" | "mech.list" | "browser" => viewers(hub, c, m, p, is_browser).await?,
+        "viewer.files" | "viewer.eda" | "viewer.watch" | "viewer.probe" | "viewer.info" | "viewer.layers" | "viewer.refs" | "viewer.compare" | "viewer.rail" | "viewer.follow" | "viewer.layout" | "viewer.layout.act" | "files.entries" | "mech.list" | "browser" => viewers(hub, c, m, p, is_browser).await?,
         "thread.context" | "thread.context.mcp" => rpc(hub, c, m, p.clone()).await.map(result),
         "thread.budget" => { let th = s(p, "thread"); if th.is_empty() { return Some(Err(err("thread"))) } rpc(hub, c, "thread.budget", json!({"thread":th,"action":s(p, "action"),"value":s(p, "value")})).await.map(|_| json!({})) }
         "thread.quota" => { let th = s(p, "thread"); if th.is_empty() { return Some(Err(err("thread"))) } rpc(hub, c, "thread.quota", json!({"thread":th,"action":s(p, "action")})).await.map(|_| json!({})) }
@@ -381,6 +385,11 @@ pub async fn call(hub: &Arc<Hub>, c: &mut Conn, m: &str, p: &Value, is_browser: 
             Ok(json!({"thread": th, "usage": usage, "combo": combo}))
         }
         "limits.get" => {
+            let cli = if p["editors"] == true {
+                let root = root_of(hub, s(p,"thread")).await.unwrap_or_default();
+                let configured = hub.setting("tscircuit.path").await.unwrap_or_default();
+                tokio::task::spawn_blocking(move || crate::files::kicad::project::cli_status(std::path::Path::new(&root),&configured)).await.ok()
+            } else { None };
             let budget_default = setting_of(crate::agents::budget::DEFAULT_KEY);
             let quota_five_hour = setting_of(crate::agents::quota::FIVE_HOUR_KEY);
             let quota_weekly = setting_of(crate::agents::quota::WEEKLY_KEY);
@@ -390,6 +399,7 @@ pub async fn call(hub: &Arc<Hub>, c: &mut Conn, m: &str, p: &Value, is_browser: 
                 if !d.is_empty() { d } else { setting_of("tz.machine") }
             };
             Ok(json!({
+                "edaBackend": setting_of("eda.backend"), "tscircuitCli": cli,
                 "budgetDefault": budget_default,
                 "quotaFiveHour": quota_five_hour,
                 "quotaWeekly": quota_weekly,
@@ -597,8 +607,8 @@ async fn thread_act(hub: &Arc<Hub>, c: &mut Conn, p: &Value) -> Result<Value, Va
         let reply = rpc(hub, c, "thread.fork", json!({"thread":th})).await?;
         let id = reply["thread"].as_str().filter(|s| !s.is_empty()).ok_or_else(|| err("no thread was made"))?;
         if machines::is_far(id) {
-            let g = hub.model().await;
-            return Ok(json!({"thread":far_made(hub, &g, id, s(&source, "project"), &format!("Fork: {}", s(&source, "title")))}));
+            let snap = { let g = hub.model().await; ThreadSnap::capture(hub.store.path(), &g, id) };
+            return Ok(json!({"thread":far_made_from_snap(hub, snap.as_ref(), id, s(&source, "project"), &format!("Fork: {}", s(&source, "title")))}));
         }
         return thread_now(hub, id).await.map(|t| json!({"thread":t}));
     }
@@ -644,38 +654,42 @@ async fn search(hub: &Arc<Hub>, p: &Value) -> Result<Value, Value> {
         let pids: Vec<String> = st.pebble.query_projects(&q, lim).into_iter().map(|x| x.id.clone()).collect();
         (tids, pids)
     }));
-    let (threads, projects) = {
+    let (tids, pids, snaps, projs, proj_titles) = {
         let g = hub.model().await;
-        let with_proj_title = |mut row: Value| -> Value {
-            let pid = row["project"].as_str().unwrap_or("");
-            let ptitle = if pid == crate::sidebar::CHATS || pid == crate::sidebar::SCRATCH {
-                crate::sidebar::CHATS_TITLE
-            } else {
-                g.projects.get(pid).map(|p| p.title.as_str()).unwrap_or("")
-            };
-            if !ptitle.is_empty() { row["projectTitle"] = json!(ptitle); }
-            row
-        };
-        match indexed {
-            Some((tids, pids)) => {
-                let batch = ThreadRowBatch::build(hub, &tids);
-                (
-                    tids.iter().filter_map(|i| thread_json_batched(hub, &g, i, &asks, &batch).map(&with_proj_title)).collect::<Vec<Value>>(),
-                    pids.iter().filter_map(|i| project_json(&g, i, &asks)).collect::<Vec<Value>>(),
-                )
-            }
+        let (tids, pids) = match indexed {
+            Some((tids, pids)) => (tids, pids),
             None => {
-                let mut ts: Vec<(u64, String)> = g.threads.iter().filter(|(i, t)| !t.deleted && !run_hidden(i) && (arch || !t.archived) && (contains(&t.title, &q) || (t.project != crate::sidebar::SCRATCH && !crate::sidebar::is_chats(&t.project) && g.projects.get(&t.project).map_or(false, |x| contains(&x.title, &q))))).map(|(i, t)| (ms(t.activity.max(t.created)), i.clone())).collect();
-                ts.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1))); ts.truncate(lim);
+                let mut ts: Vec<(u64, String)> = g.threads.iter()
+                    .filter(|(i, t)| !t.deleted && !crate::state::is_mail_run_id(i) && (arch || !t.archived) && (contains(&t.title, &q) || (t.project != crate::sidebar::SCRATCH && !crate::sidebar::is_chats(&t.project) && g.projects.get(&t.project).map_or(false, |x| contains(&x.title, &q)))))
+                    .map(|(i, t)| (ms(t.activity.max(t.created)), i.clone())).collect();
+                ts.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
                 let tids: Vec<String> = ts.into_iter().map(|(_, i)| i).collect();
-                let batch = ThreadRowBatch::build(hub, &tids);
-                let threads: Vec<Value> = tids.iter().filter_map(|i| thread_json_batched(hub, &g, i, &asks, &batch).map(&with_proj_title)).collect();
-                let mut ps: Vec<(u64, String)> = g.projects.iter().filter(|(_, x)| !x.removed && (contains(&x.title, &q) || contains(&x.root, &q))).map(|(i, _)| (0, i.clone())).collect(); ps.truncate(lim);
-                let projects: Vec<Value> = ps.iter().filter_map(|(_, i)| project_json(&g, i, &asks)).collect();
-                (threads, projects)
+                let mut pids: Vec<String> = g.projects.iter().filter(|(_, x)| !x.removed && (contains(&x.title, &q) || contains(&x.root, &q))).map(|(i, _)| i.clone()).collect();
+                pids.truncate(lim);
+                (tids, pids)
             }
-        }
+        };
+        let mut tids = tids;
+        tids.truncate(lim);
+        let snaps = ThreadSnap::capture_many(hub.store.path(), &g, tids.iter().map(String::as_str));
+        let projs = capture_projects(&g);
+        let proj_titles: HashMap<String, String> = g.projects.iter().map(|(id, p)| (id.clone(), p.title.clone())).collect();
+        (tids, pids, snaps, projs, proj_titles)
     };
+    let tids: Vec<String> = tids.into_iter().filter(|i| !run_hidden(i)).collect();
+    let with_proj_title = |mut row: Value| -> Value {
+        let pid = row["project"].as_str().unwrap_or("");
+        let ptitle = if pid == crate::sidebar::CHATS || pid == crate::sidebar::SCRATCH {
+            crate::sidebar::CHATS_TITLE
+        } else {
+            proj_titles.get(pid).map(String::as_str).unwrap_or("")
+        };
+        if !ptitle.is_empty() { row["projectTitle"] = json!(ptitle); }
+        row
+    };
+    let batch = ThreadRowBatch::build(hub, &tids);
+    let threads: Vec<Value> = tids.iter().filter_map(|i| snaps.get(i).map(|s| with_proj_title(thread_json_batched_from_snap(hub, i, s, &asks, &batch)))).collect();
+    let projects: Vec<Value> = pids.iter().filter_map(|i| project_json_from_snap(&projs, i, &asks)).collect();
     // what was said: the messages with every word (the desktop palette's `thread.search`); `thread` keeps one thread's ("Search in thread")
     let messages = if p["messages"] == false { json!([]) } else { crate::session::search::search_for(hub, s(p, "q"), s(p, "thread"), limit_of(p, 20, 60)).await["hits"].clone() };
     // times are unix ms on this protocol (the palette's hits say seconds)
@@ -689,15 +703,21 @@ async fn search(hub: &Arc<Hub>, p: &Value) -> Result<Value, Value> {
 async fn history(hub: &Arc<Hub>, p: &Value) -> Result<Value, Value> {
     let (q, lim) = (s(p, "q").trim().to_string(), limit_of(p, 50, 200));
     let now = now_ms() / 1000;
-    let g = hub.model().await; let asks = open_ask_counts(hub);
-    let all: Vec<(String, bool)> = crate::statehost::policies().and_then(|x| x.with_state(|st| crate::sidebar::scratch_chats(st, now, "").into_iter().map(|(i, _, l)| (i.to_string(), l)).collect::<Vec<_>>()))
-        // without the policy state (a hub that has not started it): the model's chats, none of them live
-        .unwrap_or_else(|| g.threads.iter().filter(|(_, t)| t.project == crate::sidebar::SCRATCH && !t.deleted && !t.archived).map(|(i, _)| (i.clone(), false)).collect());
-    let all: Vec<(String, bool)> = all.into_iter().filter(|(i, _)| g.threads.get(i).map_or(false, |t| !t.deleted)).collect();
-    let count = all.len();
-    let hit = |i: &str| q.is_empty() || g.threads.get(i).map_or(false, |t| crate::sidebar::word_hit(&t.title, &q));
-    let live: Vec<Value> = all.iter().filter(|(i, l)| *l && hit(i)).filter_map(|(i, _)| thread_json(hub, &g, i, &asks)).collect();
-    let rest: Vec<(u64, String, Value)> = all.iter().filter(|(i, l)| !*l && hit(i)).filter_map(|(i, _)| thread_json(hub, &g, i, &asks).map(|v| (v["updatedAt"].as_u64().unwrap_or(0), i.clone(), v))).collect();
+    let pol_all: Option<Vec<(String, bool)>> = crate::statehost::policies().and_then(|x| x.with_state(|st| crate::sidebar::scratch_chats(st, now, "").into_iter().map(|(i, _, l)| (i.to_string(), l)).collect::<Vec<_>>()));
+    let (count, matched, snaps) = {
+        let g = hub.model().await;
+        let all: Vec<(String, bool)> = pol_all
+            // without the policy state (a hub that has not started it): the model's chats, none of them live
+            .unwrap_or_else(|| g.threads.iter().filter(|(_, t)| t.project == crate::sidebar::SCRATCH && !t.deleted && !t.archived).map(|(i, _)| (i.clone(), false)).collect());
+        let all: Vec<(String, bool)> = all.into_iter().filter(|(i, _)| g.threads.get(i).map_or(false, |t| !t.deleted)).collect();
+        let count = all.len();
+        let matched: Vec<(String, bool)> = all.into_iter().filter(|(i, _)| q.is_empty() || g.threads.get(i).map_or(false, |t| crate::sidebar::word_hit(&t.title, &q))).collect();
+        let snaps = ThreadSnap::capture_many(hub.store.path(), &g, matched.iter().map(|(i, _)| i.as_str()));
+        (count, matched, snaps)
+    };
+    let asks = open_ask_counts(hub);
+    let live: Vec<Value> = matched.iter().filter(|(_, l)| *l).filter_map(|(i, _)| snaps.get(i).map(|s| thread_json_from_snap(hub, i, s, &asks))).collect();
+    let rest: Vec<(u64, String, Value)> = matched.iter().filter(|(_, l)| !*l).filter_map(|(i, _)| snaps.get(i).map(|s| { let v = thread_json_from_snap(hub, i, s, &asks); (v["updatedAt"].as_u64().unwrap_or(0), i.clone(), v) })).collect();
     let (threads, next) = page_of(rest, lim, s(p, "before"));
     Ok(json!({"live":live,"threads":threads,"next":next,"count":count}))
 }
@@ -706,12 +726,23 @@ async fn history(hub: &Arc<Hub>, p: &Value) -> Result<Value, Value> {
 async fn chats(hub: &Arc<Hub>, p: &Value) -> Result<Value, Value> {
     let (q, lim) = (s(p, "q").trim().to_string(), limit_of(p, 50, 200));
     let want = p.get("settled").and_then(Value::as_bool);
-    let g = hub.model().await; let asks = open_ask_counts(hub);
-    let count = g.threads.iter().filter(|(i, t)| crate::sidebar::is_chats(&t.project) && !t.deleted && !t.archived && !run_hidden(i)).count();
-    let rows: Vec<(u64, String, Value)> = g.threads.iter()
-        .filter(|(i, t)| crate::sidebar::is_chats(&t.project) && !t.deleted && !t.archived && !run_hidden(i))
-        .filter(|(i, t)| (q.is_empty() || crate::sidebar::word_hit(&t.title, &q)) && want.map_or(true, |w| flags_of(i).1 == w))
-        .filter_map(|(i, _)| thread_json(hub, &g, i, &asks).map(|v| (v["updatedAt"].as_u64().unwrap_or(0), i.clone(), v)))
+    let raw: Vec<(String, String)> = {
+        let g = hub.model().await;
+        g.threads.iter()
+            .filter(|(i, t)| crate::sidebar::is_chats(&t.project) && !t.deleted && !t.archived && !crate::state::is_mail_run_id(i))
+            .map(|(i, t)| (i.clone(), t.title.clone()))
+            .collect()
+    };
+    let visible: Vec<(String, String)> = raw.into_iter().filter(|(i, _)| !run_hidden(i)).collect();
+    let count = visible.len();
+    let matched: Vec<String> = visible.into_iter()
+        .filter(|(i, title)| (q.is_empty() || crate::sidebar::word_hit(title, &q)) && want.map_or(true, |w| flags_of(i).1 == w))
+        .map(|(i, _)| i)
+        .collect();
+    let snaps = { let g = hub.model().await; ThreadSnap::capture_many(hub.store.path(), &g, matched.iter().map(String::as_str)) };
+    let asks = open_ask_counts(hub);
+    let rows: Vec<(u64, String, Value)> = matched.iter()
+        .filter_map(|i| snaps.get(i).map(|s| { let v = thread_json_from_snap(hub, i, s, &asks); (v["updatedAt"].as_u64().unwrap_or(0), i.clone(), v) }))
         .collect();
     let (threads, next) = page_of(rows, lim, s(p, "before"));
     Ok(json!({"threads":threads,"next":next,"count":count}))
@@ -788,6 +819,7 @@ async fn mentions(hub: &Arc<Hub>, p: &Value) -> Result<Value, Value> {
             out
         }))
     } else { None };
+    let used_pebble = used_pebble_dir.is_some();
     if let Some(pebble_items) = used_pebble_dir {
         pebble_out = pebble_items;
     } else {
@@ -846,10 +878,13 @@ async fn mentions(hub: &Arc<Hub>, p: &Value) -> Result<Value, Value> {
     }
     items.truncate(lim);
     // what the desktop's popup says of a thread, project or bot (0.14's menu): the summary the writing model made of it, when there is one
-    let dir = if items.iter().any(|i| i["sigil"] == "@") { crate::bots::api::directory(hub).await } else { Value::Null };
-    for it in items.iter_mut() {
-        let id = if it["sigil"] == "@" { dir["bots"].as_array().into_iter().flatten().find(|b| b["id"] == it["id"]).and_then(|b| b["thread"].as_str()).unwrap_or("").to_string() } else if matches!(it["sigil"].as_str(), Some(">" | "%")) { s(it, "id").to_string() } else { continue };
-        if let Some(sum) = hub.setting(&format!("summary.{id}")).await.filter(|x| !x.trim().is_empty()) { it["detail"] = json!(sum); }
+    // (the PebbleIndex fast path already populated summaries in-memory for @, >, % above).
+    if !used_pebble {
+        let dir = if items.iter().any(|i| i["sigil"] == "@") { crate::bots::api::directory(hub).await } else { Value::Null };
+        for it in items.iter_mut() {
+            let id = if it["sigil"] == "@" { dir["bots"].as_array().into_iter().flatten().find(|b| b["id"] == it["id"]).and_then(|b| b["thread"].as_str()).unwrap_or("").to_string() } else if matches!(it["sigil"].as_str(), Some(">" | "%")) { s(it, "id").to_string() } else { continue };
+            if let Some(sum) = hub.setting(&format!("summary.{id}")).await.filter(|x| !x.trim().is_empty()) { it["detail"] = json!(sum); }
+        }
     }
     Ok(json!({"items":items}))
 }
@@ -936,7 +971,22 @@ async fn viewers(hub: &Arc<Hub>, c: &mut Conn, m: &str, p: &Value, is_browser: b
                 let bd = f.pcb.strip_prefix(&format!("{root}/")).unwrap_or("").to_string();
                 let list = crate::files::kicad::boards::pick(&crate::files::kicad::boards::find(std::path::Path::new(&root)), &bd);
                 let has_gerbers = crate::files::kicad::gerber::has_gerbers(std::path::Path::new(&root));
-                Ok(json!({"root":root,"pro":f.pro,"pcb":f.pcb,"sch":f.sch,"boards":machines::board_rows(&root, &list, &bd),"hasGerbers":has_gerbers})) }
+                let eb = crate::files::kicad::project::backends(&root);
+                Ok(json!({"root":root,"pro":f.pro,"pcb":f.pcb,"sch":f.sch,"cad":eb.active,"edaBackends":eb.available,"boards":machines::board_rows(&root, &list, &bd),"hasGerbers":has_gerbers})) }
+            "viewer.eda" => {
+                if machines::is_far(th) { return Err(err("switching EDA backend on another machine is not supported yet")) }
+                let backend = s(p, "backend");
+                if !matches!(backend, "" | "auto" | "kicad" | "tscircuit") { return Err(err("Choose auto, kicad or tscircuit")) }
+                let root = crate::files::kicad::canonical::design_root(&root_of(hub, th).await?);
+                let key = format!("{}{root}", crate::files::kicad::project::PROJECT_SETTING_PREFIX);
+                rpc(hub, c, "setting.set", json!({"key": key, "value": backend})).await?;
+                let f = crate::files::kicad::project::read(&root);
+                let bd = f.pcb.strip_prefix(&format!("{root}/")).unwrap_or("").to_string();
+                let list = crate::files::kicad::boards::pick(&crate::files::kicad::boards::find(std::path::Path::new(&root)), &bd);
+                let has_gerbers = crate::files::kicad::gerber::has_gerbers(std::path::Path::new(&root));
+                let eb = crate::files::kicad::project::backends(&root);
+                Ok(json!({"root":root,"pro":f.pro,"pcb":f.pcb,"sch":f.sch,"cad":eb.active,"edaBackends":eb.available,"boards":machines::board_rows(&root, &list, &bd),"hasGerbers":has_gerbers}))
+            }
             "viewer.watch" if s(p, "kind") == "layout" => super::layout::watch(hub, c, p).await,
             "viewer.watch" => {
                 // a watch of one source lets this connection's layout set go (the hub's `kicad.watch.set` is released by `leave`): the connection stops holding it only
@@ -963,7 +1013,7 @@ async fn viewers(hub: &Arc<Hub>, c: &mut Conn, m: &str, p: &Value, is_browser: b
                 if p["force"] == true { q["force"] = json!(true) }
                 if leaving { q["leave"] = json!(true) }
                 // Split of a board picked in the viewer (`viewer.files` → `boards`, a row's `pcb`): its file and the schematic beside it are the panes' sources
-                let board = s(p, "board"); if kind == "split" && !board.is_empty() { if !board.starts_with(&format!("{root}/")) || board.split('/').any(|x| x == "..") || board.contains('\0') { return Err(err("that board is not in this project")) } q["board"] = json!(board); }
+                let board = s(p, "board"); if kind == "split" && !board.is_empty() { if !crate::files::kicad::watch::board_under_root(&root, &board) { return Err(err("that board is not in this project")) } q["board"] = json!(board); }
                 q["fresh"] = json!(true); // a phone holds only what `kept` names after a switch: models and parts come again (kicad/watch.rs `forget`) // the model the phone has cached (plot::mesh_id, hex): not sent again
                 let r = result(rpc(hub, c, "kicad.watch", q).await?);
                 if leaving { super::layout::global(&hub.cfg.home).hold(c.client, None) }
@@ -1332,6 +1382,7 @@ fn limits_set_request(key: &str, val: &str) -> Result<(&'static str, Value, Stri
         return Ok(("zone.set", json!({"zone": z}), stored));
     }
     let clean = match key {
+        "eda.backend" if matches!(val, "auto" | "kicad" | "tscircuit") => val.to_owned(),
         k if k == crate::agents::budget::DEFAULT_KEY => crate::agents::budget::validate_input(val)?,
         k if k == crate::agents::quota::FIVE_HOUR_KEY || k == crate::agents::quota::WEEKLY_KEY => {
             crate::agents::quota::validate_input(val)?
