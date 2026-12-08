@@ -22,6 +22,7 @@ pub mod knew;
 pub mod ksim_parts;
 pub mod ksim_tool;
 pub mod kroute;
+pub mod tscircuit_router;
 pub mod boards;
 pub mod pcb3d;
 pub mod plotgen;
@@ -44,6 +45,8 @@ pub mod altium_hook {
 pub mod vrender;
 pub mod solidread;
 pub mod project;
+pub mod tscircuit;
+mod tscircuit_inputs;
 pub mod watch;
 pub mod xprobe;
 pub mod reload;

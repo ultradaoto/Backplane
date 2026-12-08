@@ -19,6 +19,9 @@ impl RpcHandler for SettingSet {
     fn call<'a>(&'a self, hub: &'a Arc<Hub>, _who: &'a Caller, id: &'a Value, _method: &'a str, p: &'a Value) -> Fut<'a, Vec<Value>> {
         Box::pin(async move {
             let (key, value) = (p.get("key").and_then(Value::as_str).unwrap_or(""), p.get("value").and_then(Value::as_str).unwrap_or(""));
+            if (key == "eda.backend" || key.starts_with(crate::files::kicad::project::PROJECT_SETTING_PREFIX)) && !matches!(value, "" | "auto" | "kicad" | "tscircuit") {
+                return vec![json!({"t":"reply","id":id,"ok":false,"error":"Choose auto, kicad or tscircuit"})]
+            }
             if key.starts_with("account.") || key.starts_with("accounts.") { return vec![json!({"t":"reply","id":id,"ok":false,"error":ACCOUNT_GATE})] }
             if crate::push::reserved(key) { return vec![json!({"t":"reply","id":id,"ok":false,"error":"that setting is the hub's own"})] }
             // quiet hours are a window the push gate can read, or off; urgent is on or off: a value it could not read would silently turn the respect off
@@ -27,6 +30,7 @@ impl RpcHandler for SettingSet {
             if key == "tray.enabled" && !matches!(value, "" | "on" | "off") { return vec![json!({"t":"reply","id":id,"ok":false,"error":"tray.enabled is on or off"})] }
             if let Err(e) = crate::bots::focus_tools::validate_setting(key, value) { return vec![json!({"t":"reply","id":id,"ok":false,"error":e})] }
             if key == super::browser_start::KEY && !super::browser_start::storable(value) { return vec![json!({"t":"reply","id":id,"ok":false,"error":super::browser_start::BAD})] }
+            if key == "kicad.autorouter" && !matches!(value, "" | "builtin" | "tscircuit" | "off") { return vec![json!({"t":"reply","id":id,"ok":false,"error":"kicad.autorouter must be builtin, tscircuit, or off"})] }
             if key == super::models::FAVORITES_KEY && !super::models::favorites_value_ok(value) { return vec![json!({"t":"reply","id":id,"ok":false,"error":"invalid models.favorites"})] }
             if key.starts_with("peer.own.") { return vec![json!({"t":"reply","id":id,"ok":false,"error":"that setting is the hub's own"})] }
             // a zone is only right once its rule is known: person.tz goes through zone.set (settings/zone.rs), which looks the rule up and refuses a name that is not a zone
@@ -70,6 +74,11 @@ impl RpcHandler for SettingSet {
             if let Some(a) = &self.agents { let open: Vec<(String, String)> = a.world().await.asks.iter().filter(|(_, k)| k.tool == super::proposal::TOOL).map(|(i, k)| (i.clone(), k.options.clone())).collect(); let extra = super::proposal::invalidate(&batch.clone(), &open, at); batch.extend(extra); batch = super::proposal::with_pending(a, batch, at).await; }
             match hub.commit_many(&batch).await {
                 Ok(_) => {
+                    if key == "eda.backend" { crate::files::kicad::project::set_backend(value); hub.bump_views(); }
+                    if let Some(root) = key.strip_prefix(crate::files::kicad::project::PROJECT_SETTING_PREFIX) {
+                        crate::files::kicad::project::set_project_backend(root, value);
+                        hub.bump_views();
+                    }
                     if key == super::autopush::KEY { super::autopush::changed(hub).await }
                     if crate::net::settings_sync::is_shared(key) { crate::net::settings_sync::push_now(hub.clone()) }
                     vec![json!({"t":"reply","id":id,"ok":true})]
