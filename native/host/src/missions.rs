@@ -6,9 +6,11 @@
 //! This file is the pure core: the mission as data, the checks a plan must pass, the transitions, and `next`, which says what the hub
 //! does now. It starts no thread and reads no file; the hub's tools drive it (and keep it in the log) and are not in this file.
 #![allow(dead_code)] // a few readers are for the client's view of a mission, which is not in this change
-pub mod brief;
-pub mod gates;
+// the children are named by path: a program that takes this file in by `#[path]` (bin/screen-audit.rs) would look for them beside itself
+#[path = "missions/brief.rs"] pub mod brief;
+#[path = "missions/gates.rs"] pub mod gates;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The gates a milestone may name. `erc_zero`, `drc_zero` and `unrouted_zero` are Backplane's own checks (gates.rs: no agent runs);
@@ -18,6 +20,24 @@ pub const GATES: [&str; 5] = ["erc_zero", "drc_zero", "unrouted_zero", "gerber_c
 pub const VALIDATOR: &str = "validator";
 /// Fix rounds a milestone gets before the mission pauses for the person, when the mission names none.
 pub const MAX_ROUNDS: u32 = 3;
+/// Times a note is sent before the mission pauses and says it could not reach the thread.
+pub const NOTE_TRIES: u32 = 5;
+/// Seconds between two tries of one note.
+pub const NOTE_GAP_S: u64 = 120;
+/// The most of a note's text that is kept (characters): it waits inside the mission's own record.
+pub const NOTE_MAX: usize = 12000;
+/// The keys of delivered notes a mission remembers (the newest).
+pub const TOLD_KEEP: usize = 200;
+/// The most a task's report holds, as JSON (characters): it is handed whole to the tasks after it and to the validator.
+pub const REPORT_MAX: usize = 6000;
+/// The most of a report's parts: its summary (characters), its checks, its named values, and what it leaves open (lines, and characters a line).
+pub const REPORT_SUMMARY: usize = 2000;
+pub const REPORT_CHECKS: usize = 12;
+pub const REPORT_VALUES: usize = 24;
+pub const REPORT_ISSUES: usize = 6;
+pub const REPORT_ISSUE: usize = 240;
+/// What a worker may say a check of its own showed.
+pub const RESULTS: [&str; 3] = ["pass", "fail", "not_run"];
 
 /// Who does a kind of task: the thread it runs in is started with exactly this (delegate_task's provider, model, effort, speed, account, read_only).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -53,7 +73,72 @@ pub struct Task {
     /// the fix round that added it (0: the plan's own)
     #[serde(default)] pub round: u32,
     #[serde(default)] pub spent_nano: u64,
+    /// it sent a report up (`mission_report`): what it hands off is that, not its thread's last words
+    #[serde(default)] pub reported: bool,
+    /// what its report left open, in the report's order (`<id>#1` is the first)
+    #[serde(default)] pub issues: Vec<String>,
 }
+
+/// One check a worker says it ran, in its report. Its own word: it passes and fails nothing (Backplane's checks and the validator do).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Ran {
+    #[serde(default)] pub name: String,
+    /// how it was run (the tool, the command)
+    #[serde(default)] pub how: String,
+    /// one of RESULTS
+    #[serde(default)] pub result: String,
+    /// what it showed
+    #[serde(default)] pub evidence: String,
+}
+/// What a task sends up before it ends (`mission_report`): the tasks after it and the validator are given this, not its thread's last
+/// words. All of it is the worker's word. It is kept beside the mission (the hub's `mission.report.<mission>.<task>`), not in it.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Report {
+    #[serde(default)] pub summary: String,
+    #[serde(default)] pub checks: Vec<Ran>,
+    /// what a later task needs by name (a measured dimension, a chosen part number)
+    #[serde(default)] pub values: BTreeMap<String, String>,
+    /// what is still open, a line each
+    #[serde(default)] pub issues: Vec<String>,
+    /// the files it changed
+    #[serde(default)] pub files: Vec<String>,
+}
+/// A word an agent gave, as text: a string trimmed, a number or anything else as JSON writes it, nothing for none.
+fn word(v: Option<&Value>) -> String { match v { None | Some(Value::Null) => String::new(), Some(Value::String(t)) => t.trim().to_string(), Some(x) => x.to_string() } }
+impl Report {
+    /// A report as an agent gives it (the tool's arguments): texts trimmed, empty lines dropped, a value that is a number made its text, a
+    /// result's case and spaces forgiven ("Not run"), one check given without its list taken as a list of one. What is missing stays empty:
+    /// `check` says what a report must have.
+    pub fn from_args(a: &Value) -> Report {
+        let lines = |k: &str| -> Vec<String> { match a.get(k) { Some(Value::Array(v)) => v.iter().map(|x| word(Some(x))).filter(|t| !t.is_empty()).collect(), Some(Value::String(t)) if !t.trim().is_empty() => vec![t.trim().to_string()], _ => vec![] } };
+        let ran = |c: &Value| Ran { name: if c.is_object() { word(c.get("name")) } else { word(Some(c)) }, how: word(c.get("how")),
+            result: word(c.get("result")).to_lowercase().replace([' ', '-'], "_"), evidence: word(c.get("evidence")) };
+        let checks = match a.get("checks") { Some(Value::Array(v)) => v.iter().map(ran).collect(), Some(c @ Value::Object(_)) => vec![ran(c)], _ => vec![] };
+        let values = a.get("values").and_then(Value::as_object).map(|o| o.iter().map(|(k, v)| (k.trim().to_string(), word(Some(v)))).filter(|(k, v)| !k.is_empty() && !v.is_empty()).collect()).unwrap_or_default();
+        Report { summary: word(a.get("summary")), checks, values, issues: lines("issues"), files: lines("files") }
+    }
+    /// What a report must satisfy before it is taken: the first thing wrong, said so that the agent can mend it and send it again. `writer`:
+    /// its task's role may change files, so there is something it must have checked.
+    pub fn check(&self, writer: bool) -> Result<(), String> {
+        if self.summary.trim().is_empty() { return Err("a report needs `summary`: what you did, in a few sentences".into()) }
+        if writer && self.checks.is_empty() { return Err("a report needs at least one check you ran: {name, how, result, evidence}".into()) }
+        for c in &self.checks {
+            if c.name.trim().is_empty() { return Err("a check has no name: each is {name, how, result, evidence}".into()) }
+            if !RESULTS.contains(&c.result.as_str()) { return Err(format!("check {}: result must be pass, fail or not_run", c.name.chars().take(80).collect::<String>())) }
+        }
+        let n = self.summary.chars().count();
+        if n > REPORT_SUMMARY { return Err(format!("the summary is too long ({n} characters, at most {REPORT_SUMMARY}): say what you did in a few sentences; what a check showed goes in its evidence")) }
+        if self.checks.len() > REPORT_CHECKS { return Err(format!("a report holds at most {REPORT_CHECKS} checks ({} given): keep those the next task and the validator need", self.checks.len())) }
+        if self.values.len() > REPORT_VALUES { return Err(format!("a report holds at most {REPORT_VALUES} values ({} given): keep those a later task needs by name", self.values.len())) }
+        if self.issues.len() > REPORT_ISSUES { return Err(format!("a report holds at most {REPORT_ISSUES} open issues ({} given): put those that belong together in one", self.issues.len())) }
+        if let Some((i, n)) = self.issues.iter().map(|x| x.chars().count()).enumerate().find(|(_, n)| *n > REPORT_ISSUE) { return Err(format!("issue {} is too long ({n} characters, at most {REPORT_ISSUE}): say it in one line", i + 1)) }
+        let n = serde_json::to_string(self).map(|t| t.chars().count()).unwrap_or(0);
+        if n > REPORT_MAX { return Err(format!("the report is too long ({n} characters, at most {REPORT_MAX}): shorten the evidence")) }
+        Ok(())
+    }
+}
+/// The name an open issue of a task's report goes by: its place in the report, from 1 (`s1#2`).
+pub fn issue_id(task: &str, n: usize) -> String { format!("{task}#{n}") }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Milestone {
@@ -75,6 +160,30 @@ pub struct Milestone {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum State { #[default] Scoping, Awaiting, Running, Paused, Done }
+
+/// A message the hub owes one of the mission's threads. It waits in the mission's outbox until the log holds its marker, which is written
+/// with the message itself: a busy thread, an error or a restart delays a note and never loses it.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Note {
+    /// what it is about, once per mission (`M1-r1`: milestone M1's first fix round)
+    #[serde(default)] pub key: String,
+    /// the thread it goes to ("": the orchestrator's)
+    #[serde(default)] pub to: String,
+    /// the thread it comes from (a validator's, or the task's whose work Backplane's own check faulted)
+    #[serde(default)] pub from: String,
+    #[serde(default)] pub text: String,
+    /// times it was sent since the mission last went on: it has NOTE_TRIES, then the mission pauses for the person
+    #[serde(default)] pub tries: u32,
+    /// times it was ever sent: each send is a message of its own
+    #[serde(default)] pub sent: u32,
+    /// when it was last sent (seconds)
+    #[serde(default)] pub at: u64,
+}
+impl Note {
+    /// The id of the message the send it is at goes as. The first send's is the id a mission's note always had; a later one says which it
+    /// is, because a thread takes a message id once.
+    pub fn msg(&self) -> String { if self.sent <= 1 { format!("t:{}:mi-{}", self.from, self.key) } else { format!("t:{}:mi-{}-{}", self.from, self.key, self.sent) } }
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Mission {
@@ -98,6 +207,10 @@ pub struct Mission {
     #[serde(default)] pub max_rounds: u32,
     /// tasks at work at once (0: 1)
     #[serde(default)] pub parallel: usize,
+    /// what the hub still owes the mission's threads (a fix note to the orchestrator), each until its marker is in the log
+    #[serde(default)] pub outbox: Vec<Note>,
+    /// the keys of the notes that were delivered (the newest TOLD_KEEP), and `lost-<key>` for one the person was told could not be
+    #[serde(default)] pub told: Vec<String>,
 }
 
 /// What the hub does now.
@@ -209,7 +322,13 @@ impl Mission {
     pub fn revise(&mut self) -> Result<(), String> { if self.state != State::Awaiting { return Err("there is no plan waiting for approval".into()) } self.state = State::Scoping; Ok(()) }
     pub fn approve(&mut self) -> Result<(), String> { if self.state != State::Awaiting { return Err("there is no plan waiting for approval".into()) } self.state = State::Running; Ok(()) }
     pub fn pause(&mut self, why: &str) -> Result<(), String> { self.running()?; self.state = State::Paused; self.why = why.to_string(); Ok(()) }
-    pub fn resume(&mut self) -> Result<(), String> { if self.state != State::Paused { return Err("the mission is not paused".into()) } self.state = State::Running; self.why.clear(); Ok(()) }
+    /// It goes on. A note that ran out of tries has them again (as new messages): the person saw what kept it from its thread.
+    pub fn resume(&mut self) -> Result<(), String> {
+        if self.state != State::Paused { return Err("the mission is not paused".into()) }
+        self.state = State::Running; self.why.clear();
+        let again: Vec<String> = self.outbox.iter_mut().filter(|n| n.tries >= NOTE_TRIES).map(|n| { n.tries = 0; n.at = 0; format!("lost-{}", n.key) }).collect();
+        self.told.retain(|k| !again.contains(k)); Ok(())
+    }
 
     /// A task's thread was started.
     pub fn started(&mut self, task: &str, thread: &str) -> Result<(), String> {
@@ -224,11 +343,19 @@ impl Mission {
         if t.state != TaskState::Running { return Err(format!("task {task} is not at work")) }
         t.state = if ok { TaskState::Done } else { TaskState::Failed }; t.spent_nano = spent_nano; Ok(())
     }
-    /// A failed task is to run again, in a fresh thread.
+    /// A task at work sent its report up: it is marked, and what the report leaves open is the task's open issues. A second report while it
+    /// is at work replaces the first; once it has ended its result stands. Whatever the mission's state, as its end is. It changes nothing
+    /// `next` reads: a report is the worker's word.
+    pub fn reported(&mut self, task: &str, issues: Vec<String>) -> Result<(), String> {
+        let t = self.task_mut(task).ok_or_else(|| format!("no task {task}"))?;
+        match t.state { TaskState::Running => {} TaskState::Pending => return Err(format!("task {task} is not at work")), _ => return Err(format!("task {task} has already ended")) }
+        t.reported = true; t.issues = issues; Ok(())
+    }
+    /// A failed task is to run again, in a fresh thread. What the failed run reported is not the new run's.
     pub fn retry(&mut self, task: &str) -> Result<(), String> {
         let t = self.task_mut(task).ok_or_else(|| format!("no task {task}"))?;
         if t.state != TaskState::Failed { return Err(format!("task {task} did not fail")) }
-        t.state = TaskState::Pending; t.thread.clear(); Ok(())
+        t.state = TaskState::Pending; t.thread.clear(); t.reported = false; t.issues.clear(); Ok(())
     }
     /// The milestone at work was validated: `failed` is every gate that did not pass and every assertion the validator failed. Nothing failed:
     /// the next milestone, or the mission is done. Otherwise a fix round, or, the rounds used up, the person.
@@ -267,11 +394,54 @@ impl Mission {
         let mut next = self.clone();
         let m = next.milestones.get_mut(self.at).filter(|m| m.id == milestone && m.fixing).ok_or_else(|| format!("milestone {milestone} is not waiting for fix tasks"))?;
         let round = m.round;
-        m.tasks.extend(tasks.into_iter().map(|t| Task { state: TaskState::Pending, thread: String::new(), spent_nano: 0, round, ..t }));
+        m.tasks.extend(tasks.into_iter().map(|t| Task { state: TaskState::Pending, thread: String::new(), spent_nano: 0, reported: false, issues: vec![], round, ..t }));
         m.fixing = false;
-        next.check_plan()?; *self = next; Ok(())
+        next.check_plan()?;
+        // the fixes are planned: the note that asked for them has nothing left to say, delivered or not (it must not start a turn later)
+        next.delivered(&fix_key(milestone, round));
+        *self = next; Ok(())
+    }
+
+    /// Whether a note of this key waits in the outbox or was delivered: a note is queued once.
+    pub fn noted(&self, key: &str) -> bool { self.outbox.iter().any(|n| n.key == key) || self.told.iter().any(|k| k == key) }
+    /// Queue a note for a thread of the mission (`to` "": its orchestrator), from the thread `from`. Whatever the mission's state: what is owed
+    /// is owed. False: one of this key already waits or was delivered, and nothing changed.
+    pub fn note(&mut self, key: &str, to: &str, from: &str, text: &str) -> bool {
+        if self.noted(key) { return false }
+        self.outbox.push(Note { key: key.into(), to: to.into(), from: from.into(), text: text.chars().take(NOTE_MAX).collect(), ..Default::default() }); true
+    }
+    /// The thread a note goes to.
+    pub fn note_to(&self, n: &Note) -> String { if n.to.is_empty() { self.thread.clone() } else { n.to.clone() } }
+    /// The notes to send now: one never sent, or one whose last try is NOTE_GAP_S old and that has tries left.
+    pub fn due(&self, now: u64) -> Vec<Note> { self.outbox.iter().filter(|n| n.tries < NOTE_TRIES && (n.tries == 0 || now >= n.at.saturating_add(NOTE_GAP_S))).cloned().collect() }
+    /// A note is being sent: counted before the send, so a send that is cut short is still a try.
+    pub fn tried(&mut self, key: &str, now: u64) { if let Some(n) = self.outbox.iter_mut().find(|n| n.key == key) { n.tries += 1; n.sent += 1; n.at = now } }
+    /// A note's marker is in the log: it leaves the outbox and its key is remembered, so it is not queued again.
+    pub fn delivered(&mut self, key: &str) { self.outbox.retain(|n| n.key != key); self.remember(key.to_string()) }
+    fn remember(&mut self, key: String) {
+        if !self.told.contains(&key) { self.told.push(key) }
+        let n = self.told.len(); if n > TOLD_KEEP { self.told.drain(..n - TOLD_KEEP); }
+    }
+    /// A note that used its tries and whose last one is NOTE_GAP_S old, and that the person was not yet told of: it did not reach its thread.
+    pub fn lost(&self, now: u64) -> Option<Note> {
+        self.outbox.iter().find(|n| n.tries >= NOTE_TRIES && now >= n.at.saturating_add(NOTE_GAP_S) && !self.told.contains(&format!("lost-{}", n.key))).cloned()
+    }
+    /// The person was told that a note is lost: said once (until the mission is resumed and it is sent again).
+    pub fn gave_up(&mut self, key: &str) { self.remember(format!("lost-{key}")) }
+    /// The milestone was validated and failed with a fix round left: the orchestrator is owed one note for the round, from the thread that
+    /// judged it (`from`), with the judge's `notes`. False: it passed, the rounds are used up (the person decides), or the note exists.
+    pub fn note_fix(&mut self, milestone: &str, from: &str, notes: &str) -> bool {
+        let Some(x) = self.milestones.iter().find(|x| x.id == milestone).cloned() else { return false };
+        if !x.fixing || self.state != State::Running { return false }
+        // long notes are cut here and the note says so: the cut of the whole note never takes the instruction that ends it
+        let (all, keep) = (notes.trim(), NOTE_MAX.saturating_sub(2000));
+        let notes = if all.chars().count() > keep { format!("{}\n[Backplane cut the notes here: they were longer than a note holds.]", all.chars().take(keep).collect::<String>()) } else { all.to_string() };
+        let text = brief::fix_note(self, &x, &notes);
+        self.note(&fix_key(milestone, x.round), "", from, &text)
     }
 }
+/// The key of the note that asks for a milestone's fix round: also the tail of its message id (`t:<from>:mi-M1-r1`).
+pub fn fix_key(milestone: &str, round: u32) -> String { format!("{milestone}-r{round}") }
 
 #[cfg(test)]
 mod tests {
@@ -375,5 +545,118 @@ mod tests {
         let text = serde_json::to_string(&m).unwrap(); assert!(text.contains("\"state\":\"running\"") && text.contains("\"read_only\":true"), "{text}");
         assert_eq!(serde_json::from_str::<Mission>(&text).unwrap(), m);
         let small: Mission = serde_json::from_str(r#"{"id":"m2","roles":{"validator":{"provider":"claude"}}}"#).unwrap(); assert_eq!((small.state, small.rounds()), (State::Scoping, MAX_ROUNDS));
+    }
+    #[test] fn a_note_is_queued_once_and_leaves_when_delivered() {
+        let mut m = demo(); m.thread = "t0".into();
+        assert!(m.note("M1-r1", "", "v1", "fix it") && !m.note("M1-r1", "", "v2", "again"), "one note per key"); assert!(m.noted("M1-r1") && !m.noted("M1-r2"));
+        assert_eq!(m.outbox.len(), 1); let n = m.outbox[0].clone();
+        assert_eq!((n.from.as_str(), n.text.as_str(), n.tries, n.msg(), m.note_to(&n)), ("v1", "fix it", 0, "t:v1:mi-M1-r1".to_string(), "t0".to_string()), "to nobody named is to the orchestrator");
+        m.delivered("M1-r1"); assert!(m.outbox.is_empty() && m.told == ["M1-r1"] && m.noted("M1-r1"));
+        assert!(!m.note("M1-r1", "", "v1", "fix it"), "delivered, it is not queued again"); m.delivered("M1-r1"); assert_eq!(m.told.len(), 1);
+        // a long text is cut, a named thread is kept, and only the newest keys are remembered
+        assert!(m.note("long", "t9", "v1", &"x".repeat(NOTE_MAX + 5))); assert_eq!((m.outbox[0].text.chars().count(), m.note_to(&m.outbox[0])), (NOTE_MAX, "t9".to_string()));
+        for i in 0..TOLD_KEEP + 3 { m.delivered(&format!("k{i}")) }
+        assert_eq!(m.told.len(), TOLD_KEEP); assert!(!m.noted("M1-r1") && !m.noted("k2") && m.noted("k3") && m.noted(&format!("k{}", TOLD_KEEP + 2)));
+    }
+    #[test] fn a_note_is_due_again_only_after_the_gap_and_lost_after_five() {
+        let mut m = demo(); m.submit().unwrap(); m.approve().unwrap(); m.note("k", "", "v1", "text");
+        assert_eq!(m.due(100).len(), 1, "a new note goes at once"); m.tried("k", 100); assert_eq!(m.outbox[0].msg(), "t:v1:mi-k", "the first try keeps the id a note always had");
+        assert!(m.due(100 + NOTE_GAP_S - 1).is_empty() && m.due(100 + NOTE_GAP_S).len() == 1, "the next try waits for the gap");
+        m.tried("k", 300); assert_eq!(m.outbox[0].msg(), "t:v1:mi-k-2", "a resend has its own id");
+        for i in 3..=NOTE_TRIES { assert!(m.lost(u64::MAX).is_none(), "it has tries left"); m.tried("k", 300 + i as u64) }
+        let last = 300 + NOTE_TRIES as u64; assert_eq!((m.outbox[0].tries, m.outbox[0].at), (NOTE_TRIES, last)); assert!(m.due(u64::MAX).is_empty(), "five tries, no sixth");
+        assert!(m.lost(last + NOTE_GAP_S - 1).is_none(), "the last try has its time too"); assert_eq!(m.lost(last + NOTE_GAP_S).map(|n| n.key), Some("k".to_string()));
+        m.gave_up("k"); assert!(m.lost(u64::MAX).is_none() && m.told == ["lost-k"] && m.outbox.len() == 1 && !m.note("k", "", "v1", "text"), "said once, and it stays owed");
+        // the person resumes the mission: the note has its tries again, and a second loss is said again
+        m.pause("could not reach thread t0 with note k").unwrap(); m.resume().unwrap();
+        assert_eq!((m.outbox[0].tries, m.outbox[0].sent, m.due(0).len()), (0, NOTE_TRIES, 1)); assert!(m.told.is_empty());
+        m.tried("k", 0); assert_eq!(m.outbox[0].msg(), format!("t:v1:mi-k-{}", NOTE_TRIES + 1), "no message id is used twice");
+        for i in 1..NOTE_TRIES { m.tried("k", i as u64) } assert!(m.lost(u64::MAX).is_some());
+        // one that arrived after all is not lost
+        m.delivered("k"); assert!(m.lost(u64::MAX).is_none() && m.due(u64::MAX).is_empty() && m.told == ["k"]);
+    }
+    #[test] fn an_old_mission_reads_back_with_an_empty_outbox() {
+        let small: Mission = serde_json::from_str(r#"{"id":"m2","roles":{"validator":{"provider":"claude"}}}"#).unwrap(); assert!(small.outbox.is_empty() && small.told.is_empty());
+        let n: Note = serde_json::from_str(r#"{"key":"M1-r1"}"#).unwrap(); assert_eq!((n.key.as_str(), n.to.as_str(), n.tries, n.at), ("M1-r1", "", 0, 0));
+        let mut m = demo(); m.note("M1-r1", "", "v1", "fix it"); m.tried("M1-r1", 7); m.delivered("gone");
+        let text = serde_json::to_string(&m).unwrap(); assert!(text.contains("\"outbox\":[{\"key\":\"M1-r1\",\"to\":\"\",\"from\":\"v1\",\"text\":\"fix it\",\"tries\":1,\"sent\":1,\"at\":7}]") && text.contains("\"told\":[\"gone\"]"), "{text}");
+        assert_eq!(serde_json::from_str::<Mission>(&text).unwrap(), m);
+    }
+    #[test] fn a_failed_validation_owes_the_orchestrator_one_note_and_planned_fixes_answer_it() {
+        let mut m = demo(); m.max_rounds = 1; m.submit().unwrap(); m.approve().unwrap(); for id in ["s1", "bom", "s2"] { run(&mut m, id) }
+        assert!(!m.note_fix("M1", "v1", "too early"), "nothing failed yet");
+        m.validated("M1", vec!["erc_zero".into()]).unwrap();
+        assert!(m.note_fix("M1", "v1", " The pin floats. ") && !m.note_fix("M1", "v1", "again"), "one note for the round"); let n = m.outbox[0].clone();
+        assert_eq!((n.key.as_str(), n.to.as_str(), n.msg()), ("M1-r1", "", "t:v1:mi-M1-r1".to_string())); assert_eq!(fix_key("M1", 1), "M1-r1");
+        assert!(n.text.contains("Milestone M1 failed its validation (fix round 1 of 1): erc_zero.\n\nThe pin floats.\n\nPlan the fixes with `mission_fix`"), "{}", n.text);
+        assert!(m.add_fix("M1", vec![task("f1", "nobody", &[], &[], &[])]).is_err() && m.outbox.len() == 1, "a bad fix plan answers nothing");
+        m.add_fix("M1", vec![task("f1", "schematic", &[], &[], &[])]).unwrap();
+        assert!(m.outbox.is_empty() && m.noted("M1-r1"), "the fixes are planned: the note that asked for them is not sent later");
+        // out of rounds the person decides, and a milestone that passed owes nothing
+        run(&mut m, "f1"); m.validated("M1", vec!["erc_zero".into()]).unwrap(); assert_eq!(m.state, State::Paused);
+        assert!(!m.note_fix("M1", "v2", "still") && m.outbox.is_empty());
+        m.resume().unwrap(); m.add_fix("M1", vec![task("f2", "schematic", &[], &[], &[])]).unwrap(); run(&mut m, "f2"); m.validated("M1", vec![]).unwrap();
+        assert!(!m.note_fix("M1", "v3", "") && m.outbox.is_empty());
+        // notes longer than a note holds are cut, the note says so, and the instruction that ends it is kept
+        let mut long = demo(); long.submit().unwrap(); long.approve().unwrap(); for id in ["s1", "bom", "s2"] { run(&mut long, id) }
+        long.validated("M1", vec!["erc_zero".into()]).unwrap(); assert!(long.note_fix("M1", "v1", &"y".repeat(NOTE_MAX * 2)));
+        let t = &long.outbox[0].text; assert!(t.chars().count() <= NOTE_MAX && t.contains("Backplane cut the notes here") && t.ends_with("Do not make the fixes yourself."), "{}", t.chars().count());
+    }
+    fn ran(name: &str, result: &str) -> Ran { Ran { name: name.into(), how: "kicad_edit run_erc".into(), result: result.into(), evidence: "0 errors".into() } }
+    #[test] fn a_report_needs_a_summary_and_a_writer_needs_a_check() {
+        let good = Report { summary: "Drew the rail.".into(), checks: vec![ran("erc", "pass")], ..Default::default() };
+        assert_eq!(good.check(true), Ok(()));
+        assert_eq!(Report { summary: "  ".into(), ..good.clone() }.check(true).unwrap_err(), "a report needs `summary`: what you did, in a few sentences");
+        let bare = Report { summary: "Read the board.".into(), ..Default::default() };
+        assert_eq!(bare.check(true).unwrap_err(), "a report needs at least one check you ran: {name, how, result, evidence}"); assert_eq!(bare.check(false), Ok(()), "a read-only task may have run none");
+        assert_eq!(Report { checks: vec![ran("erc", "ok")], ..good.clone() }.check(true).unwrap_err(), "check erc: result must be pass, fail or not_run");
+        assert!(Report { checks: vec![ran(" ", "pass")], ..good.clone() }.check(false).unwrap_err().contains("a check has no name"));
+        for r in RESULTS { assert_eq!(Report { checks: vec![ran("erc", r)], ..good.clone() }.check(true), Ok(()), "{r}") }
+        // every limit says what it is and what to do about it
+        let bad = |f: &dyn Fn(&mut Report)| { let mut r = good.clone(); f(&mut r); r.check(true).unwrap_err() };
+        assert!(bad(&|r| r.summary = "x".repeat(REPORT_SUMMARY + 1)).contains("the summary is too long (2001 characters, at most 2000)"));
+        assert!(bad(&|r| r.checks = vec![ran("erc", "pass"); REPORT_CHECKS + 1]).contains("at most 12 checks (13 given)"));
+        assert!(bad(&|r| r.values = (0..=REPORT_VALUES).map(|i| (format!("k{i}"), "v".to_string())).collect()).contains("at most 24 values (25 given)"));
+        assert!(bad(&|r| r.issues = vec!["open".into(); REPORT_ISSUES + 1]).contains("at most 6 open issues (7 given)"));
+        assert!(bad(&|r| r.issues = vec!["short".into(), "y".repeat(REPORT_ISSUE + 1)]).contains("issue 2 is too long (241 characters, at most 240)"));
+        let long = bad(&|r| r.checks[0].evidence = "e".repeat(REPORT_MAX));
+        assert!(long.starts_with("the report is too long (") && long.ends_with(" characters, at most 6000): shorten the evidence"), "{long}");
+        let full = Report { summary: "x".repeat(REPORT_SUMMARY), issues: vec!["y".repeat(REPORT_ISSUE); REPORT_ISSUES], ..good.clone() }; assert_eq!(full.check(true), Ok(()), "at a limit is within it");
+    }
+    #[test] fn a_report_is_read_from_what_the_agent_gave() {
+        let r = Report::from_args(&serde_json::json!({"summary":" Measured the outline. ","checks":[{"name":" outline ","how":"measured it","result":"Not run","evidence":7}, "erc"],
+            "values":{"width_mm":40,"height_mm":"30.0 ","ratio":1.5,"none":null," ":"x"},"issues":[" The holes are not placed. ", "", 3],"files":"board.kicad_pcb"}));
+        assert_eq!(r.summary, "Measured the outline.");
+        assert_eq!(r.checks, [Ran { name: "outline".into(), how: "measured it".into(), result: "not_run".into(), evidence: "7".into() }, Ran { name: "erc".into(), ..Default::default() }]);
+        assert_eq!(r.values.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>(), ["height_mm=30.0", "ratio=1.5", "width_mm=40"], "a number is kept as its text, and nothing is kept for no name or no value");
+        assert_eq!((r.issues.clone(), r.files.clone()), (vec!["The holes are not placed.".to_string(), "3".to_string()], vec!["board.kicad_pcb".to_string()]));
+        assert_eq!(r.check(true).unwrap_err(), "check erc: result must be pass, fail or not_run", "a check given as a bare name says what it lacks");
+        assert_eq!(Report::from_args(&serde_json::json!({"checks":{"name":"erc","result":"pass"}})).checks, [Ran { name: "erc".into(), result: "pass".into(), ..Default::default() }], "one check given without its list is still that check");
+        // nothing given is an empty report, which `check` refuses; and a report is kept as JSON and reads back the same
+        assert_eq!(Report::from_args(&serde_json::json!({"checks":"all of them","values":[1],"issues":{"a":1}})), Report::default()); assert_eq!(Report::from_args(&Value::Null), Report::default());
+        assert!(Report::default().check(false).is_err());
+        let text = serde_json::to_string(&r).unwrap(); assert_eq!(serde_json::from_str::<Report>(&text).unwrap(), r);
+        assert_eq!(serde_json::from_str::<Report>(r#"{"summary":"s"}"#).unwrap(), Report { summary: "s".into(), ..Default::default() });
+    }
+    #[test] fn a_report_replaces_the_first_while_the_task_runs_and_is_refused_after() {
+        let mut m = demo(); m.submit().unwrap(); m.approve().unwrap();
+        assert_eq!(m.reported("s1", vec![]).unwrap_err(), "task s1 is not at work"); assert_eq!(m.reported("nope", vec![]).unwrap_err(), "no task nope");
+        m.started("s1", "t1").unwrap(); let before = m.next();
+        m.reported("s1", vec!["C4 has no footprint".into(), "R2 is a guess".into()]).unwrap();
+        assert!(m.task("s1").unwrap().reported && m.task("s1").unwrap().issues.len() == 2); assert_eq!(issue_id("s1", 2), "s1#2");
+        m.reported("s1", vec!["R2 is a guess".into()]).unwrap(); assert_eq!(m.task("s1").unwrap().issues, ["R2 is a guess"], "the second report replaces the first");
+        assert_eq!(m.next(), before, "a report starts nothing and passes nothing");
+        // paused, a task at work still reports, as it still ends; ended, its result stands
+        m.pause("you paused it").unwrap(); m.reported("s1", vec![]).unwrap(); assert!(m.task("s1").unwrap().reported && m.task("s1").unwrap().issues.is_empty()); m.resume().unwrap();
+        m.ended("s1", true, 5).unwrap(); assert_eq!(m.reported("s1", vec!["late".into()]).unwrap_err(), "task s1 has already ended"); assert!(m.task("s1").unwrap().reported && m.task("s1").unwrap().issues.is_empty());
+        // a failed run's report is not the next run's
+        m.started("bom", "t2").unwrap(); m.reported("bom", vec!["no stock".into()]).unwrap(); m.ended("bom", false, 1).unwrap();
+        assert_eq!(m.reported("bom", vec![]).unwrap_err(), "task bom has already ended"); m.retry("bom").unwrap();
+        assert!(!m.task("bom").unwrap().reported && m.task("bom").unwrap().issues.is_empty());
+        // a fix task has reported nothing, whatever its JSON said; and a task kept before reports existed reads back
+        let mut f = demo(); f.submit().unwrap(); f.approve().unwrap(); for id in ["s1", "bom", "s2"] { run(&mut f, id) } f.validated("M1", vec!["erc_zero".into()]).unwrap();
+        f.add_fix("M1", vec![Task { reported: true, issues: vec!["x".into()], ..task("f1", "schematic", &[], &[], &[]) }]).unwrap();
+        assert!(!f.task("f1").unwrap().reported && f.task("f1").unwrap().issues.is_empty());
+        let old: Task = serde_json::from_str(r#"{"id":"a","role":"r"}"#).unwrap(); assert!(!old.reported && old.issues.is_empty());
     }
 }
