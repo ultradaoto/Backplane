@@ -1413,9 +1413,10 @@ impl Render for Backplane {
         if self.screens.popup_off.as_ref().is_some_and(|(d, c)| d != text || *c != caret) {
             self.screens.popup_off = None;
         }
-        self.screens.popup_shut = self.screens.popup_off.is_some()
-            || !crate::screens::popup_matches_editor(thread, text, caret);
-        let skills = thread["skills"].as_array();
+        let box_th = crate::screens::box_thread(&self.selected, self.project_page.is_some());
+        let skills = crate::screens::effective_popup_skills(thread, self.screens.popup_fast.as_ref(), box_th, text, caret);
+        self.screens.popup_shut = self.screens.popup_off.is_some() || skills.is_none();
+        let skills = skills.filter(|_| !self.screens.popup_shut);
         // the highlighted row starts at the first for each new set of rows; the composer is told so Up/Down/Tab drive the popup while it shows
         { let key = self.popup_rows().join("\u{1f}"); if key != self.screens.popup_key { self.screens.popup_key = key; self.screens.popup_ix = 0; self.screens.popup_scroll.scroll_to_item(0); } }
         let popup_ix = self.screens.popup_ix.min(skills.map_or(0, |s| s.len()).saturating_sub(1));
@@ -1998,13 +1999,13 @@ impl Render for Backplane {
             .children(crate::perf::mark("over"))
             // Settings over the whole window: its dialog is sized from the window (settings::fit), so it must not sit in the thread column
             // (its words selectable: `with_sel`)
-            .children({ let reg = self.screens.reg.clone(); crate::screens::settings::with_sel(&reg, "settings", || crate::screens::settings::view(cx, light, &self.screens.fields, &self.data["settings"], &self.screens.settings_focus, &self.screens.settings_ui, &self.local, &self.screens.acct, crate::screens::settings::fit(f32::from(window.viewport_size().width), f32::from(window.viewport_size().height)),&self.hubs,self.screens.offers.on_home.as_deref())) })
+            .children({ let reg = self.screens.reg.clone(); crate::screens::settings::with_sel(&reg, "settings", || crate::screens::settings::view(cx, light, &self.screens.fields, &self.data["settings"], &self.screens.settings_focus, &self.screens.settings_ui, &self.local, &self.screens.acct, &self.screens.term, crate::screens::settings::fit(f32::from(window.viewport_size().width), f32::from(window.viewport_size().height)),&self.hubs,self.screens.offers.on_home.as_deref())) })
             .children(crate::screens::thread_context::view(&self.screens.thread_context, cx, light, window.viewport_size()))
             .children(crate::screens::improvements::view(cx, light, &self.screens.imp))
             .children(crate::screens::focus::view(cx, light, &self.screens.focus))
             .children(crate::screens::improvements::indicator(cx, light, &self.screens.imp))
             .children(crate::screens::padview::view(cx, window, light, &self.local, &mut self.screens.pad, &mut ctl))
-            .children({ let reg = self.screens.reg.clone(); crate::screens::settings::with_sel(&reg, "setup", || crate::screens::onboard::view(cx, light, &self.screens.fields, &self.data["tour"], &self.screens.acct, &self.screens.setup_focus, &self.screens.setup.scroll, f32::from(window.viewport_size().width), &self.error)) })
+            .children({ let reg = self.screens.reg.clone(); crate::screens::settings::with_sel(&reg, "setup", || crate::screens::onboard::view(cx, light, &self.screens.fields, &self.data["tour"], &self.screens.acct, &self.screens.term, &self.screens.setup_focus, &self.screens.setup.scroll, f32::from(window.viewport_size().width), &self.error)) })
             .children({ let title = crate::screens::badge::from_machine(&self.data["thread"]["mark"], &string(&self.data["thread"], "title")); crate::screens::term::view(cx, window, light, &self.local, &title, &self.screens.term, if self.screens.side_shown { self.local.sidebar_px as f32 } else { crate::screens::viewer::STRIP_W }) })
             // a 0.14 home coming across: over setup and everything else of the window
             // the keys sheet, over setup too (? and F1 work there)
@@ -2449,7 +2450,8 @@ pub(crate) fn home_away_line(home: &Value) -> Option<(String, bool)> {
             let s = if !note.is_empty() {
                 crate::i18n::tf("home.move.failed.note", &[("note", note.into())])
             } else {
-                crate::i18n::tr("home.move.failed").to_string()
+                // by key, like its siblings: tr() looks English text up, and a key is no message's English
+                crate::i18n::tf("home.move.failed", &[])
             };
             return Some((s, true));
         }
@@ -2644,6 +2646,11 @@ mod home_tests {
         /* i18n-ok: test */ assert_eq!(mv, Some(("Moving Uberbot to laptop: copying".into(), false)));
         let fail = home_away_line(&json!({"kind":"peer","name":"desktop","online":true,"moving":{"to":"laptop","state":"failed","note":"disk full"}}));
         /* i18n-ok: test */ assert_eq!(fail, Some(("Uberbot did not move: disk full".into(), true)));
+        // a failed move with no note says its message, not the raw key: the bare banner goes through the catalog (tf by key)
+        let bare = home_away_line(&json!({"kind":"peer","name":"desktop","online":true,"moving":{"to":"laptop","state":"failed","note":""}}));
+        /* i18n-ok: test */ assert_eq!(bare, Some(("Uberbot did not move".into(), true)));
+        let ja = crate::i18n::with_lang("ja", || home_away_line(&json!({"kind":"peer","name":"desktop","online":true,"moving":{"to":"laptop","state":"failed","note":""}})));
+        /* i18n-ok: test */ assert_eq!(ja, Some(("Uberbot は移動しませんでした".into(), true)), "the bare failed banner is translated, not the raw key");
     }
 
     #[test]

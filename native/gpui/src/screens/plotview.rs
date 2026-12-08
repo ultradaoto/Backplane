@@ -692,20 +692,40 @@ pub fn outline(poly: &[f32], v: &View, w: f32, h: f32, out: &mut Vec<(f32, f32)>
     while out.len() > 1 { let (f, l) = (out[0], out[out.len() - 1]); if (f.0 - l.0).abs() < FINE && (f.1 - l.1).abs() < FINE { out.pop(); } else { break } }
 }
 
-/// A tap at window position `at` on canvas `slot`: the piece under it is lit and its info asked of the hub (the answer is the card), or, on nothing, the card goes.
+/// Resolve what a tap should select given the currently picked piece, whether a probe is active, and the hit under the cursor.
+/// Re-clicking the exact same piece (matching geometry, not just shared net/layer info index) toggles it off, clicking a different
+/// segment of the same trace switches selection to that segment, and clicking open copper-pour space while something is already
+/// selected clears the selection instead of trapping the user on a full-board GND/power plane.
+pub fn resolve_tap(prev_picked: Option<&super::plot::Pick>, prev_has_probe: bool, found: Option<super::plot::Pick>) -> Option<super::plot::Pick> {
+    let p = found?;
+    if prev_picked == Some(&p) { return None }
+    if (prev_picked.is_some() || prev_has_probe) && p.is_zone() { return None }
+    Some(p)
+}
+
+/// A tap at window position `at` on canvas `slot`: the piece under it is lit and its info asked of the hub (the answer is the card), or, on nothing
+/// (or a toggle-off / empty-plane click while selected), the selection and probe clear.
 pub fn tap_at(app: &mut Backplane, slot: usize, key: &str, off: u32, at: (f32, f32), view: Option<View>, bounds: Option<Bounds<Pixels>>) {
     let (Some(v), Some(b)) = (view, bounds) else { return };
     let (w, h) = (f32::from(b.size.width), f32::from(b.size.height));
     let (x, y) = v.to_plot(at.0 - f32::from(b.origin.x), at.1 - f32::from(b.origin.y), w, h);
     let found = app.screens.plot.frame_for(key).and_then(|f| super::plot::hit(f, x, y, 14. / v.scale, off));
+    let prev_picked = app.screens.pv(slot).picked.clone();
+    let has_hub_probe = app.data["thread"]["viewer"]["probe"].as_str().map_or(false, |p| !p.is_empty());
+    let prev_has_probe = has_hub_probe || !app.screens.pv(slot).lit.is_empty();
+    let next = resolve_tap(prev_picked.as_ref(), prev_has_probe, found);
     let pv = app.screens.pv(slot); pv.card = None;
     for pv in app.screens.plots.mounted() { pv.lit.clear(); }
     let pv = app.screens.pv(slot);
-    match found {
+    match next {
         Some(p) => { let req = serde_json::json!({"key": key, "at": p.chunk, "idx": p.info}); pv.picked = Some(p); app.screens.pick_slot = Some(slot);
             if slot >= 3 { dock_request(app, slot, "pick", req); }
             else { let _ = app.tx.try_send(Command::Rpc("kicad.info".into(), crate::screens::settings::Secret(req), "pick")); } }
-        None => { pv.picked = None; if app.data["thread"]["viewer"]["probe"].as_str().map_or(false, |p| !p.is_empty()) { keep_probe(app, None); } }
+        None => {
+            pv.picked = None;
+            for p in app.screens.plots.mounted() { p.probe_at = format!("{key}\u{1}"); }
+            if prev_has_probe || prev_picked.is_some() { keep_probe(app, None); }
+        }
     }
 }
 
@@ -822,7 +842,8 @@ fn paint_plan(window: &mut Window, d: &serde_json::Value, v: &View, o: Point<Pix
     }
 }
 
-/// The tapped piece over everything: a stroke in a bright colour, a fill or a dot outlined in it.
+/// The tapped piece over everything: a stroke in a bright colour, a small fill or dot outlined in it, or a large copper pour / zone as a clean
+/// translucent fill (stroking a keyhole-bridged copper pour outline would illuminate every internal anti-pad slit edge across the board).
 fn paint_lit(window: &mut Window, p: &super::plot::Pick, v: &View, o: Point<Pixels>, w: f32, h: f32) {
     let pts: Vec<(f32, f32)> = p.pts.chunks_exact(2).map(|q| v.to_px(q[0], q[1], w, h)).collect();
     if pts.is_empty() { return }
@@ -841,6 +862,17 @@ fn paint_lit(window: &mut Window, p: &super::plot::Pick, v: &View, o: Point<Pixe
         for path in ps { window.paint_path(path, col); }
         return
     }
+    if p.is_zone() {
+        let mut simp = Vec::new();
+        outline(&p.pts, v, w, h, &mut simp);
+        if simp.len() >= 3 {
+            let mut pb = PathBuilder::fill();
+            for (i, q) in simp.iter().enumerate() { let q = point(o.x + px(q.0), o.y + px(q.1)); if i == 0 { pb.move_to(q) } else { pb.line_to(q) } }
+            pb.close();
+            if let Ok(path) = pb.build() { let zcol: Hsla = rgba(0xffe06644).into(); window.paint_path(path, zcol); }
+        }
+        return
+    }
     let mut pb = PathBuilder::stroke(px(2.5));
     for (i, q) in pts.iter().enumerate() { let q = point(o.x + px(q.0), o.y + px(q.1)); if i == 0 { pb.move_to(q) } else { pb.line_to(q) } }
     if p.kind == 0 { if let Some(f) = pts.first() { pb.line_to(point(o.x + px(f.0), o.y + px(f.1))); } }
@@ -849,16 +881,21 @@ fn paint_lit(window: &mut Window, p: &super::plot::Pick, v: &View, o: Point<Pixe
 
 /// The canvas for a frame; its size comes from the layout, the camera from `Screens.plotview`.
 /// `slot` is the camera this canvas drives: 0 the Board/Schematic page, 1 and 2 a Split's schematic and board panes (`Screens::pv`).
-pub fn canvas_el(cx: &mut Context<Backplane>, slot: usize, focus: Option<FocusHandle>, light: bool, frame: &Frame, view: Option<View>, masks: crate::viewers::layers::Masks) -> AnyElement {
+pub fn canvas_el(cx: &mut Context<Backplane>, slot: usize, focus: Option<FocusHandle>, light: bool, gerbers: bool, frame: &Frame, view: Option<View>, masks: crate::viewers::layers::Masks) -> AnyElement {
     let c = |n: &str| theme::color(light, n);
     let chunks = frame.chunks.clone(); let fkey = frame.key.clone();
+    let net_color = crate::viewers::layers::is_net_color(&fkey);
     // the hub's masks decide which chunks are drawn, dimmed, and which one is painted last
     let order = crate::viewers::layers::plan(&chunks.iter().map(|c| c.layer).collect::<Vec<_>>(), &masks);
     let this = cx.entity();
-    let (key, off) = (frame.key.clone(), masks.off); let (key2, key3) = (key.clone(), key.clone());
+    let (key, off) = (frame.key.clone(), masks.off); let (key2, key3, key_kbd) = (key.clone(), key.clone(), key.clone());
     let bg = crate::viewers::ae_theme::canvas_bg(light, &fkey);
     // a probe: the rest dims towards the canvas's ground, and what it lights gets an edge in the text's colour (light on the dark ground, dark on the light)
-    let (dim, edge): (Hsla, Hsla) = ({ let mut d = bg; d.a = PROBE_DIM; d.into() }, { let mut e = c("text"); e.a = 0.77; e.into() });
+    let (dim, edge): (Hsla, Hsla) = if net_color {
+        ({ let mut d = rgb(0x000000); d.a = PROBE_DIM; d.into() }, { let mut e = rgb(0x00ffff); e.a = 0.92; e.into() })
+    } else {
+        ({ let mut d = bg; d.a = PROBE_DIM; d.into() }, { let mut e = c("text"); e.a = 0.77; e.into() })
+    };
     let el = canvas(|b, _, _| b, move |_, b, window, cx| {
         let (w, h) = (f32::from(b.size.width), f32::from(b.size.height));
         this.update(cx, |app, _| { app.screens.pv(slot).bounds = Some(b); });
@@ -923,7 +960,7 @@ pub fn canvas_el(cx: &mut Context<Backplane>, slot: usize, focus: Option<FocusHa
             if let Some(p) = &lit { paint_lit(window, p, &v, b.origin, w, h); }
             // the routing plan's bands and regions over the board, read-only (the hub's mgmt.plan data; steering is in KiCad), only while the Plan panel is
             // open: drawn always, a proposed plan's grey corridors covered the board with nothing saying what they were or how to hide them (Nov 16)
-            if fkey.starts_with("0|") { let draw = this.update(cx, |app, _| if plan_shown(&app.screens.mgmt.peek()) { app.screens.mgmt.data("plan")["draw"].clone() } else { serde_json::Value::Null }); if !draw.is_null() { paint_plan(window, &draw, &v, b.origin, w, h); } }
+            if fkey.starts_with("0|") || fkey.starts_with("5|") { let draw = this.update(cx, |app, _| if plan_shown(&app.screens.mgmt.peek()) { app.screens.mgmt.data("plan")["draw"].clone() } else { serde_json::Value::Null }); if !draw.is_null() { paint_plan(window, &draw, &v, b.origin, w, h); } }
         });
         if let Some(t0) = t0 {
             let ms = t0.elapsed().as_secs_f32() * 1000.0;
@@ -933,9 +970,14 @@ pub fn canvas_el(cx: &mut Context<Backplane>, slot: usize, focus: Option<FocusHa
         // (a paint of the plot that was on show at the press is not it: the press asked for another)
         this.update(cx, |app, _| { if app.screens.plot_click.as_ref().map_or(false, |c| c.1 != fkey) { let (t, _) = app.screens.plot_click.take().unwrap(); app.m("plot_painted", serde_json::json!({"ms": (t.elapsed().as_secs_f64() * 1e6).round() / 1e3, "key": fkey.clone(), "chunks": chunks.len()})); } });
     }).size_full();
-    div().id(SharedString::from(format!("plot-{slot}"))).flex_1().min_h_0().bg(bg).child(el)
+    div().id(SharedString::from(format!("plot-{slot}"))).flex_1().min_h_0().bg(if net_color { rgb(0x000000) } else { bg }).child(el)
         .when_some(focus, |d, f| d.track_focus(&f).key_context("Viewer Plot").on_key_down(cx.listener(move |this, e: &KeyDownEvent, _, cx| {
-            // keys on the plot: arrows move the view, + and - zoom at the centre, 0 or Home fits again, Escape puts the tapped piece away
+            // keys on the plot: arrows move the view, + and - zoom at the centre, 0 or Home fits again, N toggles Net-Color / PDN on Boards, Escape puts the tapped piece away
+            let km = crate::mousecfg::mods(&e.keystroke.modifiers);
+            if e.keystroke.key.as_str() == "n" && !km.ctrl && !km.alt && !e.keystroke.modifiers.platform && crate::viewers::layers::supports_net_color(&key_kbd, gerbers) {
+                let _ = this.tx.try_send(Command::Action("view-net-color".into(), String::new()));
+                cx.notify(); return
+            }
             let pv = this.screens.pv(slot);
             let (Some(v), Some(b)) = (pv.view, pv.bounds) else { return };
             let (w, h) = (f32::from(b.size.width), f32::from(b.size.height));
@@ -1032,14 +1074,36 @@ fn plot_down(this: &mut Backplane, slot: usize, e: &MouseDownEvent, window: &mut
     pv.down = scheme.selects(b, m).then_some(at);
     super::follow::person_input(this, slot); cx.notify();
 }
-/// A button came up: a press and release within 4 px of a selecting button is a tap, a double-click of it fits the plot again.
+/// Only double-clicking empty off-board background resets the camera to fit; double-clicking a trace, pad, via, or zone on the board
+/// must never yank the zoom all the way out.
+pub fn should_double_click_fit(selecting: bool, click_count: usize, is_tap: bool, hit_anything: bool) -> bool {
+    selecting && click_count >= 2 && is_tap && !hit_anything
+}
+
+/// A button came up: a press and release within 4 px of a selecting button is a tap; double-clicking empty off-board background fits the plot again.
 fn plot_up(this: &mut Backplane, slot: usize, key: &str, off: u32, e: &MouseUpEvent, cx: &mut Context<Backplane>) {
     if this.screens.pv(slot).drag_btn != Some(e.button) { return }
     let up = (f32::from(e.position.x), f32::from(e.position.y));
     let selecting = crate::mousecfg::plot().selects(crate::mousecfg::button(e.button).unwrap_or(crate::mouse::Button::Left), crate::mouse::Mods::NONE);
-    if selecting && e.click_count >= 2 { let pv = this.screens.pv(slot); pv.down = None; pv.drag = None; pv.drag_act = None; pv.view = None; cx.notify(); return }
     let (tap, view, bounds) = { let pv = this.screens.pv(slot); pv.drag = None; pv.drag_act = None; pv.drag_btn = None; (pv.down.take().filter(|d| (d.0 - up.0).abs() < 4. && (d.1 - up.1).abs() < 4.), pv.view, pv.bounds) };
-    if tap.is_some() { tap_at(this, slot, key, off, up, view, bounds); }
+    if tap.is_some() {
+        let hit_anything = if selecting && e.click_count >= 2 {
+            match (view, bounds) {
+                (Some(v), Some(b)) => {
+                    let (w, h) = (f32::from(b.size.width), f32::from(b.size.height));
+                    let (x, y) = v.to_plot(up.0 - f32::from(b.origin.x), up.1 - f32::from(b.origin.y), w, h);
+                    this.screens.plot.frame_for(key).and_then(|f| super::plot::hit(f, x, y, 14. / v.scale, off)).is_some()
+                }
+                _ => false,
+            }
+        } else { false };
+        if should_double_click_fit(selecting, e.click_count, true, hit_anything) {
+            this.screens.pv(slot).view = None;
+            cx.notify();
+            return;
+        }
+        tap_at(this, slot, key, off, up, view, bounds);
+    }
     cx.notify();
 }
 
@@ -1171,7 +1235,7 @@ pub fn probe_one(app: &mut Backplane, slot: usize, key: &str, card: &super::plot
     if key.is_empty() { return }
     let get = |k: &str| card.rows.iter().find(|r| r.0 == k).map(|r| r.1.clone()).filter(|v| !v.is_empty());
 
-    let board = |k: &str| k.starts_with("0|");
+    let board = |k: &str| k.starts_with("0|") || k.starts_with("5|");
     // (a schematic pin names its part as `symbol`: the part is probed)
     let net = get("net").and_then(|n| if board(key) { Some(n) } else if board(&card.src) { Some(format!("{}\u{1}{n}", card.src)) } else { None });
     // (a pin or a symbol is its part; a wire, label or junction is its connection)
@@ -1928,5 +1992,30 @@ mod tests {
         let s_fit = (1200.0 / sw).min(900.0 / sh) * 0.92;
         render_one("gpui_sch_zoom6x_u2_dark", &sch, View { cx: sb[0] + sw * 0.695, cy: sb[1] + sh * 0.505, scale: s_fit * 6.0 }, false);
         render_one("gpui_sch_zoom6x_u2_light", &sch, View { cx: sb[0] + sw * 0.695, cy: sb[1] + sh * 0.505, scale: s_fit * 6.0 }, true);
+    }
+    #[test] fn resolve_tap_toggles_off_same_piece_and_clears_on_background_zone() {
+        let trace = super::super::plot::Pick { chunk: 1, info: 7, layer: 12, area: 1_200, kind: 1, pts: vec![0., 0., 1000., 0.], r: 75. };
+        let gnd_zone = super::super::plot::Pick { chunk: 0, info: 1, layer: 5, area: 4_000_000, kind: 0, pts: vec![0., 0., 20000., 0., 20000., 20000., 0., 20000.], r: 0. };
+        // Fresh board: clicking trace picks trace; clicking zone directly picks zone.
+        assert_eq!(resolve_tap(None, false, Some(trace.clone())).map(|p| p.info), Some(7));
+        assert_eq!(resolve_tap(None, false, Some(gnd_zone.clone())).map(|p| p.info), Some(1));
+        // Re-clicking the exact same trace segment or same zone toggles selection off cleanly.
+        assert!(resolve_tap(Some(&trace), true, Some(trace.clone())).is_none());
+        assert!(resolve_tap(Some(&gnd_zone), true, Some(gnd_zone.clone())).is_none());
+        // Clicking a DIFFERENT segment of the SAME trace (same chunk + same info, different geometry) selects that segment instead of toggling out.
+        let trace_next_seg = super::super::plot::Pick { pts: vec![1000., 0., 2000., 1000.], ..trace.clone() };
+        assert_eq!(resolve_tap(Some(&trace), true, Some(trace_next_seg.clone())), Some(trace_next_seg));
+        // With a trace selected (or any probe active), clicking empty copper-pour space clears instead of getting stuck on GND.
+        assert!(resolve_tap(Some(&trace), true, Some(gnd_zone.clone())).is_none());
+        assert!(resolve_tap(None, true, Some(gnd_zone)).is_none());
+        // Clicking a different trace switches selection straight to the new trace.
+        let trace2 = super::super::plot::Pick { chunk: 1, info: 9, ..trace.clone() };
+        assert_eq!(resolve_tap(Some(&trace), true, Some(trace2)).map(|p| p.info), Some(9));
+    }
+    #[test] fn double_click_on_board_piece_never_resets_zoom_while_off_board_does() {
+        assert!(!should_double_click_fit(true, 2, true, true), "double-clicking a trace/pad/zone on the board must keep zoom");
+        assert!(should_double_click_fit(true, 2, true, false), "double-clicking empty off-board background still fits");
+        assert!(!should_double_click_fit(true, 1, true, false), "single click off-board clears selection without fitting");
+        assert!(!should_double_click_fit(true, 2, false, false), "drag release never triggers double-click fit");
     }
 }
