@@ -2,7 +2,6 @@
 //! `working` and `phase`, computed from `state::State` for a thread with no asks, task links, queue, background rows or
 //! launch (`plain_signal` is `signal::own` for exactly that case). `None`: a case this does not compute (a failed or stopped turn, a stalled thread,
 //! a forked thread whose fork record a lean State may have dropped): the caller refuses it, retryably.
-use crate::shelf::{shelf_of, Shelf};
 use crate::signal;
 use crate::state::{Override, State, Turn};
 use serde_json::{json, Map, Value};
@@ -52,20 +51,11 @@ pub fn menu(id: &str, snoozed: bool) -> Vec<Value> {
     ]
 }
 
-/// The thread's signal: its own turn and shelf alone when it has no asks, task links, queue, background rows, launch or pending, else the hub's
-/// whole index (signal::index flows bits from children; O(threads), so only for the threads that need it)
+/// The thread's signal, computed in O(reachable descendants) via `signal::of_thread` (`PebbleIndex`).
 fn plain_signal(st: &State, id: &str) -> Option<u8> {
     let t = st.threads.get(id)?;
     if t.deleted { return None }
-    let linked = t.pending > 0 || st.queue.get(id).map_or(false, |q| !q.is_empty())
-        || ["bg", "watch", "auth.wait", "order.wait", "launch"].iter().any(|k| st.settings.get(&format!("{k}.{id}")).map_or(false, |v| !v.is_empty()))
-        || crate::state::visible::secret_asks(st, id)
-        || st.asks.values().any(|(th, _)| th == id) || st.tasks.values().any(|(p, c, _, _)| p == id || c == id);
-    if linked { return signal::index(st).get(id).copied() }
-    let blocked = t.turn == Turn::Failed;
-    let active = t.turn == Turn::Running && !blocked;
-    let settled = shelf_of(t) == Shelf::Settled;
-    Some(signal::done(t.turn == Turn::Completed, signal::compose(blocked, active, settled)))
+    signal::of_thread(st, id)
 }
 
 /// the sentence of Signal.label for a name (English); failed/stopped are not computed here
@@ -295,15 +285,28 @@ impl ComboCache {
 
 /// The combined chip of a thread (`combo`), from the state.
 pub fn combo_of(st: &State, id: &str, now_s: u64) -> Value {
-    let Some(t) = st.threads.get(id) else { return Value::Null };
     let info = crate::agents::speed::info_now();
-    let model = crate::settings::models::sanitize_model(&t.provider, &t.model, info.is_object().then_some(&info));
-    let snap = allowance_of(st, id, &t.provider);
-    let acct = account_of(st, id, &t.provider, &snap);
+    combo_of_with_info(st, id, now_s, info.is_object().then_some(&info), None)
+}
+/// `combo_of` reusing an already-parsed models info and allowance snapshot when available.
+fn combo_of_with_info(st: &State, id: &str, now_s: u64, info: Option<&Value>, pre_snap: Option<&Value>) -> Value {
+    let Some(t) = st.threads.get(id) else { return Value::Null };
+    let owned_info;
+    let info_ref = match info {
+        Some(v) => v.is_object().then_some(v),
+        None => { owned_info = crate::agents::speed::info_now(); owned_info.is_object().then_some(&owned_info) }
+    };
+    let model = crate::settings::models::sanitize_model(&t.provider, &t.model, info_ref);
+    let owned_snap;
+    let snap = match pre_snap {
+        Some(s) => s,
+        None => { owned_snap = allowance_of(st, id, &t.provider); &owned_snap }
+    };
+    let acct = account_of(st, id, &t.provider, snap);
     let effort = st.settings.get(&format!("effort.{id}")).map(String::as_str).unwrap_or("");
     let want = st.settings.get(&format!("speed.{id}")).map(String::as_str).unwrap_or("");
-    let speed = if want.is_empty() { "" } else { crate::agents::speed::effective(&info, &t.provider, &model, want) };
-    combo(&snap, &t.provider, &model, effort, speed, (&acct.0, &acct.1, acct.2), &super::thread::person_zone(st).unwrap_or_else(super::tz::Rule::utc), now_s)
+    let speed = if want.is_empty() { "" } else { match info_ref { Some(i) => crate::agents::speed::effective(i, &t.provider, &model, want), None => "" } };
+    combo(snap, &t.provider, &model, effort, speed, (&acct.0, &acct.1, acct.2), &super::thread::person_zone(st).unwrap_or_else(super::tz::Rule::utc), now_s)
 }
 /// The phones' picker for a thread on an account provider: an Account section (the CLI's own login, then each saved account of the provider, with what it has
 /// left; a press is `thread.pick {action: account, value: "<profile>\u{1f}<epoch>"}`, "" the CLI's own) and a Usage section (the thread's account's windows with
@@ -499,6 +502,15 @@ pub fn usage(st: &State, id: &str, now: u64) -> Value {
     });
     let lv = live(st, id); let sess = st.ext.sess.get(id).cloned().unwrap_or_default();
     let last_dur_ms = st.ext.last_dur_ms.get(id).copied().unwrap_or(0);
+    let combo = combo_of(st, id, now);
+    let binding_win = combo["windows"].as_array().into_iter().flatten()
+        .filter(|w| w["applies"] != false && w["left"].as_u64().is_some())
+        .min_by_key(|w| w["left"].as_u64().unwrap_or(100));
+    let quota_left = binding_win.and_then(|w| w["left"].as_u64()).or_else(|| combo["left"].as_u64());
+    let quota_window = binding_win.and_then(|w| w["label"].as_str()).unwrap_or("");
+    let quota_reset = binding_win.and_then(|w| w["resets"].as_str()).unwrap_or("");
+    let quota_stop_on = crate::agents::quota::parse_pct(get(crate::agents::quota::FIVE_HOUR_KEY.into())).ok().flatten().is_some()
+        || crate::agents::quota::parse_pct(get(crate::agents::quota::WEEKLY_KEY.into())).ok().flatten().is_some();
     let x = ts::In { provider: &t.provider, model: &t.model, usage: get(format!("usage.{id}")), last: get(format!("turn.last.{id}")), tv: get(format!("{tok}t.{id}")), speed: get(format!("turn.speed.{id}")), tier: get(format!("turn.tier.{id}")),
         models: get(format!("turn.models.{id}")), live: &lv, ring: get(format!("{tok}tr.{id}")), today: get(format!("{tok}td.{id}")), day: &crate::state::fam::day_of(now),
         began: sess.began, handed: (sess.handed, &sess.why), now, running: t.turn == crate::state::Turn::Running, bot,
@@ -506,7 +518,8 @@ pub fn usage(st: &State, id: &str, now: u64) -> Value {
             (ts::tv_sum(&tvs), kids.len(), kids.iter().map(|k| get(format!("{tok}tm.{k}"))).filter(|m| !m.is_empty()).collect::<Vec<_>>().join("\n")) },
         mix: get(format!("{tok}tm.{id}")),
         last_dur_ms,
-        price_fn: Some(&crate::agents::prices::estimate) };
+        price_fn: Some(&crate::agents::prices::estimate),
+        effort: get(format!("effort.{id}")), quota_left, quota_window, quota_reset, quota_stop_on };
     let mut out = ts::usage(&x);
     let spent_nano = ts::totals(get(format!("{tok}t.{id}"))).1;
     let b = crate::agents::budget::usage_summary(
@@ -547,15 +560,30 @@ pub fn tok_chip(st: &State, id: &str) -> String {
 /// The threads a thread delegated tasks to or started as its subthreads (`thread.parent.<id>`), and theirs, every one once (at most 500).
 /// Dec 5: a lead that ran its work in subthreads (no task) showed $293 of a $2,113 job: subthreads count as tasks do.
 pub fn task_tree(st: &State, id: &str) -> Vec<String> {
-    let mut by_parent: std::collections::HashMap<&str, Vec<&String>> = std::collections::HashMap::new();
-    for (par, c, ..) in st.tasks.values() { if !c.is_empty() { by_parent.entry(par.as_str()).or_default().push(c); } }
-    for t in st.threads.keys() {
-        if let Some(par) = st.settings.get(&format!("thread.parent.{t}")).filter(|p| !p.is_empty() && *p != t) { by_parent.entry(par.as_str()).or_default().push(t); }
-    }
-    let mut out: Vec<String> = vec![]; let mut todo = vec![id.to_string()]; let mut seen = std::collections::HashSet::from([id.to_string()]);
+    let mut out: Vec<String> = vec![];
+    let mut todo = vec![id.to_string()];
+    let mut seen = std::collections::HashSet::from([id.to_string()]);
     while let Some(p) = todo.pop() {
-        let mut kids: Vec<&String> = by_parent.get(p.as_str()).cloned().unwrap_or_default(); kids.sort(); kids.dedup();
-        for c in kids { if out.len() >= 500 { return out } if seen.insert(c.clone()) { out.push(c.clone()); todo.push(c.clone()); } }
+        let mut kids: Vec<&str> = vec![];
+        if let Some(m) = st.pebble.task_all_children(&p) {
+            kids.extend(m.keys().map(String::as_str));
+        }
+        if let Some(s) = st.pebble.thread_children(&p) {
+            for t in s {
+                if t != &p && st.threads.contains_key(t.as_str()) {
+                    kids.push(t.as_str());
+                }
+            }
+        }
+        kids.sort_unstable();
+        kids.dedup();
+        for c in kids {
+            if out.len() >= 500 { return out }
+            if seen.insert(c.to_string()) {
+                out.push(c.to_string());
+                todo.push(c.to_string());
+            }
+        }
     }
     out
 }
@@ -571,6 +599,7 @@ pub fn move_project_targets(st: &State, qid: &str) -> Vec<Value> {
 
 /// `state`, `tools`, `menu`, `working`, `phase` for a thread at clock `now_s`, or None for a case not computed here.
 pub fn keys(st: &State, id: &str, now_s: u64, why: &str, models_text: Option<&str>) -> Option<Map<String, Value>> {
+    prof!("present.keys");
     let t = st.threads.get(id)?;
     // a lean State may have dropped the fork record: then "forked" cannot be told
     let fork_key = format!("fork.{id}");
@@ -622,8 +651,9 @@ pub fn keys(st: &State, id: &str, now_s: u64, why: &str, models_text: Option<&st
     // "Plan first, this turn only" set (commands/plan.rs thread.planonce): the picker's toggle is on until the turn it was set for ends
     m.insert("planOnce".into(), json!(!get(format!("plan.once.{id}")).is_empty()));
     m.insert("planMode".into(), plan_mode(st, id));
-    m.insert("allowance".into(), json!(allowance_text(&allowance_of(st, id, &t.provider), &t.provider, &model, now_s)));
-    m.insert("combo".into(), combo_of(st, id, now_s));
+    let allow_snap = allowance_of(st, id, &t.provider);
+    m.insert("allowance".into(), json!(allowance_text(&allow_snap, &t.provider, &model, now_s)));
+    m.insert("combo".into(), combo_of_with_info(st, id, now_s, models.as_deref(), Some(&allow_snap)));
     Some(m)
 }
 
@@ -994,5 +1024,22 @@ mod tests {
         assert!(p["chip"].as_str().unwrap().starts_with("claude / z-ai/glm-5"), "the model is kept, not sanitized away");
         assert_eq!(model_efforts(Some(&g), "claude", "openai/gpt-6"), ["", "low", "high"]); assert!(model_efforts(Some(&g), "claude", "z-ai/glm-5").is_empty(), "no effort chips for a model the CLI gave none");
         assert_eq!(crate::settings::models::sanitize_model("claude", "z-ai/glm-5", Some(&m)), "z-ai/glm-5", "kept at launch, where the hub's own list is read");
+    }
+    #[test] fn usage_wires_live_quota_effort_and_speed_into_spend_insights() {
+        let mut st = State::new();
+        for l in [
+            r#"{"$":"ProjectCreated","id":"p1","title":"P","folder":"/p","at":1}"#,
+            r#"{"$":"ThreadCreated","id":"t1","project":"p1","title":"DDR3","provider":"claude","model":"claude-opus-5-5","at":1}"#,
+            r#"{"$":"SettingSet","key":"effort.t1","value":"xhigh","at":2}"#,
+            r#"{"$":"SettingSet","key":"turn.tier.t1","value":"fast","at":2}"#,
+            r#"{"$":"SettingSet","key":"tok.t.t1","value":"4/40000/120000/0/10000/0/1200000000/4/4","at":2}"#,
+            r#"{"$":"SettingSet","key":"allowance.claude","value":"{\"provider\":\"claude\",\"windows\":[{\"scope\":\"five_hour\",\"used_percent\":88.0,\"resets_at\":1700003600}]}","at":2}"#,
+        ] { st.apply_line(l); }
+        let u = usage(&st, "t1", 1_700_000_000);
+        let ins = u["insights"].as_array().unwrap();
+        assert!(ins.iter().any(|i| i["title"].as_str().unwrap().contains("Fast speed")), "{ins:?}");
+        assert!(ins.iter().any(|i| i["title"].as_str().unwrap().contains("5-hour quota low (12% left)")), "{ins:?}");
+        assert!(ins.iter().any(|i| i["title"].as_str().unwrap().contains("High reasoning effort (xhigh)")), "{ins:?}");
+        assert!(u["efficiency"]["line"].as_str().unwrap().contains("/turn"), "{}", u["efficiency"]);
     }
 }

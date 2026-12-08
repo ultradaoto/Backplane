@@ -32,7 +32,7 @@ test("setup status uses host provider and Cloud Hub phases", async () => {
 });
 
 test("Cloud controls and readiness fixes keep their offered destination", () => {
-  for (const action of ["enterprise-vm-connect","enterprise-vm-disconnect","machine-signin-open"]) {
+  for (const action of ["enterprise-vm-connect","enterprise-vm-disconnect","machine-signin-open","alwayson-move-replace","machine-home-replace"]) {
     const button = {action,value:"west",destination:"west",label:"Fix"};
     expect(setupRequest(button,{}).destination).toBe("west");
     expect(() => setupRequest({...button,destination:"east"},{})).toThrow("mismatch");
@@ -49,4 +49,25 @@ test("active browser approval gets the single primary action", async () => {
   ];
   expect(setupRows(rows).flatMap(r=>r.buttons?.filter(b=>b.on).map(b=>b.action)??[])).toEqual(["open-url"]);
   expect(setupRows(rows.slice(0,2))[0].buttons?.[0].on).toBe(true);
+});
+
+describe("optimistic pending action feedback", () => {
+  test("maps slow remote Settings actions to immediate pending labels", async () => {
+    const { pendingActionLabel } = await import("../src/machine-setup");
+    expect(pendingActionLabel("machine-home", "p1")).toBe("Moving…");
+    expect(pendingActionLabel("machine-home-replace", "p1")).toBe("Moving…");
+    expect(pendingActionLabel("alwayson-move", "p1")).toBe("Moving…");
+    expect(pendingActionLabel("alwayson-move-replace", "p1")).toBe("Moving…");
+    expect(pendingActionLabel("secret-save", "@signin\u001fp1\u001fclaude")).toBe("Sending…");
+    expect(pendingActionLabel("secret-save", "@signin-sync")).toBe("Sending…");
+    expect(pendingActionLabel("secret-save", "mcp-gh\u001ftoken")).toBeNull();
+    expect(pendingActionLabel("machine-signin", "p1\u001fclaude")).toBe("Starting…");
+    expect(pendingActionLabel("machine-signin-sync", "")).toBe("Starting…");
+    expect(pendingActionLabel("machine-signin-install", "p1\u001fgrok")).toBe("Installing…");
+    expect(pendingActionLabel("machine-signin-open", "p1")).toBe("Checking…");
+    expect(pendingActionLabel("enterprise-connect", "vm1")).toBe("Connecting…");
+    expect(pendingActionLabel("enterprise-vm-connect", "vm1")).toBe("Connecting…");
+    expect(pendingActionLabel("enterprise-autolink-reconnect", "")).toBe("Connecting…");
+    expect(pendingActionLabel("copy", "abc")).toBeNull();
+  });
 });
