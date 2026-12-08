@@ -30,8 +30,22 @@
 //!   ever, and acts only on what it found IDLE_TICKS ticks in a row: a task whose thread stopped without ending pauses the mission, which
 //!   names it; an orchestrator that did not answer the note that asked it to plan is reminded once, and, silent after that too, the
 //!   mission pauses for the person.
+//! - What a mission spends is every thread it ran: its tasks' (a retried task's earlier threads too), its validators', and its
+//!   orchestrator's since `mission_create` read where that thread stood. Each time a mission is pumped (so at least every TICK_S while
+//!   it runs) those threads are read from the log's own usage (`mission_spend`): the budget is held to that reading, and what the
+//!   person's panel shows is kept beside the mission, `mission.spend.<id>` (by role and provider) and `mission.left.<id>` (what the
+//!   accounts its roles run on have left). A turn at work is counted when it ends, so one long turn can pass the budget before the
+//!   mission pauses; the thread's own budget is the hard stop. Once a mission is done its orchestrator's thread counts as it stood
+//!   then: what that thread goes on to use is not the mission's.
+//! - The person has controls of their own, on the mission's rows in the panel of its orchestrator's thread (present/panels.rs) and
+//!   over the hub's own request `mission.control`, which no tool reaches (`mission_person`): pause it (their pause is theirs to
+//!   resume: `mission_control` refuses the orchestrator's resume and retry while it holds), resume it, run a failed task again, give
+//!   it more budget when its budget is spent, and stop it for good. A stopped mission is over as a done one is: nothing of it is
+//!   started, planned or sent again, its threads at work are stopped and every thread it ran is settled with what it still owns
+//!   (`mission_cut`: nothing of it starts a turn afterwards), every tool that would change it answers that the person stopped it,
+//!   its spend stands as it was, and its thread may start a new mission.
 use super::{hub_id, lines::s, now_s, Agents};
-use crate::missions::{brief, gates, issue_id, Dismissal, Milestone, Mission, Next, Report, Role, Said, State, Task, TaskState, IDLE_TICKS, NOTE_TRIES, TICK_S, VALIDATOR};
+use crate::missions::{brief, gates, issue_id, Dismissal, Milestone, Mission, Next, Report, Role, Row, Said, State, Tally, Task, TaskState, Usage, BUDGET_ASK, IDLE_TICKS, NOTE_TRIES, STOPPED, TICK_S, VALIDATOR};
 use serde_json::{json, Value};
 use std::{collections::{BTreeMap, HashSet}, sync::Arc};
 
@@ -48,6 +62,10 @@ pub fn contract_key(id: &str) -> String { format!("mission.contract.{id}") }
 pub fn told_key(id: &str, note: &str) -> String { format!("mission.told.{id}.{note}") }
 /// What a task of the mission reported (a `Report`'s JSON): beside the mission, so the mission itself stays small. Only the hub reads it.
 pub fn report_key(id: &str, task: &str) -> String { format!("mission.report.{id}.{task}") }
+/// What the mission's threads spent, by role and provider, as the hub last read them (a `Tally`'s JSON): the person's panel reads it.
+pub fn spend_key(id: &str) -> String { format!("mission.spend.{id}") }
+/// What the accounts the mission's roles run on have left (`Mission::left`'s rows, JSON), as the hub last read them, for the same panel.
+pub fn left_key(id: &str) -> String { format!("mission.left.{id}") }
 /// Whether a setting is a mission itself (not one of its side keys).
 pub fn is_mission_key(k: &str) -> bool { k.strip_prefix("mission.").is_some_and(|r| !r.is_empty() && !r.contains('.')) }
 fn fail(m: &str) -> (bool, Value) { (false, json!({"error": m})) }
@@ -58,11 +76,12 @@ fn save(m: &Mission, at: u64) -> Value { set(key(&m.id), serde_json::to_string(m
 static GATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// A plan as an agent gives it, made a plan that has not started: no task is running, done or spent, and no milestone has had a round, is
-/// closed or has dismissed anything, whatever the JSON said. What the agent plans is kept: `rounds`, `covers`, a task's `answers`.
+/// closed or has dismissed anything, whatever the JSON said; nor has any thread run for it (a thread an agent names would be counted
+/// in the mission's spend). What the agent plans is kept: `rounds`, `covers`, a task's `answers`.
 pub fn fresh_plan(mut milestones: Vec<Milestone>) -> Vec<Milestone> {
     for m in milestones.iter_mut() {
-        m.round = 0; m.failed.clear(); m.fixing = false; m.passed = false; m.validator.clear(); m.wave = 0; m.closing = false; m.dismissed.clear();
-        for t in m.tasks.iter_mut() { t.state = TaskState::Pending; t.thread.clear(); t.round = 0; t.spent_nano = 0; t.reported = false; t.issues.clear(); t.wave = 0; }
+        m.round = 0; m.failed.clear(); m.fixing = false; m.passed = false; m.validator.clear(); m.validators.clear(); m.wave = 0; m.closing = false; m.dismissed.clear();
+        for t in m.tasks.iter_mut() { t.state = TaskState::Pending; t.thread.clear(); t.past.clear(); t.round = 0; t.spent_nano = 0; t.reported = false; t.issues.clear(); t.wave = 0; }
     }
     milestones
 }
@@ -87,19 +106,42 @@ pub fn budget_arg(a: &Value) -> Result<u64, String> {
     let raw = match a.get("budget_usd") { None | Some(Value::Null) => String::new(), Some(Value::String(t)) => t.clone(), Some(v) => v.to_string() };
     super::budget::parse_usd(&raw).map(|n| n.unwrap_or(0)).map_err(str::to_string)
 }
-/// What `mission_status` answers: the mission, what happens next, and what it has spent.
+/// The mission and what happens next, as its tools answer it. `spentNano`: what the mission knows it has spent (`Mission::spent_all`).
+/// `mission_status` adds the reading of its threads to this (`status_spend`).
 pub fn status_json(m: &Mission) -> Value {
     let next = match m.next() {
         Next::Dispatch(ids) => format!("starting {}", ids.join(", ")),
         Next::Validate(x) => format!("validating milestone {x}"),
         Next::Fix(x, failed) => format!("milestone {x} needs fix tasks (mission_fix) for: {}", failed.join(", ")),
         Next::Plan(x) => if m.milestones.get(m.at).is_some_and(|ms| ms.tasks.is_empty()) { format!("plan the first round of milestone {x} (mission_round)") } else if m.milestones.get(m.at).is_some_and(|ms| ms.rounds_had() >= m.waves()) { format!("close milestone {x} (mission_close): it has had all its rounds") } else { format!("plan the next round of milestone {x} (mission_round) or close it (mission_close)") },
-        Next::Wait => match m.state { State::Scoping => "being scoped: mission_contract, then mission_plan".into(), State::Awaiting => "waiting for the person's approval".into(), State::Paused => format!("paused: {}", m.why), _ => "tasks are at work".into() },
+        Next::Wait => match m.state {
+            State::Scoping => "being scoped: mission_contract, then mission_plan".into(), State::Awaiting => "waiting for the person's approval".into(),
+            // the agent reads this: "you" in `why` is the person, so it is said in its words
+            State::Paused if m.by_person => "paused by the person: only they resume it (Resume in this thread's panel). End your turn".into(),
+            State::Paused => format!("paused: {}", m.why),
+            State::Stopped => "stopped by the person for good: nothing more of it runs. Start a new mission (mission_create) only if they ask for one".into(),
+            _ => "tasks are at work".into() },
         Next::Ask(why) => format!("needs the person: {why}"),
         Next::Done => "done".into(),
     };
     let mut v = serde_json::to_value(m).unwrap_or_default();
-    v["next"] = json!(next); v["spentNano"] = json!(m.spent_nano()); v["milestone"] = json!(m.milestones.get(m.at).map(|x| x.id.clone()));
+    // `why` is kept in the words the person's panel reads ("paused by you", "stopped by you"): an agent would take "you" for itself
+    if m.state == State::Stopped { v["why"] = json!("stopped by the person") } else if m.state == State::Paused && m.by_person { v["why"] = json!("paused by the person") }
+    v["next"] = json!(next); v["spentNano"] = json!(m.spent_all()); v["milestone"] = json!(m.milestones.get(m.at).map(|x| x.id.clone()));
+    v
+}
+/// What `mission_status` answers: `status_json`, and what the mission's threads have used as the hub reads them now (`t`) with what is
+/// left (`left`: `Mission::left`). `spent`: by role and by provider (the validators' and the orchestrator's rows of the roles are
+/// given once more by name: they are not to be added again), each with dollars, tokens, turns, threads and `unpriced` (turns its
+/// provider gave no cost for: its dollars are less than what was used). `spentNano`: the total, never less than the mission already
+/// knew. `budgetLeftNano`: what the budget has left, null for a mission without one. `left`: a row for each account its roles run on,
+/// whose remainingPercent is null where there is no current figure (the provider reports none, or the hub's reading is old).
+pub fn status_spend(m: &Mission, t: &Tally, left: Vec<Value>) -> Value {
+    let mut v = status_json(m);
+    let spent = t.total_nano.max(m.spent_all());
+    v["spent"] = serde_json::to_value(t).unwrap_or_default(); v["spentNano"] = json!(spent);
+    v["budgetLeftNano"] = if m.budget_nano > 0 { json!(m.budget_nano.saturating_sub(spent)) } else { Value::Null };
+    v["left"] = json!(left);
     v
 }
 
@@ -128,9 +170,12 @@ impl Agents {
         }
         why
     }
-    /// The mission this thread orchestrates, or why it has none.
+    /// The mission this thread orchestrates, for a tool that changes it (contract, plan, round, close, fix, control), or why there
+    /// is none to change: one the person stopped takes nothing more, and every such tool says so in the same words (`STOPPED`).
     async fn mission_mine(&self, thread: &str) -> Result<Mission, String> {
-        match self.mission_of(thread).await { Some(m) if m.thread == thread => Ok(m), Some(_) => Err("only the thread that created the mission plans it".into()), None => Err("this thread has no mission: mission_create starts one".into()) }
+        match self.mission_of(thread).await {
+            Some(m) if m.thread == thread && m.state == State::Stopped => Err(STOPPED.into()),
+            Some(m) if m.thread == thread => Ok(m), Some(_) => Err("only the thread that created the mission plans it".into()), None => Err("this thread has no mission: mission_create starts one".into()) }
     }
     async fn mission_say(&self, thread: &str, tone: &str, summary: String) {
         let now = now_s();
@@ -199,18 +244,79 @@ impl Agents {
     /// the change that made it so (a task's end, a verdict), so the note is owed from that commit on, and `mission_notes` sends it. `last`:
     /// a task whose end is being recorded by that same commit, and its last words (the log does not have them yet). False: no such note is
     /// owed now (nothing is to be planned, or the note waits or was delivered), and nothing changed.
-    async fn mission_note_plan(&self, m: &mut Mission, last: Option<(&str, &str)>) -> bool {
+    /// The note also says what the mission has spent and what is left, as read now, so the orchestrator plans knowing both.
+    async fn mission_note_plan(self: &Arc<Self>, m: &mut Mission, last: Option<(&str, &str)>) -> bool {
         let Some(ids) = m.plan_tasks() else { return false };
         let mut said = self.mission_said(m, &ids).await;
         if let Some((id, words)) = last { if let Some(x) = said.iter_mut().find(|x| x.0 == id) { x.2 = words.to_string() } }
-        m.note_plan(&said)
+        let spend = brief::spend_line(m, &self.mission_tally(m, None).await, &self.mission_left(m).await);
+        m.note_plan(&said, &spend)
+    }
+    /// What the mission's threads have used, as the log has it now (`Mission::tally`): each thread's own running totals and the provider
+    /// it runs on, read in one look at the world. A turn at work is not in it until it ends (`Usage::busy` says that one is). `led`: what
+    /// the orchestrator's thread had used for the mission when it ended (`mission_led`); given, that thread counts as it stood then,
+    /// whatever it has used since.
+    async fn mission_tally(&self, m: &Mission, led: Option<&Row>) -> Tally {
+        let w = self.world().await;
+        m.tally(&|th: &str| {
+            let mut u = w.threads.get(th).map(|t| Usage { nano: t.spent_nano, tokens: t.tokens, turns: t.turns, provider: t.provider.clone(), busy: t.turn == "running" }).unwrap_or_default();
+            if let Some(r) = led.filter(|_| th == m.thread) { u.nano = m.base_nano.saturating_add(r.nano); u.tokens = m.base_tokens.saturating_add(r.tokens); u.turns = m.base_turns.saturating_add(r.turns) }
+            u
+        })
+    }
+    /// The orchestrator's row as it was kept when the mission ended (`spend_key`), for a mission that is done and was told so
+    /// (`mission.done.<id>`: the pump that said it had read the spend just before), or that the person stopped (`mission_person`
+    /// writes the spend and that marker in the commit that stops it). None while the mission is not over, and for one that ended
+    /// before any spend was kept.
+    async fn mission_led(&self, m: &Mission) -> Option<Row> {
+        if !m.over() { return None }
+        let w = self.world().await;
+        if w.setting(&format!("mission.done.{}", m.id)).is_empty() { return None }
+        serde_json::from_str::<Tally>(&w.setting(&spend_key(&m.id))).ok().map(|t| t.orchestrator)
+    }
+    /// What the accounts the mission's roles run on have left (`Mission::left`), from what `account_list` answers for the orchestrator's
+    /// thread: nothing is asked of a provider here, it is what the hub already knows. Each percent is therefore the one for the model
+    /// of the orchestrator's thread (`account_list` counts the windows that bind the asked thread's model), not for each role's model.
+    async fn mission_left(self: &Arc<Self>, m: &Mission) -> Vec<Value> {
+        if m.thread.is_empty() { return vec![] }
+        let on = self.world().await.threads.get(&m.thread).map(|t| t.provider.clone()).unwrap_or_default();
+        let (ok, v) = self.tool_accounts(&m.thread, &json!({})).await;
+        if !ok { return vec![] }
+        m.left(&on, v["accounts"].as_array().map(Vec::as_slice).unwrap_or(&[]))
+    }
+    /// The mission's threads are read, and what they spent is held against it. Called with the lock held, each time the pump comes round
+    /// (a task's end, a mission tool, and every TICK_S the tick), before it decides anything: `Mission::saw` keeps the reading in the
+    /// mission when it grew by a cent or reached the budget, and `next` then stops a mission whose budget is spent, whatever task is
+    /// at work (a validation that is out gives its verdict first). What the person's panel shows is written beside the mission when it would read differently: the spend by role
+    /// (`spend_key`), and, on the pump's first round only (`first`), what the accounts have left (`left_key`). A mission that is
+    /// over is read too (a done one's validator ends its last turn after its verdict, a stopped one's threads end after the stop),
+    /// with its orchestrator's thread as it stood when it ended (`mission_led`). Nothing is read before the person's yes. Returns the total.
+    async fn mission_spend(self: &Arc<Self>, m: &mut Mission, first: bool) -> u64 {
+        if matches!(m.state, State::Scoping | State::Awaiting) { return m.spent_all() }
+        let led = self.mission_led(m).await;
+        let t = self.mission_tally(m, led.as_ref()).await;
+        let (now, mut ev) = (now_s(), vec![]);
+        let grew = m.saw(t.total_nano);
+        if grew { ev.push(save(m, now)) }
+        let (had, had_left) = { let w = self.world().await; (w.setting(&spend_key(&m.id)).to_string(), w.setting(&left_key(&m.id)).to_string()) };
+        let text = serde_json::to_string(&t).unwrap_or_default();
+        // tokens and turns move with every turn: the snapshot is written again when its dollars would read differently, not for each of those
+        let reads_same = serde_json::from_str::<Tally>(&had).is_ok_and(|old| brief::spend_text(&old) == brief::spend_text(&t));
+        if text != had && (grew || m.over() || !reads_same) { ev.push(set(spend_key(&m.id), text, now)) }
+        if first {
+            let left = serde_json::to_string(&self.mission_left(m).await).unwrap_or_default();
+            if left != had_left { ev.push(set(left_key(&m.id), left, now)) }
+        }
+        if !ev.is_empty() { self.commit_events(ev).await }
+        t.total_nano.max(m.spent_all())
     }
 
     /// The tool mission_create {brief, roles, budget_usd?, max_rounds?, rounds_per_milestone?, parallel?}: the calling thread becomes the
     /// mission's orchestrator.
     pub async fn tool_mission_create(self: &Arc<Self>, thread: &str, a: &Value) -> (bool, Value) {
         let _g = GATE.lock().await;
-        if let Some(m) = self.mission_of(thread).await { if m.state != State::Done { return fail(&format!("this thread already belongs to mission {} ({}): one mission per thread", m.id, status_json(&m)["next"].as_str().unwrap_or(""))) } }
+        // one that is over, done or stopped by the person, is in nobody's way
+        if let Some(m) = self.mission_of(thread).await { if !m.over() { return fail(&format!("this thread already belongs to mission {} ({}): one mission per thread", m.id, status_json(&m)["next"].as_str().unwrap_or(""))) } }
         let brief = s(a, "brief").trim().to_string();
         if brief.is_empty() { return fail("brief is required: what is to be built, for whom, and its limits") }
         let roles: BTreeMap<String, Role> = match serde_json::from_value(a.get("roles").cloned().unwrap_or(Value::Null)) { Ok(r) => r, Err(e) => return fail(&format!("roles must be an object of name -> {{provider, model?, effort?, speed?, account?, read_only?}}: {e}")) };
@@ -221,9 +327,10 @@ impl Agents {
         }
         if !roles.get(VALIDATOR).is_some_and(|r| r.read_only) { return fail("give a role named validator with read_only: true: it judges each milestone and must not be able to change the design") }
         let budget_nano = match budget_arg(a) { Ok(n) => n, Err(e) => return fail(&format!("budget_usd: {e}")) };
-        let project = { let w = self.world().await; match w.threads.get(thread) { Some(t) => t.project.clone(), None => return fail("unknown thread") } };
+        // where the orchestrator's thread stands now: only what it uses from here on is the mission's (`Mission::tally`)
+        let (project, (base_turns, base_tokens, base_nano)) = { let w = self.world().await; match w.threads.get(thread) { Some(t) => (t.project.clone(), w.usage_of(thread)), None => return fail("unknown thread") } };
         let now = now_s(); let id = hub_id("mi", now, self.seq_n());
-        let m = Mission { id: id.clone(), project, brief, thread: thread.to_string(), roles, budget_nano,
+        let m = Mission { id: id.clone(), project, brief, thread: thread.to_string(), roles, budget_nano, based: true, base_nano, base_tokens, base_turns,
             max_rounds: a.get("max_rounds").and_then(Value::as_u64).unwrap_or(0).min(10) as u32, max_waves: a.get("rounds_per_milestone").and_then(Value::as_u64).unwrap_or(0).min(24) as u32, parallel: a.get("parallel").and_then(Value::as_u64).unwrap_or(1).clamp(1, 4) as usize, ..Default::default() };
         self.commit_events(vec![save(&m, now), set(of_key(thread), id.clone(), now)]).await;
         (true, json!({"missionId": id, "state": "scoping", "next": "Write the validation contract first, from the brief alone: numbered, testable assertions (VAL-<GROUP>-<N>), each with how it is checked. Lock it with mission_contract. Only then plan milestones and tasks with mission_plan."}))
@@ -281,9 +388,15 @@ impl Agents {
         let me = self.clone(); tokio::spawn(async move { me.mission_pump(&id).await });
         Ok(())
     }
-    /// The tool mission_status {}: the mission of the calling thread (its orchestrator, or a task's or validator's thread).
+    /// The tool mission_status {}: the mission of the calling thread (its orchestrator, or a task's or validator's thread), with what
+    /// its threads have spent as read now and what is left (`status_spend`). In a mission that is done the orchestrator's thread
+    /// counts as it stood when the mission ended: what it uses afterwards is not the mission's.
     pub async fn tool_mission_status(self: &Arc<Self>, thread: &str) -> (bool, Value) {
-        match self.mission_of(thread).await { Some(m) => (true, status_json(&m)), None => fail("this thread has no mission") }
+        let Some(m) = self.mission_of(thread).await else { return fail("this thread has no mission") };
+        let led = self.mission_led(&m).await;
+        let t = self.mission_tally(&m, led.as_ref()).await;
+        let left = self.mission_left(&m).await;
+        (true, status_spend(&m, &t, left))
     }
     /// The tool mission_round {milestone, tasks}: the next round of the milestone at work, which is planned in rounds, by the orchestrator,
     /// once the round before has ended (or the first round of a milestone that begins with nothing planned). The rules are
@@ -342,9 +455,13 @@ impl Agents {
         let m = {
             let _g = GATE.lock().await;
             let Some(mut m) = self.mission_of(thread).await else { return fail("this thread has no mission") };
+            // the person stopped it while this validator judged: its verdict is not taken, and it is told why in the words every tool uses
+            if m.state == State::Stopped { return fail(STOPPED) }
             let Some(cur) = m.milestones.get(m.at).filter(|x| !x.validator.is_empty() && x.validator == thread).map(|x| x.id.clone()) else { return fail("only the validator of the milestone at work gives its verdict, and only once") };
             let failed: Vec<String> = a.get("failed").and_then(Value::as_array).map(|v| v.iter().filter_map(|x| x.as_str().map(|t| t.trim().to_string())).filter(|t| !t.is_empty()).collect()).unwrap_or_default();
             if a.get("failed").and_then(Value::as_array).is_none() { return fail("failed is required: the list of check names and assertion ids that do not hold (empty when all hold)") }
+            // a paused mission takes no verdict (`Mission::validated`): its validator is told what follows, as the person was when they paused it
+            if m.state == State::Paused { return fail("the mission is paused and takes no verdict now: end your turn. The milestone is validated again when the mission goes on") }
             if let Err(e) = m.validated(&cur, failed) { return fail(&e) }
             // what failed is owed to the orchestrator as one note, from this validator: it is in the outbox in the commit that records the verdict
             m.note_fix(&cur, thread, s(a, "notes"));
@@ -388,7 +505,7 @@ impl Agents {
     async fn mission_judged(&self, m: &Mission, cur: &str, by: &str, notes: &str) {
         let passed = m.milestones.iter().any(|x| x.id == cur && x.passed);
         if passed { self.mission_say(&m.thread, "info", format!("Milestone {cur} passed its validation.")).await }
-        else if m.state == State::Paused { self.mission_say(&m.thread, "warn", format!("Mission paused: {}. {by}: {}", m.why, notes.trim())).await }
+        else if m.state == State::Paused { self.mission_say(&m.thread, "warn", brief::judged_note(&m.why, by, notes)).await }
     }
     /// KiCad's report of the mission's saved schematic ("erc") or board ("drc"), or why there is none.
     async fn mission_report(&self, m: &Mission, kind: &str) -> Result<Value, String> {
@@ -436,7 +553,7 @@ impl Agents {
         if let Some((g, why)) = c.unknown.first() {
             let why = format!("{g} of milestone {milestone} could not be checked: {why}");
             if m.pause(&why).is_ok() { self.commit_events(vec![save(m, now_s())]).await }
-            self.mission_say(&m.thread, "warn", format!("Mission paused: {why}. Resume it (mission_control) to check again.")).await;
+            self.mission_say(&m.thread, "warn", brief::resume_note(&why, "checks it again")).await;
             return false
         }
         if m.validated(milestone, vec![]).is_err() { return false }
@@ -448,27 +565,79 @@ impl Agents {
     }
 
     /// The tool mission_control {action: pause | resume | retry, task?}: the orchestrator pauses or resumes its mission, or has a failed task run again
-    /// (which resumes a mission that paused).
+    /// (which resumes a mission that paused). What it may do is `Mission::control`'s to say: a mission the person paused themselves
+    /// is theirs to resume, and stopping one or raising its budget is theirs alone (`mission_person`).
     pub async fn tool_mission_control(self: &Arc<Self>, thread: &str, a: &Value) -> (bool, Value) {
         let m = {
             let _g = GATE.lock().await;
             let mut m = match self.mission_mine(thread).await { Ok(m) => m, Err(e) => return fail(&e) };
-            let r = match s(a, "action") { "pause" => m.pause("paused by its orchestrator"), "resume" => m.resume(), "retry" => m.retry(s(a, "task")).and_then(|_| if m.state == State::Paused { m.resume() } else { Ok(()) }), x => Err(format!("unknown action {x:?}: pause, resume or retry")) };
-            if let Err(e) = r { return fail(&e) }
+            if let Err(e) = m.control(s(a, "action"), s(a, "task")) { return fail(&e) }
             self.commit_events(vec![save(&m, now_s())]).await; m
         };
         let (me, id) = (self.clone(), m.id.clone()); tokio::spawn(async move { me.mission_pump(&id).await });
         (true, status_json(&m))
     }
+    /// The person's own controls, from the panel of the mission's orchestrator thread (the RPC `mission.control {thread, action,
+    /// value}`; no tool of an agent's reaches this): `pause`, `resume`, `retry` (`value`: the task), `budget` (`value`: the new
+    /// budget in dollars) and `stop`, as `Mission::person` takes them. The mission is changed under the lock; what the person did
+    /// is said in the thread as a plain line, which starts no turn (the orchestrator is not told of a stop or a pause). A stop
+    /// also writes what the mission's threads had spent and marks the mission as ended (`mission.done.<id>`) in the same commit:
+    /// from then on its orchestrator's thread counts as it stood at the stop (`mission_led`), whatever that thread does next.
+    /// The threads to stop (on a stop every thread the mission ran, not only those at work: one whose task failed may still own
+    /// work that would start a turn in it; on a retry the run that was given up) are stopped after the lock is released
+    /// (`mission_cut`): a cancelled task's end comes back through `mission_task_end`, which takes the lock itself.
+    pub async fn mission_person(self: &Arc<Self>, thread: &str, action: &str, value: &str) -> Result<(), String> {
+        let (m, gone) = {
+            let _g = GATE.lock().await;
+            let mut m = match self.mission_of(thread).await { Some(m) if m.thread == thread => m, _ => return Err("this thread leads no mission".into()) };
+            // the parser's own words are for a thread's budget ("leave empty for unlimited"), which a mission's raise is not
+            let nano = if action == "budget" { match super::budget::parse_usd(value) { Ok(Some(n)) => n, Ok(None) => 0, Err(_) => return Err(format!("{BUDGET_ASK} (at most ${})", super::budget::MAX_USD)) } } else { 0 };
+            let gone = m.person(action, value, nano)?;
+            let now = now_s(); let mut ev = vec![save(&m, now)];
+            if m.state == State::Stopped {
+                let t = self.mission_tally(&m, None).await;
+                ev.push(set(spend_key(&m.id), serde_json::to_string(&t).unwrap_or_default(), now)); ev.push(set(format!("mission.done.{}", m.id), "1".into(), now));
+            }
+            self.commit_events(ev).await;
+            self.mission_say(&m.thread, if matches!(action, "pause" | "stop") { "warn" } else { "info" }, brief::person_note(&m, action, value, gone.len())).await;
+            (m, gone)
+        };
+        let cut: Vec<String> = if m.state == State::Stopped { m.threads().into_iter().map(|(_, th)| th).collect() } else { gone };
+        self.mission_cut(&m, &cut, false).await;
+        let (me, id) = (self.clone(), m.id.clone()); tokio::spawn(async move { me.mission_pump(&id).await });
+        Ok(())
+    }
+    /// Threads of a mission are stopped for good (`threads`: every thread a mission the person stopped ran, or the run their Retry
+    /// gave up). Called with the mission's lock open: a cancelled task's end comes back through `mission_task_end`, which takes it.
+    /// Each thread is settled first, so that what it still owns files its report and starts no turn in it (agents/mailroom.rs
+    /// `inbound_ref`); then the hub's task of it, while that has not ended, is cancelled as the orchestrator's own task_cancel
+    /// would cancel it; then everything it owns stops with it (agents/settle.rs: watched work, wakes, locks, the tasks it delegated
+    /// and the threads it launched). `unended`: only a thread whose task has not ended is touched (the start's repair, which leaves
+    /// alone a thread the person may have opened again since the stop).
+    async fn mission_cut(self: &Arc<Self>, m: &Mission, threads: &[String], unended: bool) {
+        for th in threads {
+            let (task, settled) = { let w = self.world().await;
+                (w.tasks.iter().find(|(_, k)| k.child == *th && k.parent == m.thread && !k.terminal()).map(|(id, _)| id.clone()), w.threads.get(th.as_str()).map_or(true, |t| t.settled)) };
+            if unended && task.is_none() { continue }
+            if !settled { self.commit_events(vec![json!({"$":"ThreadSettled","id":th,"manual":false,"at":now_s()})]).await }
+            if let Some(task) = task {
+                let (ok, v) = self.tool_task_cancel(&m.thread, &json!({"taskId": task})).await;
+                if !ok { eprintln!("mission {}: thread {th} could not be stopped: {}", m.id, s(&v, "error")) }
+            }
+            self.settle_work(th).await;
+        }
+    }
 
     /// Act on what the mission needs next, until it waits. Tasks at work when it paused still end; nothing new starts. What it owes its
-    /// threads is sent first, whatever its state.
+    /// threads is sent first, whatever its state; then what its threads have spent is read (`mission_spend`), so that the budget is held
+    /// to what was spent by now and not only to the tasks that have ended.
     pub async fn mission_pump(self: &Arc<Self>, id: &str) {
         let mut tried = HashSet::new();
-        for _ in 0..64 {
+        for round in 0..64 {
             let g = GATE.lock().await;
             let Some(mut m) = self.mission_get(id).await else { return };
             self.mission_notes(&mut m, &mut tried).await;
+            let spent = self.mission_spend(&mut m, round == 0).await;
             match m.next() {
                 Next::Dispatch(ids) => { for tid in ids { self.mission_start(&mut m, &tid).await } }
                 Next::Validate(x) => {
@@ -483,13 +652,18 @@ impl Agents {
                     let more = self.mission_judge(&mut m, &x, checked).await; self.mission_notes(&mut m, &mut tried).await; if !more { return }
                 }
                 Next::Ask(why) => {
-                    if m.pause(&why).is_ok() { self.commit_events(vec![save(&m, now_s())]).await; self.mission_say(&m.thread, "warn", format!("Mission paused: {why}. The agent in this thread can retry a failed task or resume it (mission_control); a spent budget is raised by starting a new mission.")).await }
+                    // what the person can do about it is in this thread's panel, and the line says which button (missions/brief.rs `paused_note`)
+                    if m.pause(&why).is_ok() { self.commit_events(vec![save(&m, now_s())]).await; self.mission_say(&m.thread, "warn", brief::paused_note(&m, &why)).await }
                     return
                 }
                 Next::Done => {
                     let told = !self.world().await.setting(&format!("mission.done.{id}")).is_empty();
                     if !told { let now = now_s(); self.commit_events(vec![set(format!("mission.done.{id}"), "1".into(), now)]).await;
-                        self.mission_say(&m.thread, "info", format!("Mission complete: every milestone passed its validation. Spent {}.", crate::present::tokstats::money(m.spent_nano()))).await }
+                        // the verdict that ends a mission comes in the middle of its validator's turn, and a turn is counted when it ends: the
+                        // figure is not said as the total while that turn, or the orchestrator's own, is still at work
+                        let (led, judged) = { let w = self.world().await; (w.running(&m.thread), m.milestones.iter().rev().find_map(|x| x.validators.last()).is_some_and(|th| w.running(th))) };
+                        let so_far = if judged { " so far, without the turn still at work (the mission's panel adds a validator's when it ends)" } else if led { " so far, without the turn of this thread that is still at work" } else { "" };
+                        self.mission_say(&m.thread, "info", format!("Mission complete: every milestone passed its validation. Spent {}{so_far}.", crate::present::tokstats::money(spent))).await }
                     return
                 }
                 // a round has ended, or a milestone begins with nothing planned: the orchestrator plans. Its note was queued by the change that
@@ -547,7 +721,7 @@ impl Agents {
         } else {
             let why = format!("the validator of milestone {milestone} could not start: {}", s(&v, "error"));
             if m.pause(&why).is_ok() { self.commit_events(vec![save(m, now)]).await }
-            self.mission_say(&m.thread, "error", format!("Mission paused: {why}.")).await;
+            self.mission_say(&m.thread, "error", brief::resume_note(&why, "tries again")).await;
             false
         }
     }
@@ -575,7 +749,7 @@ impl Agents {
                 let why = format!("the validator of milestone {} ended without a verdict", m.milestones.get(m.at).map(|x| x.id.as_str()).unwrap_or(""));
                 // said only when this end paused it: a mission that was paused already (by its orchestrator, or for another reason) keeps its own why
                 let paused = m.state == State::Running && m.pause(&why).is_ok();
-                ev.push(save(&m, now)); if paused { say = Some(format!("Mission paused: {why}. Resume it (mission_control) to validate again.")) }
+                ev.push(save(&m, now)); if paused { say = Some(brief::resume_note(&why, "starts a fresh validator")) }
             }
             self.commit_events(ev).await;
             if let Some(t) = say { self.mission_say(&m.thread, "warn", t).await }
@@ -596,8 +770,12 @@ impl Agents {
     /// At start: every mission that is running, or that still owes a thread a note, is pumped once, so what a restart interrupted between two
     /// steps goes on and a note that was not delivered is sent. One that waits for its gap goes now: the hub that made its last try is gone,
     /// so that try is not still on its way. (While the hub stays up it is the tick, `mission_tick`, that sends a note once its gap has
-    /// passed.)
+    /// passed.) Before that, a mission the person stopped: its stop is one commit and its threads are stopped after it, so a hub that
+    /// went down between the two left them as they were. They are stopped now (`mission_cut`, only a thread whose task has not
+    /// ended: nothing is repeated at a later start).
     pub async fn mission_repair(self: &Arc<Self>) {
+        let stopped: Vec<Mission> = { let w = self.world().await; w.st.entries_with_prefix("mission.").into_iter().filter(|(k, _)| is_mission_key(k)).filter_map(|(_, v)| serde_json::from_str::<Mission>(&v).ok()).filter(|m| m.state == State::Stopped).collect() };
+        for m in &stopped { let all: Vec<String> = m.threads().into_iter().map(|(_, th)| th).collect(); self.mission_cut(m, &all, true).await }
         let ids: Vec<String> = { let w = self.world().await; w.st.entries_with_prefix("mission.").into_iter().filter(|(k, _)| is_mission_key(k)).filter_map(|(_, v)| serde_json::from_str::<Mission>(&v).ok()).filter(|m| m.state == State::Running || !m.outbox.is_empty()).map(|m| m.id).collect() };
         for id in ids {
             {
@@ -747,5 +925,50 @@ mod tests {
         m.max_waves = 1; assert_eq!(status_json(&m)["next"], "close milestone M1 (mission_close): it has had all its rounds", "a round that would be refused is not offered"); m.max_waves = 0;
         m.milestones[0].closing = true; assert_eq!(status_json(&m)["next"], "validating milestone M1");
         m.at = 1; assert_eq!(status_json(&m)["next"], "plan the first round of milestone M2 (mission_round)");
+    }
+    #[test] fn status_says_whose_pause_it_is_and_that_a_stopped_mission_is_over() {
+        let mut m = Mission { id: "mi1".into(), thread: "t0".into(), state: State::Running, ..Default::default() };
+        m.milestones = vec![Milestone { id: "M1".into(), open: true, tasks: vec![Task { id: "a".into(), role: "r".into(), state: TaskState::Done, ..Default::default() }], ..Default::default() }];
+        // the person's own pause: the agent is told it is not its to resume, in its words and not in the panel's ("paused by you")
+        m.person("pause", "mi1", 0).unwrap(); let v = status_json(&m); assert_eq!(m.why, "paused by you");
+        assert_eq!((v["state"].as_str(), v["by_person"].as_bool(), v["why"].as_str()), (Some("paused"), Some(true), Some("paused by the person")));
+        assert_eq!(v["next"], "paused by the person: only they resume it (Resume in this thread's panel). End your turn");
+        assert!(m.control("resume", "").is_err(), "and mission_control answers the same");
+        // stopped: the state is its own word, and what is next names the one thing left to do
+        m.person("stop", "mi1", 0).unwrap(); let v = status_json(&m); assert_eq!(m.why, "stopped by you");
+        assert_eq!((v["state"].as_str(), v["by_person"].as_bool(), v["why"].as_str()), (Some("stopped"), Some(false), Some("stopped by the person")));
+        assert_eq!(v["next"], "stopped by the person for good: nothing more of it runs. Start a new mission (mission_create) only if they ask for one");
+        assert!(STOPPED.starts_with("the person stopped this mission for good") && STOPPED.contains("mission_create"));
+        // a pause of the hub's own still reads as before
+        let mut h = Mission { id: "mi2".into(), state: State::Running, ..Default::default() }; h.pause("task a failed").unwrap(); assert_eq!(status_json(&h)["next"], "paused: task a failed");
+    }
+    #[test] fn what_a_mission_spent_and_has_left_is_kept_beside_it() {
+        assert_eq!((spend_key("mi1-2"), left_key("mi1-2")), ("mission.spend.mi1-2".to_string(), "mission.left.mi1-2".to_string()));
+        assert!(!is_mission_key(&spend_key("mi1-2")) && !is_mission_key(&left_key("mi1-2")), "neither is read as a mission");
+    }
+    #[test] fn a_plan_an_agent_gives_names_no_thread_that_ran() {
+        let ms: Vec<Milestone> = serde_json::from_value(json!([{"id":"M1","gates":["validator"],"validators":["t7","t8"],"tasks":[{"id":"a","role":"r","prompt":"p","thread":"t1","past":["t2","t3"]}]}])).unwrap();
+        assert!(ms[0].validators.len() == 2 && ms[0].tasks[0].past.len() == 2, "as the JSON said");
+        let m = Mission { thread: "t0".into(), milestones: fresh_plan(ms), ..Default::default() };
+        assert!(m.milestones[0].validators.is_empty() && m.milestones[0].tasks[0].past.is_empty() && m.threads().is_empty(), "a thread a plan names would be counted in the mission's spend");
+    }
+    #[test] fn status_lists_what_was_spent_and_what_is_left() {
+        let mut m = Mission { id: "mi1".into(), thread: "t0".into(), state: State::Running, based: true, base_nano: 100, ..Default::default() };
+        m.milestones = vec![Milestone { id: "M1".into(), validators: vec!["v1".into()], tasks: vec![Task { id: "a".into(), role: "r".into(), state: TaskState::Done, thread: "t1".into(), spent_nano: 300, ..Default::default() }], ..Default::default() }];
+        let used = |nano: u64, tokens: u64, turns: u64, provider: &str| Usage { nano, tokens, turns, provider: provider.into(), busy: false };
+        let t = m.tally(&|th: &str| match th { "t0" => used(150, 9, 2, "claude"), "t1" => used(400, 40, 1, "codex"), "v1" => used(0, 7, 1, "codex"), _ => Usage::default() });
+        let left = vec![json!({"provider":"codex","label":"Default account","remainingPercent":null,"held":false,"heldUntil":0,"windows":[]})];
+        let v = status_spend(&m, &t, left.clone());
+        assert_eq!((v["spentNano"].as_u64(), v["spent"]["totalNano"].as_u64(), v["budgetLeftNano"].is_null()), (Some(450), Some(450), true), "every thread, the orchestrator's since its baseline; no budget, nothing left of one");
+        assert_eq!(v["spent"]["byRole"], json!({"orchestrator":{"nano":50,"tokens":9,"turns":2,"threads":1,"unpriced":false},"r":{"nano":400,"tokens":40,"turns":1,"threads":1,"unpriced":false},"validator":{"nano":0,"tokens":7,"turns":1,"threads":1,"unpriced":true}}));
+        assert_eq!(v["spent"]["byProvider"], json!({"claude":{"nano":50,"tokens":9,"turns":2,"threads":1,"unpriced":false},"codex":{"nano":400,"tokens":47,"turns":2,"threads":2,"unpriced":true}}));
+        assert_eq!((&v["spent"]["orchestrator"], &v["spent"]["validators"]), (&v["spent"]["byRole"]["orchestrator"], &v["spent"]["byRole"]["validator"]));
+        assert!(v["left"] == json!(left) && v["left"][0]["remainingPercent"].is_null(), "a provider that reports nothing is null, never a figure");
+        // what status always said is still there
+        assert_eq!((v["state"].as_str(), v["milestone"].as_str(), v["next"].is_string(), v["id"].as_str()), (Some("running"), Some("M1"), true, Some("mi1")));
+        // with a budget: what it has left; and the mission never says less than it already knows it spent
+        m.budget_nano = 1_000; assert_eq!(status_spend(&m, &t, vec![])["budgetLeftNano"], 550); assert_eq!(status_spend(&m, &t, vec![])["left"], json!([]));
+        m.seen_nano = 2_000; let v = status_spend(&m, &t, vec![]); assert_eq!((v["spentNano"].as_u64(), v["budgetLeftNano"].as_u64()), (Some(2_000), Some(0)));
+        assert_eq!(status_json(&m)["spentNano"], 2_000);
     }
 }
