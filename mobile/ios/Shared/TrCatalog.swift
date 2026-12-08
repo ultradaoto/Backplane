@@ -5749,6 +5749,12 @@ machines.setup.ui.ready	Ready	準備完了	Listo
 machines.setup.ui.attention	Needs attention	対応が必要	Requiere atención
 machines.setup.ui.unknown	Unknown	未確認	Sin confirmar
 machines.setup.ui.readonly	Read-only access	閲覧のみ	Acceso de solo lectura
+machines.setup.ui.busy.moving	Moving…	移動中…	Moviendo…
+machines.setup.ui.busy.sending	Sending…	送信中…	Enviando…
+machines.setup.ui.busy.starting	Starting…	開始中…	Iniciando…
+machines.setup.ui.busy.installing	Installing…	インストール中…	Instalando…
+machines.setup.ui.busy.checking	Checking…	確認中…	Comprobando…
+machines.setup.ui.busy.connecting	Connecting…	接続中…	Conectando…
 web.machines.steps	Finish setting up	セットアップを完了する	Termina la configuración
 web.machines.yours	Your machines	あなたのマシン	Tus máquinas
 web.machines.hint.title	Keep assistant running while {here} sleeps	{here} のスリープ中も Uberbot を動かし続ける	Mantén Uberbot en marcha mientras {here} duerme
@@ -5913,7 +5919,7 @@ settings.sub.notifications	Alerts, sounds, quiet hours, and webhooks.	通知、�
 settings.sub.agents	Default model, permissions, skills, MCP servers, and rules.	既定モデル、権限、スキル、MCP サーバー、ルール。	Modelo predeterminado, permisos, habilidades, servidores MCP y reglas.
 settings.sub.voice	Dictation, microphone, and ring recordings.	音声入力、マイク、リング録音。	Dictado, micrófono y grabaciones del anillo.
 settings.sub.machines	Paired phones, browsers, and linked computers.	ペアリング済みのスマートフォン、ブラウザ、接続マシン。	Teléfonos vinculados, navegadores y equipos enlazados.
-settings.sub.editors	KiCad, SolidCraft, FreeCAD, and routing.	KiCad、SolidCraft、FreeCAD、配線設定。	KiCad, SolidCraft, FreeCAD y enrutado.
+settings.sub.editors	KiCad, tscircuit, SolidCraft, FreeCAD, and routing.	KiCad, tscircuit、SolidCraft、FreeCAD、配線設定。	KiCad, tscircuit, SolidCraft, FreeCAD y enrutado.
 settings.sub.about	Updates, privacy, licences, and setup.	更新、プライバシー、ライセンス、初期設定。	Actualizaciones, privacidad, licencias y configuración.
 settings.accounts.notsetup	Providers not set up	未設定のプロバイダー	Proveedores sin configurar
 settings.about.pkg	Updates install with your system package.	アップデートはシステムパッケージでインストールされます。	Las actualizaciones se instalan con el paquete del sistema.
@@ -6100,6 +6106,38 @@ focus.zone.radar.empty	Nothing drifting. Commitments and active projects are on 
 focus.act.delegate	Delegate	委任	Delegar
 focus.act.drop	Drop	取り下げ	Descartar
 focus.act.park	Park	保留	Pausar
+eda.editors	Editors	エディター	Editores
+eda.backend	EDA backend	EDA バックエンド	Motor EDA
+eda.backend.detail	Use either automatically, or prefer one when a project has both.	両方を自動で使い分けます。両方あるプロジェクトでは優先する方を選べます。	Usa cualquiera automáticamente o elige cuál preferir cuando un proyecto tenga ambos.
+eda.auto	Either (auto)	自動（両方）	Cualquiera (auto)
+gpui.mgmt.bom.checked	Checked	確認済み	Comprobado
+gpui.mgmt.bom.refreshing	refreshing	更新中	actualizando
+gpui.mgmt.bom.stock.checked	Stock checked:	在庫確認済み:	Stock comprobado:
+gpui.mgmt.bom.search.ph	Search fab catalog (MPN, value, LCSC)…	製造元カタログを検索（MPN、値、LCSC）…	Buscar en catálogo del fabricante (MPN, valor, LCSC)…
+gpui.mgmt.bom.filter.issues	Issues	問題	Problemas
+gpui.mgmt.bom.filter.out	Out	在庫切れ	Sin stock
+gpui.mgmt.bom.filter.unmatched	Unmatched	未一致	Sin coincidencia
+gpui.mgmt.bom.filter.extended	Extended	拡張部品	Extendidas
+gpui.mgmt.bom.recheck.tip	Check live fab stock across every BOM line now	すべてのBOM行の製造元在庫を今すぐ確認します	Comprobar ahora el stock en vivo del fabricante para toda la BOM
+gpui.mgmt.bom.recheck	Check stock	在庫を確認	Comprobar stock
+gpui.mgmt.bom.fix.ai.tip	Ask the agent to replace out-of-stock or unmatched parts with in-stock Basic/Preferred parts	在庫切れや未一致の部品を在庫ありの基本・推奨部品へ置き換えるようエージェントに依頼します	Pedir al agente que reemplace piezas sin stock o sin coincidencia por piezas básicas/preferidas en stock
+gpui.mgmt.bom.fix.ai	Fix stock with AI	AIで在庫を修正	Corregir stock con IA
+gpui.mgmt.bom.no.pn	No part number assigned	部品番号が未設定です	Sin número de parte asignado
+gpui.mgmt.bom.search.tip	Search the fab's in-stock catalog and apply a part to this BOM line	製造元の在庫カタログを検索し、このBOM行に部品を適用します	Buscar en el catálogo en stock del fabricante y aplicar una pieza a esta línea
+gpui.mgmt.bom.search.btn	Search catalog	カタログ検索	Buscar catálogo
+gpui.mgmt.bom.search.nofee	No-fee (Basic/Pref)	手数料無料（基本/推奨）	Sin tarifa (Básica/Pref.)
+gpui.mgmt.bom.search.instock	In stock	在庫あり	En stock
+gpui.mgmt.bom.search.pkg	Pkg	パッケージ	Encapsulado
+gpui.mgmt.bom.search.loading	Searching the fab's catalog…	製造元カタログを検索中…	Buscando en el catálogo del fabricante…
+gpui.mgmt.bom.search.empty	No matching parts in the fab's catalog. Try widening filters.	該当する部品が製造元カタログに見つかりません。条件を緩めてみてください。	No hay piezas coincidentes en el catálogo. Prueba ampliando los filtros.
+gpui.mgmt.bom.search.apply.tip	Use this part: writes its MPN and Fab PN to this BOM line	この部品を使用：MPNと製造元部品番号をこのBOM行に書き込みます	Usar esta pieza: escribe su MPN y código de fabricante en esta línea
+gpui.order.bom.not.in.stock	not in fab stock	製造元在庫なし	sin stock en fabricante
+gpui.order.bom.missing.pn	missing part number	部品番号未設定	falta número de parte
+gpui.order.bom.parts.check	Parts check	部品チェック	Revisión de piezas
+gpui.order.bom.checking	Checking fab stock…	製造元在庫を確認中…	Comprobando stock del fabricante…
+gpui.order.bom.nofee	no-fee	手数料無料	sin tarifa
+gpui.order.bom.in.stock	BOM lines in fab stock	件のBOM行が在庫あり	líneas BOM en stock
+gpui.order.bom.review	Review BOM	BOMを確認	Revisar BOM
 """#
 
     /// thread.count = {n, plural, one {# thread} other {# threads}}

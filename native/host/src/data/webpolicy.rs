@@ -52,6 +52,7 @@ fn classify(method: &str, params: &Value) -> Option<Policy> {
         | "swarm.create"
         | "swarm.post"
         | "machine.term.new"
+        | "machine.term.signin"
         | "term.new"
         | "term.resize"
         | "term.stop"
@@ -76,6 +77,7 @@ fn classify(method: &str, params: &Value) -> Option<Policy> {
         | "turn.interrupt"
         | "viewer.compare"
         | "viewer.follow"
+        | "viewer.eda"
         | "viewer.layout.act"
         | "viewer.watch"
         | "voice.act"
@@ -136,6 +138,8 @@ fn classify(method: &str, params: &Value) -> Option<Policy> {
         | "mentions.resolve"
         | "message.image"
         | "mgmt.bom.alts"
+        | "mgmt.bom.search"
+        | "mgmt.bom.recheck"
         | "mgmt.life.part"
         | "mgmt.watch"
         | "models.list"
@@ -294,7 +298,7 @@ pub fn authorize_with_enterprise(
     if ent.is_enforced() {
         let th = params["thread"].as_str().unwrap_or("");
         let pr = params["project"].as_str().unwrap_or("");
-        if method == "machine.term.new" || crate::data::machines::is_far(params["key"].as_str().unwrap_or("")) || crate::data::machines::is_far(th) || crate::data::machines::is_far(pr) {
+        if matches!(method, "machine.term.new" | "machine.term.signin") || crate::data::machines::is_far(params["key"].as_str().unwrap_or("")) || crate::data::machines::is_far(th) || crate::data::machines::is_far(pr) {
             ent.check_capability(crate::enterprise::policy::Capability::MachinesRemoteFar)?;
         }
         ent.check_rpc(method, params)?;
