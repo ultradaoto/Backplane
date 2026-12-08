@@ -75,8 +75,123 @@ fn altium(root: &str, pro: &str, pcb: &str, sch: &str) -> Files {
 /// Files.is_altium: the project is an Altium one (its files are read by altium/, edited through Altium)
 pub fn is_altium(f: &Files) -> bool { f.pro.to_lowercase().ends_with(".prjpcb") }
 
-pub fn read(root: &str) -> Files {
-    let cfg: serde_json::Value = std::fs::read_to_string(format!("{root}/.backplane.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(serde_json::Value::Null);
+pub fn cli_path(root: &Path, configured: &str) -> Option<std::path::PathBuf> {
+    let binary = if cfg!(windows) { "tsci.cmd" } else { "tsci" };
+    if !configured.is_empty() { return Some(std::path::PathBuf::from(configured)).filter(|p| p.is_file()) }
+    let local = root.join("node_modules/.bin").join(binary);
+    if root.is_absolute() && local.is_file() { return Some(local) }
+    std::env::split_paths(&std::env::var_os("PATH")?).flat_map(|dir| [dir.join(binary), dir.join(if cfg!(windows) { "tscircuit.cmd" } else { "tscircuit" })]).find(|p| p.is_file())
+}
+
+pub fn cli_status(root: &Path, configured: &str) -> String {
+    let Some(path) = cli_path(root, configured) else {
+        return "Not found. Install in your project with npm install tscircuit.".into()
+    };
+    let version = path.canonicalize().ok().and_then(|p| {
+        p.ancestors().skip(1).take(4).find_map(|dir| {
+            let bytes = std::fs::read(dir.join("package.json")).ok()?;
+            let package: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+            matches!(package["name"].as_str(),Some("tscircuit" | "@tscircuit/cli")).then(|| package["version"].as_str().map(str::to_owned)).flatten()
+        })
+    });
+    format!("{}{}", path.display(), version.map(|v| format!(" · {v}")).unwrap_or_default())
+}
+
+/// Select the entry deterministically. Ordinary React packages often have an index.tsx.
+pub fn circuit_entry(root: &Path) -> Option<String> {
+    let files = names(root);
+    if let Some(entry) = files.iter().find(|name| name.ends_with(".circuit.tsx") && root.join(name).is_file()) {
+        return Some(entry.clone())
+    }
+    if let Some(entry) = ["circuit.tsx", "circuit.json"].into_iter().find(|name| root.join(name).is_file()) {
+        return Some(entry.to_owned())
+    }
+    let config = files.iter().any(|name| name.starts_with("tscircuit.config.") && root.join(name).is_file());
+    let depends = || -> Option<bool> {
+        let package: serde_json::Value = serde_json::from_reader(std::fs::File::open(root.join("package.json")).ok()?).ok()?;
+        Some(["dependencies", "devDependencies", "peerDependencies"].iter().filter_map(|key| package[key].as_object())
+            .any(|deps| deps.keys().any(|name| name == "tscircuit" || name.starts_with("@tscircuit/"))))
+    };
+    if config || depends() == Some(true) {
+        if let Some(entry) = ["index.tsx", "circuit.tsx", "board.tsx", "src/index.tsx", "src/circuit.tsx", "lib/index.tsx"]
+            .into_iter().find(|name| root.join(name).is_file()) {
+            return Some(entry.to_owned())
+        }
+        for sub in ["src", "lib"] {
+            let sub_dir = root.join(sub);
+            if let Some(entry) = names(&sub_dir).into_iter().find(|name| name.ends_with(".circuit.tsx") && sub_dir.join(name).is_file()) {
+                return Some(format!("{sub}/{entry}"))
+            }
+        }
+    }
+    None
+}
+
+pub const PROJECT_SETTING_PREFIX: &str = "eda.project.";
+
+static BACKEND: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+static BACKEND_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+static PROJECT_BACKENDS: std::sync::OnceLock<std::sync::RwLock<std::collections::HashMap<String, u8>>> = std::sync::OnceLock::new();
+
+fn project_map() -> &'static std::sync::RwLock<std::collections::HashMap<String, u8>> {
+    PROJECT_BACKENDS.get_or_init(Default::default)
+}
+fn norm_root(root: &str) -> String {
+    let trimmed = root.trim_end_matches(['/', '\\']);
+    if trimmed.is_empty() { root.to_string() } else { trimmed.to_string() }
+}
+fn encode_backend(value: &str) -> u8 {
+    match value { "kicad" => 1, "tscircuit" => 2, _ => 0 }
+}
+fn decode_backend(code: u8) -> &'static str {
+    match code { 1 => "kicad", 2 => "tscircuit", _ => "auto" }
+}
+pub fn set_backend(value: &str) {
+    BACKEND.store(encode_backend(value), std::sync::atomic::Ordering::Release);
+    BACKEND_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+}
+pub fn backend() -> &'static str {
+    decode_backend(BACKEND.load(std::sync::atomic::Ordering::Acquire))
+}
+pub fn set_project_backend(root: &str, value: &str) {
+    let key = norm_root(root);
+    if key.is_empty() { return }
+    let code = encode_backend(value);
+    let mut map = project_map().write().unwrap();
+    if code == 0 { map.remove(&key); } else { map.insert(key, code); }
+    BACKEND_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+}
+pub fn project_backend(root: &str) -> Option<&'static str> {
+    let key = norm_root(root);
+    if key.is_empty() { return None }
+    let code = project_map().read().unwrap().get(&key).copied()?;
+    match code { 1 => Some("kicad"), 2 => Some("tscircuit"), _ => None }
+}
+pub fn sync_project_backends<'a>(entries: impl Iterator<Item = (&'a str, &'a str)>) {
+    let mut map = project_map().write().unwrap();
+    map.clear();
+    for (k, v) in entries {
+        if let Some(root) = k.strip_prefix(PROJECT_SETTING_PREFIX) {
+            let key = norm_root(root);
+            let code = encode_backend(v);
+            if !key.is_empty() && code != 0 { map.insert(key, code); }
+        }
+    }
+    BACKEND_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+}
+pub fn backend_gen() -> u64 {
+    BACKEND_GEN.load(std::sync::atomic::Ordering::Acquire)
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Backends {
+    pub available: Vec<&'static str>,
+    pub active: &'static str,
+}
+
+fn has_any(f: &Files) -> bool { !f.pro.is_empty() || !f.pcb.is_empty() || !f.sch.is_empty() }
+
+fn read_cad_files(root: &str, cfg: &serde_json::Value) -> Files {
     let g = |k: &str| cfg.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
     let all = found(Path::new(root));
     let top = pick(&names(Path::new(root)), ".kicad_pro");
@@ -98,11 +213,126 @@ pub fn read(root: &str) -> Files {
         sch: abs(root, &if sch.is_empty() { in_dir(dir_of(&pro), &named(&ns, &stem, ".kicad_sch")) } else { sch }), all }
 }
 
+fn read_circuit_files(root: &str) -> Option<Files> {
+    circuit_entry(Path::new(root)).map(|entry| {
+        let source = abs(root, &entry);
+        Files { pro: source.clone(), pcb: source.clone(), sch: source, all: vec![] }
+    })
+}
+
+fn effective_preference<'a>(root: &str, cfg: &'a serde_json::Value, global: &'a str) -> &'a str {
+    if let Some(p) = project_backend(root) { return p }
+    if let Some(p) = cfg.get("eda").and_then(|v| v.as_str()).filter(|v| matches!(*v, "kicad" | "tscircuit")) {
+        return p
+    }
+    global
+}
+
+pub fn read(root: &str) -> Files { read_with(root, backend()) }
+
+pub fn read_with(root: &str, backend: &str) -> Files {
+    let cfg: serde_json::Value = std::fs::read_to_string(format!("{root}/.backplane.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(serde_json::Value::Null);
+    let cad = read_cad_files(root, &cfg);
+    let circuit = read_circuit_files(root);
+    let has_cad = has_any(&cad);
+    match (has_cad, circuit) {
+        (true, Some(c)) => {
+            if effective_preference(root, &cfg, backend) == "tscircuit" { c } else { cad }
+        }
+        (false, Some(c)) => c,
+        (true, None) => cad,
+        (false, None) => Files::default(),
+    }
+}
+
+pub fn backends(root: &str) -> Backends {
+    if root.is_empty() { return Backends::default() }
+    let cfg: serde_json::Value = std::fs::read_to_string(format!("{root}/.backplane.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(serde_json::Value::Null);
+    let cad = read_cad_files(root, &cfg);
+    let circuit = read_circuit_files(root);
+    let has_cad = has_any(&cad);
+    let alt = has_cad && is_altium(&cad);
+    let has_kicad = has_cad && !alt;
+    let has_tsci = circuit.is_some();
+    let mut available = vec![];
+    if has_kicad { available.push("kicad"); }
+    if has_tsci { available.push("tscircuit"); }
+    let active = match (has_cad, has_tsci) {
+        (true, true) => {
+            if effective_preference(root, &cfg, backend()) == "tscircuit" { "tscircuit" } else if alt { "altium" } else { "kicad" }
+        }
+        (false, true) => "tscircuit",
+        (true, false) => if alt { "altium" } else { "kicad" },
+        (false, false) => "",
+    };
+    Backends { available, active }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     fn tmp(n: &str) -> crate::plat::tmp::TempDir { crate::plat::tmp::dir(&format!("kp-{n}")) }
     fn touch(p: std::path::PathBuf) { std::fs::create_dir_all(p.parent().unwrap()).unwrap(); std::fs::write(p, "").unwrap() }
+    #[test] fn circuit_entry_requires_evidence_and_preserves_existing_cad() {
+        let dir = tmp("circuit");
+        let root = dir.to_str().unwrap();
+        touch(dir.join("index.tsx"));
+        assert!(read(root).pcb.is_empty());
+        std::fs::write(dir.join("package.json"), r#"{"devDependencies":{"tscircuit":"1"}}"#).unwrap();
+        assert!(read(root).sch.ends_with("index.tsx"));
+        touch(dir.join("board.circuit.tsx"));
+        assert!(read(root).pcb.ends_with("board.circuit.tsx"));
+        touch(dir.join("existing.kicad_pcb"));
+        assert!(read(root).pcb.ends_with("existing.kicad_pcb"));
+        touch(dir.join("existing.kicad_pro"));
+        assert!(read(root).pro.ends_with("existing.kicad_pro"));
+        assert!(read_with(root, "tscircuit").pcb.ends_with("board.circuit.tsx"));
+        assert!(read_with(root, "kicad").pcb.ends_with("existing.kicad_pcb"));
+    }
+    #[test] fn either_backend_never_blocks_single_backend_projects_and_switches_dual() {
+        let k_only = tmp("kicad-only");
+        let kr = k_only.to_str().unwrap();
+        touch(k_only.join("only.kicad_pro"));
+        touch(k_only.join("only.kicad_pcb"));
+        assert!(read_with(kr, "tscircuit").pcb.ends_with("only.kicad_pcb"), "KiCad-only project must still work when tscircuit is preferred");
+        assert!(read_with(kr, "auto").pcb.ends_with("only.kicad_pcb"));
+        assert_eq!(backends(kr), Backends { available: vec!["kicad"], active: "kicad" });
+
+        let t_only = tmp("tsci-only");
+        let tr = t_only.to_str().unwrap();
+        touch(t_only.join("circuit.tsx"));
+        assert!(read_with(tr, "kicad").pcb.ends_with("circuit.tsx"), "tscircuit-only project must still work when KiCad is preferred");
+        assert!(read_with(tr, "auto").pcb.ends_with("circuit.tsx"));
+        assert_eq!(backends(tr), Backends { available: vec!["tscircuit"], active: "tscircuit" });
+
+        let cfg_only = tmp("tsci-cfg");
+        touch(cfg_only.join("tscircuit.config.ts"));
+        touch(cfg_only.join("src/index.tsx"));
+        assert_eq!(circuit_entry(&cfg_only).as_deref(), Some("src/index.tsx"));
+
+        let dual = tmp("dual");
+        let dr = dual.to_str().unwrap();
+        touch(dual.join("a.kicad_pro"));
+        touch(dual.join("a.kicad_pcb"));
+        touch(dual.join("a.circuit.tsx"));
+        assert_eq!(backends(dr), Backends { available: vec!["kicad", "tscircuit"], active: "kicad" });
+        assert!(read_with(dr, "auto").pcb.ends_with("a.kicad_pcb"));
+        assert!(read_with(dr, "tscircuit").pcb.ends_with("a.circuit.tsx"));
+
+        set_project_backend(dr, "tscircuit");
+        assert!(read_with(dr, "auto").pcb.ends_with("a.circuit.tsx"));
+        assert!(read_with(dr, "kicad").pcb.ends_with("a.circuit.tsx"));
+        assert_eq!(backends(dr), Backends { available: vec!["kicad", "tscircuit"], active: "tscircuit" });
+
+        set_project_backend(dr, "kicad");
+        assert!(read_with(dr, "tscircuit").pcb.ends_with("a.kicad_pcb"));
+        assert_eq!(backends(dr), Backends { available: vec!["kicad", "tscircuit"], active: "kicad" });
+
+        set_project_backend(dr, "auto");
+        std::fs::write(dual.join(".backplane.json"), r#"{"eda":"tscircuit"}"#).unwrap();
+        assert!(read_with(dr, "auto").pcb.ends_with("a.circuit.tsx"));
+        assert_eq!(backends(dr), Backends { available: vec!["kicad", "tscircuit"], active: "tscircuit" });
+    }
     #[test] fn project_in_the_root_wins_and_prefers_the_matching_name() {
         let r = tmp("a"); for f in ["x.kicad_pro", "x.kicad_pcb", "other.kicad_pcb", "x.kicad_sch", "sub/y.kicad_pro", "sub/y.kicad_pcb"] { touch(r.join(f)) }
         let f = read(r.to_str().unwrap()); let root = crate::plat::tmp::sl(r.to_str().unwrap()); use crate::plat::tmp::sl;
@@ -142,12 +372,15 @@ mod tests {
             "Pictures/Photos Library.photoslibrary/bad.PrjPcb",
             "Pictures/Photo Booth Library/bad.kicad_pro",
             "hw/good.kicad_pro",
-            "library/sub.kicad_pro",
             "alt/good.PrjPcb",
         ] { touch(r.join(f)) }
         let k = found(&r);
-        assert_eq!(k, vec!["hw/good.kicad_pro", "library/sub.kicad_pro"], "must skip Library/AddressBook and Photos libraries, keep project library/: {k:?}");
+        assert_eq!(k, vec!["hw/good.kicad_pro"], "must skip Library/AddressBook and Photos libraries: {k:?}");
         let a = altium_found(&r);
         assert_eq!(a, vec!["alt/good.PrjPcb"], "altium_found must skip TCC-protected dirs: {a:?}");
+        // Keep a separate temp root for a legitimate project `library/` folder so case-insensitive filesystems (macOS APFS, Windows NTFS) do not merge it with `Library/`.
+        let p = tmp("tcc-proj");
+        touch(p.join("library/sub.kicad_pro"));
+        assert_eq!(found(&p), vec!["library/sub.kicad_pro"], "must keep legitimate project library/");
     }
 }

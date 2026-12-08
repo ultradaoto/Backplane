@@ -20,7 +20,7 @@ pub(crate) fn of_ptr(hub: &Hub) -> Option<Arc<Bots>> { let p = std::ptr::from_re
 pub async fn chat_thread(hub: &Arc<Hub>, bot: &str) -> Option<String> {
     // a bot of a linked machine: its own thread there, as the mirror names it
     if bot.contains('~') { let mut th = None; on_far(hub, &crate::net::far::link(bot), |_, w| th = w.bot(bot).filter(|b| !b.deleted).map(|b| b.thread.clone())); return th.filter(|t| crate::net::far::is(t)) }
-    let b = of(hub)?; let w = b.world().await;
+    let b = of(hub)?; let w = b.world_read().await;
     let own = w.bot(bot).map(|b| b.thread.clone()).unwrap_or_default();
     let th = if w.uber_is(bot) { w.ub_chat() } else { own };
     (!th.is_empty()).then_some(th)
@@ -90,15 +90,28 @@ fn ago(now: u64, at: u64) -> String { if at == 0 { return "never".into() } let s
 pub async fn page(hub: &Arc<Hub>, bot: &str, tab: &str, now: u64) -> Option<Value> { page_from(hub, bot, tab, now, 0).await }
 /// `from`: the first memory of the Memory tab's page (an index the page boundaries gave: `memoryNext` and `memoryPrev` of the reply; any other number is rounded down to a boundary).
 pub async fn page_from(hub: &Arc<Hub>, bot: &str, tab: &str, now: u64, from: usize) -> Option<Value> {
+    bot_view_from(hub, bot, tab, now, from).await.1
+}
+
+/// Combined `chat_thread` + `page_from` in a single `bots.world_read()` acquisition for `view.open` / `view.update`.
+pub async fn bot_view_from(hub: &Arc<Hub>, bot: &str, tab: &str, now: u64, from: usize) -> (Option<String>, Option<Value>) {
     if bot.contains('~') {
         let link = crate::net::far::link(bot);
         let uber = far_uber(hub).await == bot;
-        let mut v = None; on_far(hub, &link, |mark, w| v = far_page(w, bot, tab, now, from, uber, mark));
-        return v
+        let (mut th, mut v) = (None, None);
+        on_far(hub, &link, |mark, w| {
+            th = w.bot(bot).filter(|b| !b.deleted).map(|b| b.thread.clone());
+            v = far_page(w, bot, tab, now, from, uber, mark);
+        });
+        return (th.filter(|t| crate::net::far::is(t)), v);
     }
-    let b = of(hub)?; let w = b.world().await;
-    let me = w.bot(bot).filter(|b| !b.deleted)?.clone();
-    let uber = w.uber_is(bot); let tabs: &[&str] = if uber { &UBER_TABS } else { &TABS };
+    let Some(b) = of(hub) else { return (None, None) };
+    let w = b.world_read().await;
+    let own = w.bot(bot).map(|b| b.thread.clone()).unwrap_or_default();
+    let uber = w.uber_is(bot);
+    let chat_th = { let th = if uber { w.ub_chat() } else { own }; (!th.is_empty()).then_some(th) };
+    let Some(me) = w.bot(bot).filter(|b| !b.deleted).cloned() else { return (chat_th, None) };
+    let tabs: &[&str] = if uber { &UBER_TABS } else { &TABS };
     let on = if tabs.contains(&nav_parent(uber, tab)) { tab } else { default_tab() };
     let parent = nav_parent(uber, on);
     let chat = if uber { w.ub_chat() } else { me.thread.clone() };
@@ -106,13 +119,20 @@ pub async fn page_from(hub: &Arc<Hub>, bot: &str, tab: &str, now: u64, from: usi
     // Delete bot: any bot of this hub but the uberbot (it is taken back first); the clients ask before they send it
     if !uber { v["delete"] = json!({"label":"Delete bot","action":"bot-delete","value":bot,"ask":delete_ask(&me.name)}); }
     // Settings: its name and cat, the control setup's Your uberbot draws (present/onboard_uber.rs), its presses `bot-cat` (present/screen.rs)
-    if on == "settings" { v["catpick"] = crate::present::onboard_uber::cat_row(&format!("bcn.{bot}"), &format!("bcc.{bot}"), &me.name, "", (!me.auto).then_some(me.look), &me.color, "bot-cat", Some("Save name"), ""); }
+    if on == "settings" {
+        v["catpick"] = crate::present::onboard_uber::cat_row(&format!("bcn.{bot}"), &format!("bcc.{bot}"), &me.name, "", (!me.auto).then_some(me.look), &me.color, "bot-cat", Some("Save name"), "");
+        let (brain, budget) = crate::statehost::policies()
+            .and_then(|pol| pol.with_state(|st| bot_runtime_json(st, bot, &chat, now)))
+            .unwrap_or_else(|| { let st = b.state_folded(); bot_runtime_json(&st, bot, &chat, now) });
+        v["brain"] = brain;
+        v["budget"] = budget;
+    }
     if tab_of_world(&w, bot, on, now, from, &mut v) {
         // Routines: the one whose turn is running now says so (its Run does nothing until it ends: routines.rs `routine_run`)
         if on == "routines" && !uber { let busy = turn_running(&me.thread); if let Some(rs) = v["routines"].as_array_mut() { for r in rs { let last = w.routines.get(r["id"].as_str().unwrap_or("")).map_or(0, |x| x.last); r["running"] = json!(routine_running(busy, last, now)); } } }
         // Settings: the memory tree's state (its engine reads the world itself)
         if on == "settings" && v["recall"].is_object() { drop(w); if let Some(rc) = b.recall.get() { let (n, lines, left) = rc.stats(&me.thread).await; v["recall"]["messages"] = json!(n); v["recall"]["lines"] = json!(lines); v["recall"]["left"] = json!(left); if v["recall"]["on"] == true && rc.on(&me.thread) { v["recall"]["progress"] = rc.publish(&me.thread, false).await; } } }
-        return Some(v)
+        return (chat_th, Some(v));
     }
     match on {
         "hooks" => {
@@ -121,10 +141,8 @@ pub async fn page_from(hub: &Arc<Hub>, bot: &str, tab: &str, now: u64, from: usi
         }
         "status" => {
             // the plane as text, what the uberbot's Status tab and plane_read show (Plane.of / Plane.text)
-            let rooms = b.room_news(&w, now).await;
-            let text = crate::statehost::policies().and_then(|p| p.with_state(|st| super::plane::read(st, &w, &rooms, now, false)));
-            let text = match text { Some(t) => t, None => { let st = b.state_folded(); super::plane::read(&st, &w, &rooms, now, false) } };
-            v["plane"] = json!(text);
+            drop(w);
+            v["plane"] = json!(b.plane_text_unlocked(now, false).await);
         }
         "mail" => {
             let l = super::mail::requests::list(&w, &json!({"bot":bot,"n":40}));
@@ -138,10 +156,10 @@ pub async fn page_from(hub: &Arc<Hub>, bot: &str, tab: &str, now: u64, from: usi
             }).collect()).unwrap_or_default();
             v["mail"] = Value::Array(rows); v["mailTotal"] = l["total"].clone();
         }
-        "tasks" => { if let Some(d) = crate::term::driver::get(hub) { let t = d.tasks_view(bot).await; v["tasks"] = t["items"].clone(); v["taskRuns"] = t["runs"].clone(); } }
+        "tasks" => { drop(w); if let Some(d) = crate::term::driver::get(hub) { let t = d.tasks_view(bot).await; v["tasks"] = t["items"].clone(); v["taskRuns"] = t["runs"].clone(); } }
         _ => {}
     }
-    Some(v)
+    (chat_th, Some(v))
 }
 
 /// The tabs read from a bots world alone (this hub's, or a linked machine's mirror): Memory, Routines, Space and Settings fill `v` and say true.
@@ -175,6 +193,109 @@ fn tab_of_world(w: &super::world::World, bot: &str, on: &str, now: u64, from: us
     true
 }
 
+/// Brain (provider/model/thinking effort) and whole-bot budget/activity snapshot for Bot Settings and the Usage Monitor.
+pub fn bot_runtime_json(st: &crate::state::State, bot: &str, chat_thread: &str, now: u64) -> (Value, Value) {
+    use crate::agents::budget;
+    use crate::present::{botforms, keys, tokstats};
+    let get = |k: &str| st.settings.get(k).map(String::as_str).unwrap_or("");
+    let (provider, model) = st.threads.get(chat_thread)
+        .map(|t| (t.provider.clone(), t.model.clone()))
+        .unwrap_or_else(|| (crate::settings::models::default_now(get("agent.provider"), get("accounts.inventory")), String::new()));
+    let provider = if provider.is_empty() { "claude".to_string() } else { provider };
+    let effort = get(&format!("effort.{chat_thread}")).to_string();
+    let raw_info = crate::agents::speed::info_now();
+    let models_opt = raw_info.is_object().then_some(&raw_info);
+    let agents = keys::picker_agents(models_opt);
+    let providers: Vec<Value> = keys::AGENTS.iter().map(|(p, _)| {
+        json!({"label": botforms::provider_name(p), "value": p, "on": *p == provider, "ok": agents[*p]["ok"] != false})
+    }).collect();
+    let models: Vec<Value> = agents[&provider]["models"].as_array().into_iter().flatten().map(|m| {
+        let val = m["value"].as_str().unwrap_or("");
+        json!({"label": m["label"], "value": val, "note": m["note"], "on": val == model})
+    }).collect();
+    let efforts: Vec<Value> = keys::model_efforts(models_opt, &provider, &model).into_iter().map(|e| {
+        let label = if e.is_empty() { "Auto" } else { e };
+        json!({"label": label, "value": e, "on": e == effort})
+    }).collect();
+    let brain = json!({
+        "provider": provider,
+        "providerLabel": botforms::provider_name(&provider),
+        "model": model,
+        "modelLabel": if model.is_empty() { "Default".to_string() } else { keys::model_short(&model) },
+        "effort": effort,
+        "effortLabel": if effort.is_empty() { "auto".to_string() } else { effort.clone() },
+        "providers": providers,
+        "models": models,
+        "efforts": efforts,
+    });
+
+    // Whole-bot rollup (fallback to chat_thread's own totals for pre-existing logs before tok.bot.* was recorded).
+    let ep = format!("{}{}", get("tok.epoch"), get("tok.recount"));
+    let pre = if ep.is_empty() { "tok.".to_string() } else { format!("tok.{ep}.") };
+    let bot_tot = get(&format!("{pre}bot.{bot}"));
+    let tot_s = if !bot_tot.is_empty() { bot_tot } else { get(&format!("{pre}t.{chat_thread}")) };
+    let (total_tok, total_cost) = tokstats::totals(tot_s);
+    let total_turns = tot_s.split('/').next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+    let total_cost_known = tot_s.split('/').nth(7).and_then(|s| s.parse::<u64>().ok()).unwrap_or(0) > 0;
+
+    let day = crate::state::fam::day_of(now);
+    let parse_today = |v: &str| -> String {
+        let mut it = v.splitn(3, '|');
+        if it.next() == Some(day.as_str()) { it.next().unwrap_or("").to_string() } else { String::new() }
+    };
+    let bd = parse_today(get(&format!("{pre}bd.{bot}")));
+    let today_s = if !bd.is_empty() { bd } else { parse_today(get(&format!("{pre}td.{chat_thread}"))) };
+    let (today_tok, today_cost) = tokstats::totals(&today_s);
+    let today_turns = today_s.split('/').next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+    let today_cost_known = today_s.split('/').nth(7).and_then(|s| s.parse::<u64>().ok()).unwrap_or(0) > 0;
+
+    let ring = get(&format!("{pre}bh.{bot}"));
+    let (recent_turns, recent_toks) = budget::turns_in_window(ring, now, budget::BOT_LOOP_WINDOW_S);
+
+    let daily_usd_raw = get(&budget::bot_daily_usd_key(bot));
+    let daily_tok_raw = get(&budget::bot_daily_tokens_key(bot));
+    let loop_raw = get(&budget::bot_loop_turns_key(bot));
+    let paused_raw = get(&budget::bot_paused_key(bot));
+    let paused_v = serde_json::from_str::<Value>(paused_raw).ok();
+    let paused = paused_v.is_some();
+    let paused_why = paused_v.as_ref().and_then(|v| v["why"].as_str()).unwrap_or("").to_string();
+    let paused_detail = paused_v.as_ref().and_then(|v| v["detail"].as_str()).unwrap_or("").to_string();
+
+    let usd_lim = budget::parse_usd_nano(daily_usd_raw);
+    let tok_lim = budget::parse_tokens_opt(daily_tok_raw);
+    let usd_frac = usd_lim.map(|l| (today_cost as f64 / l.max(1) as f64).clamp(0.0, 1.0)).unwrap_or(0.0);
+    let tok_frac = tok_lim.map(|l| (today_tok as f64 / l.max(1) as f64).clamp(0.0, 1.0)).unwrap_or(0.0);
+
+    let budget_json = json!({
+        "dailyUsd": daily_usd_raw,
+        "dailyUsdLabel": usd_lim.map(budget::format_cap).unwrap_or_else(|| "Off".into()),
+        "dailyTokens": daily_tok_raw,
+        "dailyTokensLabel": tok_lim.map(budget::canonical_tokens).unwrap_or_else(|| "Off".into()),
+        "maxTurns10m": loop_raw,
+        "maxTurns10mLabel": budget::parse_loop_turns_opt(loop_raw).map(|n| format!("{n}/10m")).unwrap_or_else(|| "Off".into()),
+        "todayTurns": today_turns,
+        "todayTokens": today_tok,
+        "todayTokensText": tokstats::short(today_tok),
+        "todayCostNano": today_cost,
+        "todayCostText": if today_cost_known { tokstats::money(today_cost) } else { String::new() },
+        "todayCostKnown": today_cost_known,
+        "totalTurns": total_turns,
+        "totalTokens": total_tok,
+        "totalTokensText": tokstats::short(total_tok),
+        "totalCostNano": total_cost,
+        "totalCostText": if total_cost_known { tokstats::money(total_cost) } else { String::new() },
+        "totalCostKnown": total_cost_known,
+        "recentTurns10m": recent_turns,
+        "recentTokens10m": recent_toks,
+        "dailyUsdFrac": usd_frac,
+        "dailyTokFrac": tok_frac,
+        "paused": paused,
+        "pausedWhy": paused_why,
+        "pausedDetail": paused_detail,
+    });
+    (brain, budget_json)
+}
+
 /// A linked machine's bot, read-only from its mirror: its chat (its thread there, which takes messages through the link), space, memory, routines and
 /// settings. `edit` is false and `mark` names the machine: changes are made there (a request about it is answered "that is done on its own machine").
 pub fn far_page(w: &super::world::World, bot: &str, tab: &str, now: u64, from: usize, uber: bool, mark: &Value) -> Option<Value> {
@@ -201,7 +322,7 @@ fn each_far(hub: &Arc<Hub>, mut f: impl FnMut(&str, &Value, &super::world::World
 fn on_far(hub: &Arc<Hub>, link: &str, mut f: impl FnMut(&Value, &super::world::World)) { each_far(hub, |l, mark, w| if l == link { f(mark, w) }) }
 /// The far uberbot shown here ("" when this hub has one of its own, or no linked machine does)
 async fn far_uber(hub: &Arc<Hub>) -> String {
-    let here = match of(hub) { Some(b) => b.world().await.uber_bot(), None => String::new() };
+    let here = match of(hub) { Some(b) => b.world_read().await.uber_bot(), None => String::new() };
     if !here.is_empty() { return String::new() }
     let mut far = vec![]; each_far(hub, |_, _, w| far.push(mirrored_uber(w)));
     uber_shown("", &far)
@@ -210,11 +331,44 @@ async fn far_uber(hub: &Arc<Hub>) -> String {
 /// The one uberbot as this hub shows it, `(id, name)`: its own, else the one a linked machine holds (the home is there), read from that
 /// machine's mirror; empty when there is none anywhere. One bot whichever machine is asked (net/presence.rs).
 pub async fn uber_named(hub: &Arc<Hub>) -> (String, String) {
-    if let Some(b) = of(hub) { let w = b.world().await; let u = w.uber_bot(); if !u.is_empty() { let n = w.bot(&u).map(|x| x.name.clone()).unwrap_or_default(); return (u, n) } }
-    let u = far_uber(hub).await;
+    if let Some(b) = of(hub) { let w = b.world_read().await; let u = w.uber_bot(); if !u.is_empty() { let n = w.bot(&u).map(|x| x.name.clone()).unwrap_or_default(); return (u, n) } }
+    far_uber_named(hub)
+}
+fn far_uber_named(hub: &Arc<Hub>) -> (String, String) {
+    let mut far = vec![]; each_far(hub, |_, _, w| far.push(mirrored_uber(w)));
+    let u = uber_shown("", &far);
     if u.is_empty() { return Default::default() }
     let mut name = String::new(); each_far(hub, |_, _, w| if name.is_empty() { if let Some(b) = w.bot(&u) { name = b.name.clone() } });
     (u, name)
+}
+
+/// All post-assemble bots metadata needed by `view.open` / `view.update`, gathered in a single `bots.world_read()` acquisition.
+pub struct ViewBotsMeta {
+    pub has_local_uber: bool,
+    pub uber_named: (String, String),
+    pub conflicts: Vec<crate::present::fleet::mem_conflict::MemoryConflictCard>,
+}
+pub async fn view_meta(hub: &Arc<Hub>, conflict_uid: &str, here_name: &str) -> ViewBotsMeta {
+    if let Some(b) = of(hub) {
+        let (has_local_uber, local_named, conflicts) = {
+            let w = b.world_read().await;
+            let u = w.uber_bot();
+            let has_local = !u.is_empty();
+            let named = if has_local {
+                let n = w.bot(&u).map(|x| x.name.clone()).unwrap_or_default();
+                Some((u, n))
+            } else {
+                None
+            };
+            let conflicts = crate::present::fleet::mem_conflict::conflict_cards_from_state(hub, &w.ub, conflict_uid, here_name);
+            (has_local, named, conflicts)
+        };
+        let uber_named = local_named.unwrap_or_else(|| far_uber_named(hub));
+        return ViewBotsMeta { has_local_uber, uber_named, conflicts };
+    }
+    let uber_named = far_uber_named(hub);
+    let conflicts = crate::present::fleet::mem_conflict::conflict_cards_now(hub, conflict_uid).await;
+    ViewBotsMeta { has_local_uber: false, uber_named, conflicts }
 }
 
 /// Delete bot's confirm, the same on every client (each shows it as it is, translated): the bot by name and exactly what `bots.delete`
@@ -224,7 +378,7 @@ pub fn delete_ask(name: &str) -> Value { json!({"title":format!("Delete {name}?"
 /// The phone data API (data/1 `bots.list`): this machine's live bots and rooms. A bot's conversation is its own thread (open it like any thread).
 pub async fn directory(hub: &Arc<Hub>) -> serde_json::Value {
     let (mut bots, mut rooms, mut here_rooms, mut uber) = (vec![], vec![], std::collections::HashSet::new(), String::new());
-    if let Some(b) = of(hub) { let w = b.world().await; uber = w.uber_bot(); let (bs, rs) = rows_of(&w, &uber, &Value::Null); bots = bs; rooms = rs; here_rooms = w.rooms.values().filter(|r| !r.deleted).map(|r| r.id.clone()).collect(); }
+    if let Some(b) = of(hub) { let w = b.world_read().await; uber = w.uber_bot(); let (bs, rs) = rows_of(&w, &uber, &Value::Null); bots = bs; rooms = rs; here_rooms = w.rooms.values().filter(|r| !r.deleted).map(|r| r.id.clone()).collect(); }
     let mut far = vec![]; each_far(hub, |_, _, w| far.push(mirrored_uber(w)));
     let uber = uber_shown(&uber, &far);
     each_far(hub, |_, mark, w| { let (bs, rs) = rows_of(w, &uber, mark); bots.extend(bs); rooms.extend(far_rooms(rs, &here_rooms)); });
@@ -270,15 +424,23 @@ pub async fn room_page(hub: &Arc<Hub>, room: &str, now: u64) -> Option<Value> {
         return Some(json!({"kind":"room","id":room,"name":name,"title":name,"members":members.join(", "),"posts":posts,"mark":mark,"ephemeral":life.0,"closed":life.1,"keep":false}))
     }
     let b = of(hub)?;
-    let (name, members, life, swarm, proj_root) = { let w = b.world().await; let r = w.room(room).filter(|r| !r.deleted)?; let pr = w.projects.get(&r.project).filter(|(_, root, rem)| !rem && !root.is_empty()).map(|(_, root, _)| root.clone()).unwrap_or_default(); (r.name.clone(), super::swarm::names(&w, r).into_iter().map(|x| x.1).collect::<Vec<_>>(), (r.ephemeral, r.closed), r.swarm(), pr) };
+    let (name, members, life, swarm, proj_root, lines, board_snap) = {
+        let w = b.world_read().await;
+        let r = w.room(room).filter(|r| !r.deleted)?;
+        let pr = w.projects.get(&r.project).filter(|(_, root, rem)| !rem && !root.is_empty()).map(|(_, root, _)| root.clone()).unwrap_or_default();
+        let sw = r.swarm();
+        let lines = if sw { vec![] } else { w.room_lines.get(room).cloned().unwrap_or_default() };
+        let snap = if sw { super::rpc::Bots::board_snap(&w, room) } else { None };
+        (r.name.clone(), super::swarm::names(&w, r).into_iter().map(|x| x.1).collect::<Vec<_>>(), (r.ephemeral, r.closed), sw, pr, lines, snap)
+    };
     let posts: Vec<Value> = if swarm { vec![] } else {
-        room_posts(hub, room, 200).await?.into_iter().map(|p| { let from = p["from"].as_str().unwrap_or("").to_string();
+        room_posts_from_lines(hub, &lines, 200).into_iter().map(|p| { let from = p["from"].as_str().unwrap_or("").to_string();
             post_json(&p, &from, now) }).collect()
     };
     // Life.keep: a bots' exchange opened by its id offers Keep (a linked machine's is kept there)
     let mut pg = json!({"kind":"room","id":room,"name":name,"title":name,"members":members.join(", "),"posts":posts,"ephemeral":life.0,"closed":life.1,"keep":life.0});
     // a swarm's room (docs/SWARM.md): its board as the swarm page draws it (members with live state and colour, posts with tags, claims) and the controls it offers
-    if swarm { if let Some(mut sw) = b.board(room, "", 200, false).await {
+    if swarm { if let Some(snap) = board_snap { let mut sw = b.board_from(room, snap, "", 200, false).await;
         let st = sw["room"]["state"].as_str().unwrap_or("").to_string();
         let acts: Vec<Value> = match st.as_str() { "active" => vec![json!({"label":"Pause","action":"swarm-act","value":"pause"}), json!({"label":"Stop","action":"swarm-act","value":"stop"})],
             "paused" => vec![json!({"label":"Resume","action":"swarm-act","value":"resume"}), json!({"label":"Stop","action":"swarm-act","value":"stop"})], _ => vec![] };
@@ -318,18 +480,28 @@ pub async fn room_page(hub: &Arc<Hub>, room: &str, now: u64) -> Option<Value> {
 /// Whether `room.delete` may delete it: a room of this machine the lists show (no bots' exchange, swarm or direct line)
 pub async fn room_deletable(hub: &Arc<Hub>, room: &str) -> bool {
     if room.is_empty() || room.contains('~') || room.starts_with("dm:") { return false }
-    let Some(b) = of(hub) else { return false }; let w = b.world().await; w.room(room).map_or(false, |r| r.listed() && !r.swarm())
+    let Some(b) = of(hub) else { return false }; let w = b.world_read().await; w.room(room).map_or(false, |r| r.listed() && !r.swarm())
 }
 /// What a room link opens (`link.resolve`): any room that is not deleted (a listed room, a bots' exchange, a swarm), here or in a linked machine's mirror,
 /// as `(swarm, name)`. Not the directory: that one lists neither swarms nor exchanges, and a link to a swarm Bub wrote opened nothing (Dec 2026).
 pub async fn room_link(hub: &Arc<Hub>, room: &str) -> Option<(bool, String)> {
     if room.is_empty() || crate::net::far::local(room).starts_with("dm:") { return None }
     if room.contains('~') { let mut got = None; on_far(hub, &crate::net::far::link(room), |_, w| got = w.room(room).filter(|r| !r.deleted).map(|r| (r.swarm(), r.name.clone()))); return got }
-    let b = of(hub)?; let w = b.world().await; w.room(room).filter(|r| !r.deleted).map(|r| (r.swarm(), r.name.clone()))
+    let b = of(hub)?; let w = b.world_read().await; w.room(room).filter(|r| !r.deleted).map(|r| (r.swarm(), r.name.clone()))
 }
 pub async fn room_life(hub: &Arc<Hub>, room: &str) -> Option<(bool, bool)> {
     if room.contains('~') { let mut life = None; on_far(hub, &crate::net::far::link(room), |_, w| life = w.room(room).map(|r| (r.ephemeral, r.closed))); return life }
-    let b = of(hub)?; let w = b.world().await; w.room(room).map(|r| (r.ephemeral, r.closed))
+    let b = of(hub)?; let w = b.world_read().await; w.room(room).map(|r| (r.ephemeral, r.closed))
+}
+fn room_posts_from_lines(hub: &Arc<Hub>, lines: &[usize], limit: usize) -> Vec<serde_json::Value> {
+    let idxs: Vec<usize> = lines.iter().rev().take(limit).rev().copied().filter(|l| *l > 0).map(|l| l - 1).collect();
+    let mut out = vec![];
+    for raw in hub.store.get_many(&idxs).unwrap_or_default() {
+        if let Ok(e) = serde_json::from_str::<serde_json::Value>(&raw) {
+            out.push(serde_json::json!({"id":e["id"],"from":e["from"],"text":e["text"],"at":e["at"]}));
+        }
+    }
+    out
 }
 /// `room.posts`: the newest `limit` posts of a room, oldest first (`{id, from, text, at}`).
 pub async fn room_posts(hub: &Arc<Hub>, room: &str, limit: usize) -> Option<Vec<serde_json::Value>> {
@@ -340,14 +512,11 @@ pub async fn room_posts(hub: &Arc<Hub>, room: &str, limit: usize) -> Option<Vec<
         return Some(lines.iter().rev().take(limit).rev().filter_map(|n| fv.event(&link, *n)).filter_map(|raw| serde_json::from_str::<Value>(&raw).ok())
             .map(|e| json!({"id":e["id"],"from":e["from"],"text":e["text"],"at":e["at"]})).collect())
     }
-    let b = of(hub)?; let w = b.world().await;
+    let b = of(hub)?; let w = b.world_read().await;
     w.room(room)?;
     let lines = w.room_lines.get(room).cloned().unwrap_or_default();
-    let take: Vec<usize> = lines.iter().rev().take(limit).rev().copied().collect();
     drop(w);
-    let mut out = vec![];
-    for l in take { if let Ok(raw) = hub.store.get(l - 1) { if let Ok(e) = serde_json::from_str::<serde_json::Value>(&raw) { out.push(serde_json::json!({"id":e["id"],"from":e["from"],"text":e["text"],"at":e["at"]})) } } }
-    Some(out)
+    Some(room_posts_from_lines(hub, &lines, limit))
 }
 
 #[cfg(test)]

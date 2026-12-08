@@ -90,29 +90,6 @@ static NEXT_CLIENT: AtomicU64 = AtomicU64::new(if cfg!(test) { 1 << 20 } else { 
 pub struct Conn { pub local_view_socket: bool, pub sent: Vec<(String, Value)>, pub client: u64, pub gen: String, pub view_id: String, pub target: Value, pub cbor: bool, pub lastrev: u64 }
 
 pub fn now_ms() -> u64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0) }
-/// (zone name, POSIX rule): TZ or /etc/timezone or /etc/localtime, the rule from the zone file's footer.
-fn machine_zone() -> (String, String) {
-    #[cfg(windows)] {
-        // Windows: no /etc/localtime or zoneinfo: TZ, else the system's zone key mapped to IANA, its rule from the built-in table
-        let name = std::env::var("TZ").ok().filter(|z| !z.is_empty()).or_else(windows_zone).unwrap_or_else(|| "UTC".into());
-        let rule = crate::settings::zone::rule(&name);
-        return (name, if rule.is_empty() { "UTC0".into() } else { rule })
-    }
-    #[allow(unreachable_code)]
-    let name = std::env::var("TZ").ok().filter(|z| !z.is_empty()).or_else(|| std::fs::read_to_string("/etc/timezone").ok().map(|s| s.trim().to_string()))
-        .or_else(|| std::fs::read_link("/etc/localtime").ok().and_then(|p| p.to_string_lossy().split("zoneinfo/").nth(1).map(str::to_string))).unwrap_or_else(|| "UTC".into());
-    let rule = std::fs::read(format!("/usr/share/zoneinfo/{name}")).ok().and_then(|b| { let s = String::from_utf8_lossy(&b).into_owned(); let t = s.trim_end_matches('\n'); t.rsplit('\n').next().map(str::to_string) })
-        .filter(|r| !r.is_empty() && r.len() < 80 && r.is_ascii()).unwrap_or_else(|| "UTC0".into());
-    (name, rule)
-}
-#[cfg(windows)]
-fn windows_zone() -> Option<String> {
-    use windows_sys::Win32::System::Time::{GetDynamicTimeZoneInformation, DYNAMIC_TIME_ZONE_INFORMATION};
-    let mut z: DYNAMIC_TIME_ZONE_INFORMATION = unsafe { std::mem::zeroed() };
-    if unsafe { GetDynamicTimeZoneInformation(&mut z) } == u32::MAX { return None }
-    let n = z.TimeZoneKeyName.iter().position(|c| *c == 0).unwrap_or(z.TimeZoneKeyName.len());
-    crate::settings::zone::from_windows(&String::from_utf16_lossy(&z.TimeZoneKeyName[..n])).map(str::to_string)
-}
 pub fn limits() -> Value { json!({"replyBytes":262144,"entries":32,"recent":24,"searchResults":25,"searchCandidates":128,"chunkBytes":65536}) }
 pub fn capabilities() -> Value { json!({"version":1,"views":{"version":1,"websocketQuery":"view=1","renderers":["mobile"],"compatibility":"explicit-only"},"data":{"proto":"data/1","features":crate::data::FEATURES}}) }
 pub fn error(id: &Value, code: &str) -> Value { json!({"t":"reply","id":id,"ok":false,"error":{"code":code,"retryable":false,"compatibilityRequired":false}}) }
@@ -155,16 +132,53 @@ impl Hub {
 
     /// hub's start-up housekeeping events, written once when the log lacks them (a hub that already ran
     /// here has them): the machine's id, the time zone and its rule, empty account and allowance state.
+    /// Also heals any non-UTC `tz.rule.<name>` stuck on the bad `"UTC0"` fallback once a real rule resolves.
     fn bootstrap(&self) -> Result<()> {
         let have = |k: &str| self.model.try_read().map_or(true, |m| m.setting_seq(k).is_some());
         let at = now_ms() / 1000;
-        let zone = machine_zone();
+        let zone = crate::settings::zone::machine_zone();
         let mut evs: Vec<Value> = vec![];
         let mut set = |k: &str, v: String| evs.push(json!({"$":"SettingSet","key":k,"value":v,"at":at}));
         if !have("machine.id") { let mut b = [0u8; 24]; let _ = crate::plat::fs::random(&mut b); set("machine.id", format!("m{}", hex::encode(b))) }
         if !have("accounts.inventory") { set("accounts.inventory", "{\"version\":1,\"revision\":0,\"profiles\":[],\"error\":\"\"}".into()) }
         if !have("allowance.codex") { set("allowance.codex", format!("{{\"provider\":\"codex\",\"at\":0,\"attempted_at\":{at},\"state\":\"error\",\"auth\":\"unknown\",\"windows\":[],\"source\":\"codex-app-server\",\"phase\":\"complete\"}}")) }
-        if !have("tz.machine") { set("tz.machine", zone.0.clone()); set(&format!("tz.rule.{}", zone.0), zone.1.clone()); set("tz.checked", at.to_string()) }
+        let wrote_machine_rule = if !have("tz.machine") {
+            let rk = format!("tz.rule.{}", zone.0);
+            set("tz.machine", zone.0.clone());
+            set(&rk, zone.1.clone());
+            set("tz.checked", at.to_string());
+            Some(rk)
+        } else { None };
+        let stale_rules: Vec<(String, String)> = {
+            let m = self.model.try_read().map_err(|_| anyhow::anyhow!("model busy at start"))?;
+            let mut out: Vec<(String, String)> = m.settings_with_prefix("tz.rule.").filter_map(|(k, seq)| {
+                if wrote_machine_rule.as_deref() == Some(k.as_str()) { return None }
+                let name = k.strip_prefix("tz.rule.")?.to_string();
+                if crate::settings::zone::utc(&name) { return None }
+                let line = self.store.get(seq as usize - 1).ok()?;
+                let val = serde_json::from_str::<Value>(&line).ok()?.get("value")?.as_str()?.to_string();
+                (val == "UTC0").then_some((k, name))
+            }).collect();
+            for zkey in ["tz.machine", "person.tz", "person.tz.device"] {
+                let Some(seq) = m.setting_seq(zkey) else { continue };
+                let Some(name) = self.store.get(seq as usize - 1).ok()
+                    .and_then(|l| serde_json::from_str::<Value>(&l).ok())
+                    .and_then(|v| v["value"].as_str().map(str::to_string))
+                    .filter(|n| !n.is_empty() && !crate::settings::zone::utc(n)) else { continue };
+                let rk = format!("tz.rule.{name}");
+                if wrote_machine_rule.as_deref() == Some(rk.as_str()) { continue }
+                if m.setting_seq(&rk).is_none() && !out.iter().any(|(k, _)| k == &rk) { out.push((rk, name)); }
+            }
+            out
+        };
+        for (key, name) in stale_rules {
+            let fresh = if name == zone.0 && !zone.1.is_empty() && zone.1 != "UTC0" {
+                zone.1.clone()
+            } else {
+                crate::settings::zone::rule(&name)
+            };
+            if !fresh.is_empty() && fresh != "UTC0" { set(&key, fresh); }
+        }
         // projects whose root folder is gone: " <id> <id> "
         let missing = { let m = self.model.try_read().map_err(|_| anyhow::anyhow!("model busy at start"))?;
             let mut ids: Vec<&String> = m.projects.iter().filter(|(_, p)| !p.removed && !p.root.is_empty() && !std::path::Path::new(&p.root).exists()).map(|(i, _)| i).collect(); ids.sort();
@@ -301,6 +315,7 @@ impl Hub {
         rx.await?
     }
     pub async fn commit_many(&self, events: &[Value]) -> Result<u64> {
+        prof!("commit.wait");
         let (done, rx) = tokio::sync::oneshot::channel();
         // settings lane: a stored secret never reaches the log, the model, the presenter or a client (Hub.step.go, Secret.changes)
         let mut events = events.to_vec(); crate::settings::mask::events(&mut events);
@@ -325,7 +340,7 @@ impl Hub {
         let t_sync = t0.elapsed().as_millis() as u64;
         match wrote {
             Ok(Ok(first_idx)) => {
-                { let mut m = hub.model.write().await; for (i, l) in lines.iter().enumerate() { m.apply_line((first_idx + i + 1) as u32, l); } m.settle(&hub.store); }
+                { let mut m = prof_lock!("model.write", hub.model.write().await); for (i, l) in lines.iter().enumerate() { m.apply_line((first_idx + i + 1) as u32, l); } m.settle(&hub.store); }
                 RAW_TIMES.store((t_sync << 32) | (t0.elapsed().as_millis() as u64 - t_sync).min(u32::MAX as u64), Relaxed);
                 // (parsed only for a presenter that keeps the log: the hub's own takes none, and a client's write waits while this runs)
                 if hub.need_resync.swap(false, Relaxed) { if let Err(e) = hub.fold_log().await { eprintln!("presenter resync failed: {e:#}"); hub.need_resync.store(true, Relaxed); } }
@@ -354,10 +369,12 @@ impl Hub {
                 for c in batch { let _ = c.done.send(Ok(n)); }
                 continue
             }
+            prof!("commit.batch"); prof_only! { bp_prof::gauge("commit.queue", batch.len() as f64); bp_prof::count("commit.events", batch.iter().map(|c| c.events.len() as u64).sum()); }
             // the policies get the batch before it is written: their events join the same write and fsync (Shelve.auto.fix)
             let transforms: Vec<Arc<dyn Transform>> = hub.transforms.read().unwrap().clone();
             let base = hub.store.len() as u64 + 1; // the 1-based line of the batch's first event (only this task appends)
             if !transforms.is_empty() {
+                prof!("commit.transforms");
                 let mut seq = base;
                 for c in batch.iter_mut() {
                     for t in &transforms {
@@ -373,15 +390,15 @@ impl Hub {
             for c in batch.iter_mut() { for e in c.events.iter_mut() { if let Some(o) = e.as_object_mut() { o.shift_remove("_end"); } } }
             let lines: Vec<String> = batch.iter().flat_map(|c| c.events.iter().map(|e| serde_json::to_string(e).unwrap_or_default())).collect();
             let store = hub.store.clone(); let owned = lines.clone();
-            let wrote = tokio::task::spawn_blocking(move || store.append_many(&owned.iter().map(String::as_str).collect::<Vec<_>>())).await;
+            let wrote = tokio::task::spawn_blocking(move || { prof!("io.append"); store.append_many(&owned.iter().map(String::as_str).collect::<Vec<_>>()) }).await;
             match wrote {
                 Ok(Ok(first_idx)) => {
-                    { let mut m = hub.model.write().await; for (i, l) in lines.iter().enumerate() { m.apply_line((first_idx + i + 1) as u32, l); } m.settle(&hub.store); }
+                    { let mut m = prof_lock!("model.write", hub.model.write().await); prof!("commit.model_apply"); for (i, l) in lines.iter().enumerate() { m.apply_line((first_idx + i + 1) as u32, l); } m.settle(&hub.store); }
                     let all: Vec<Value> = batch.iter().flat_map(|c| c.events.iter().cloned()).collect();
-                    { let obs: Vec<Arc<dyn Observer>> = hub.observers.read().unwrap().clone(); for o in obs { let first = (first_idx + 1) as u32; let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| o.committed(&hub, &all, first))); } }
+                    { prof!("commit.observers"); let obs: Vec<Arc<dyn Observer>> = hub.observers.read().unwrap().clone(); for o in obs { let first = (first_idx + 1) as u32; let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| o.committed(&hub, &all, first))); } }
                     // after a presenter restart the whole log (this batch included) is folded instead of the batch
                     if hub.need_resync.swap(false, Relaxed) { if let Err(e) = hub.fold_log().await { eprintln!("presenter resync failed: {e:#}"); hub.need_resync.store(true, Relaxed); } }
-                    else { let _ = hub.presenter.fold(&json!({"t":"changes","items":all,"now":now_ms()})).await; }
+                    else { prof!("commit.presenter_fold"); let _ = hub.presenter.fold(&json!({"t":"changes","items":all,"now":now_ms()})).await; }
                     let n = hub.store.len() as u64; if all.iter().any(signal_affects) { hub.signal_seq.store(n, Relaxed); } let _ = hub.changed.send(n);
                     let mut upto = first_idx;
                     for c in batch { upto += c.events.len(); let _ = c.done.send(Ok(upto as u64)); }
@@ -510,10 +527,29 @@ impl Hub {
     /// Ends the connections a revoke named.
     pub fn close_clients(&self, ids: &[u64]) { let o = self.outboxes.lock().unwrap(); for id in ids { if let Some(t) = o.get(id) { let _ = t.tx.send((Out::Close, 0)); } } }
     /// Read access to the model: threads, projects, entry indexes, pages.
-    pub async fn model(&self) -> tokio::sync::RwLockReadGuard<'_, Model> { self.model.read().await }
+    pub async fn model(&self) -> impl std::ops::Deref<Target = Model> + Send + Sync + '_ { prof_lock!("model.read", self.model.read().await) }
+    /// Lock-free hydrated page: snapshots index picks under a brief `model.read` guard, then hydrates from `store` without holding the lock.
+    pub async fn page(&self, thread: &str, before: u64, limit: usize) -> Result<crate::model::Page> {
+        let picks = { let m = self.model().await; m.page_picks(thread, before, limit) };
+        Model::hydrate_page(&self.store, picks)
+    }
+    /// Lock-free hydrated tail: snapshots newest `n` entry indices under a brief `model.read` guard, then hydrates from `store` without holding the lock.
+    pub async fn tail(&self, thread: &str, n: usize) -> Vec<crate::model::Row> {
+        let ents = { let m = self.model().await; m.tail_ents(thread, n) };
+        Model::hydrate_tail(&self.store, &ents)
+    }
+    /// Lock-free idempotency check for recent messages: snapshots under a brief `model.read` guard, then checks `store` without holding the lock.
+    pub async fn has_recent_message(&self, thread: &str, msg: &str) -> bool {
+        if msg.is_empty() { return false; }
+        let check = { let m = self.model().await; m.recent_message_ents(thread, msg) };
+        match check {
+            None => true,
+            Some(ents) => Model::hydrate_has_recent_message(&self.store, &ents, msg),
+        }
+    }
     /// A setting's current value (None when it has none or was removed); read from the log line the model points at.
     pub async fn setting(&self, key: &str) -> Option<String> {
-        let seq = self.model.read().await.setting_seq(key)?;
+        let seq = prof_lock!("model.read", self.model.read().await).setting_seq(key)?;
         let v: Value = serde_json::from_str(&self.store.get(seq as usize - 1).ok()?).ok()?;
         v["value"].as_str().map(str::to_string)
     }
@@ -575,7 +611,7 @@ impl Hub {
     pub fn view_info_frame(&self) -> Option<Value> {
         let mut i = serde_json::Map::new();
         for (k, v) in self.extra_info.lock().unwrap().iter() {
-            if !v.is_empty() && (k == "hub.offer" || k == "hub.back" || k == crate::settings::provider_notice::INFO_KEY || k == crate::enterprise::policy::INFO_KEY || k == "enterprise.status" || k == "kicad.update" || k == "kicad.install" || k.starts_with("editor.kicad.") || k.starts_with("editor.solidcraft.") || k == "solidcraft.runtime" || k == "solidcraft.install" || k == "solidcraft.web" || k == "solidcraft.web.install" || k.starts_with("kicad.reload.") || k.starts_with("kicad.sel.") || k.starts_with("kicad.coedit.") || k.starts_with("kicad.progress.") || k.starts_with("kicad.checks.") || k.starts_with("browser.tabs.") || k.starts_with("drive.")) {
+            if !v.is_empty() && (k == "hub.offer" || k == "hub.back" || k == crate::settings::provider_notice::INFO_KEY || k == crate::enterprise::policy::INFO_KEY || k == "enterprise.status" || k == "kicad.update" || k == "kicad.install" || k.starts_with("editor.kicad.") || k.starts_with("editor.solidcraft.") || k == "tscircuit.runtime" || k == "solidcraft.runtime" || k == "solidcraft.install" || k == "solidcraft.web" || k == "solidcraft.web.install" || k.starts_with("kicad.reload.") || k.starts_with("kicad.sel.") || k.starts_with("kicad.coedit.") || k.starts_with("kicad.progress.") || k.starts_with("kicad.checks.") || k.starts_with("browser.tabs.") || k.starts_with("drive.")) {
                 i.insert(k.clone(), json!(v));
             }
         }
@@ -602,7 +638,7 @@ impl Hub {
     pub async fn request(&self, c: &mut Conn, msg: &Value) -> Vec<Value> {
         // a view session that names the accounts wire version may manage accounts (settings/accounts_hub.rs `note_request`)
         crate::settings::accounts_hub::note_request(&c.gen, c.client, !c.view_id.is_empty() || msg.get("m").and_then(Value::as_str).map_or(false, |m| m.starts_with("view.")), msg);
-        let out = self.request_one(c, msg).await;
+        let out = prof_trace!({ let n = bp_prof::intern("rpc", msg.get("m").and_then(Value::as_str).unwrap_or("")); bp_prof::note_site(n, file!(), line!(), module_path!()); n }, self.request_one(c, msg)).await;
         // a read sent to a linked machine is answered later (net/rpc.rs pushes it): kept, so it is recorded for the view when it comes (`far_replied`)
         if out.is_empty() && !c.view_id.is_empty() && matches!(msg.get("m").and_then(Value::as_str).unwrap_or(""), "git.diff" | "git.status" | "git.act" | "git.revert" | "files.dir" | "boards.list" | "history.refs")
             && !crate::net::far::params_link(msg.get("p").unwrap_or(&Value::Null)).is_empty() {
@@ -692,6 +728,7 @@ impl Hub {
             let out = handler.call(&me, &Caller { gen: c.gen.clone(), client: c.client }, &id, m, msg.get("p").unwrap_or(&Value::Null)).await;
             human(&out); return out;
         }
+        prof_only! { if let Some(r) = crate::devprof::rpc(m, msg.get("p").unwrap_or(&Value::Null), &self.cfg.home) { return vec![json!({"t":"reply","id":id,"ok":true,"result":r})] } }
         if m == "turn.start" { let out = self.turn_start(&id, msg.get("p").unwrap_or(&Value::Null)).await; human(&out); return out }
         if !m.starts_with("view.") {
             return vec![json!({"t":"reply","id":id,"ok":false,"error":"unknown method"})];
@@ -940,6 +977,34 @@ mod tests {
         assert_eq!(keys, ["remoteReady","viewRevision","renderer","viewId","target","requestRevision","epoch","generation","hub","version","mailDraftContext","window","cmds","session","shown"]);
         assert_eq!(r["viewId"], format!("{}:{}", c.gen, (1u64 << 47) + 5));
     }
+    /// A default (nightly, release) build has no dev-profile surface: its methods are unknown like any other.
+    #[cfg(not(feature = "dev-profile"))]
+    #[tokio::test] async fn dev_profile_methods_do_not_exist_without_the_feature() {
+        let h = start_hub("noprof", Arc::new(Canned { reply: json!({}) })).await; let (mut c, _) = h.connect(true);
+        for m in ["dev.profile.report", "dev.profile.flush"] { assert_eq!(h.request(&mut c, &json!({"id":3,"m":m,"p":{}})).await[0]["error"], "unknown method", "{m}"); }
+    }
+    /// With dev-profile, every request is a real `rpc.<method>` span and a view's presenter work nests under it; `dev.profile.report` ranks them.
+    #[cfg(feature = "dev-profile")]
+    #[tokio::test] async fn dev_profile_measures_real_requests_and_reports_them() {
+        bp_prof::set_slow_ms("rpc", 0.0);
+        let h = start_hub("prof", Arc::new(Canned { reply: json!({"remoteReady":true,"shown":{"a":1},"session":{"sel":""},"cmds":[]}) })).await;
+        let (mut c, _) = h.connect(true);
+        let r0 = req(&c, &h, "view.open", (1 << 47) + 5, json!({})); assert!(h.request(&mut c, &r0).await[0]["ok"] == true);
+        for _ in 0..3 { let _ = h.request(&mut c, &json!({"id":3,"m":"x.y","p":{}})).await; }
+        let r = h.request(&mut c, &json!({"id":4,"m":"dev.profile.report","p":{"top":200,"traces":64,"text":true}})).await; let r = &r[0]["result"];
+        assert_eq!(r["schema_version"], 1);
+        let hot = r["hotspots"].as_array().unwrap(); let find = |n: &str| hot.iter().find(|s| s["name"] == n).cloned();
+        assert!(find("rpc.x.y").map_or(false, |s| s["n"].as_u64().unwrap() >= 3), "{hot:?}");
+        assert!(find("rpc.view.open").is_some() && find("present.view").is_some(), "the presenter's span is recorded: {hot:?}");
+        let t = r["slow_traces"].as_array().unwrap().iter().find(|t| t["name"] == "rpc.view.open").expect("view.open kept with rpc=0");
+        let names = t["children"].to_string(); assert!(names.contains("present.view"), "present.view nests under the request across spawn_blocking: {t}");
+        assert!(r["text"].as_str().unwrap().contains("TOP HOTSPOTS"));
+        // the web client's values (web/src/dev-profile.ts) become web.jsonl snapshots beside the hub's, read back by the same report
+        let w = h.request(&mut c, &json!({"id":5,"m":"dev.profile.web","p":{"spans":{"rpc.view.update":[3.5, 4.0, 9.0],"frame":[16.0, 33.0]},"counters":{"frame.jank16":1},"ua":"test"}})).await;
+        assert_eq!(w[0]["result"]["written"], 2);
+        let snaps = bp_prof::report::load_dir(&bp_prof::dir_of(&h.cfg.home)); let web = snaps.iter().find(|s| s["app"] == "web").expect("web.jsonl");
+        assert_eq!(web["spans"].as_array().unwrap().len(), 2); assert_eq!(web["counters"]["frame.jank16"], 1);
+    }
     #[tokio::test] async fn stale_and_invalid_requests_are_refused() {
         let h = start_hub("stale", Arc::new(Canned { reply: json!({"remoteReady":true,"shown":{},"session":{},"cmds":[]}) })).await;
         let (mut c, _) = h.connect(true);
@@ -968,6 +1033,56 @@ mod tests {
         assert_eq!(h.revision().await, r0 + 1); assert_eq!(Store::open(&dir.join("events.jsonl")).unwrap().len(), n0 + 1);
         assert_eq!(h.setting("k").await.as_deref(), Some("v"));
         drop(h); let again = Hub::start(cfg(&dir), Arc::new(Canned { reply: json!({}) })).await.unwrap(); assert_eq!(again.store.len(), n0 + 1, "a restart writes no second set of housekeeping events");
+    }
+
+    #[tokio::test] async fn bootstrap_heals_stale_utc0_rules_once_and_preserves_utc_zones() {
+        let dir = home("tz-heal");
+        let seed = [
+            json!({"$":"SettingSet","key":"machine.id","value":"mtest","at":1}),
+            json!({"$":"SettingSet","key":"accounts.inventory","value":"{}","at":1}),
+            json!({"$":"SettingSet","key":"allowance.codex","value":"{}","at":1}),
+            json!({"$":"SettingSet","key":"tz.machine","value":"Europe/Prague","at":1}),
+            json!({"$":"SettingSet","key":"tz.rule.Europe/Prague","value":"UTC0","at":1}),
+            json!({"$":"SettingSet","key":"tz.rule.America/New_York","value":"UTC0","at":1}),
+            json!({"$":"SettingSet","key":"tz.rule.Etc/UTC","value":"UTC0","at":1}),
+            json!({"$":"SettingSet","key":"tz.rule.UTC","value":"UTC0","at":1}),
+            json!({"$":"SettingSet","key":"tz.rule.Etc/Universal","value":"UTC0","at":1}),
+            json!({"$":"SettingSet","key":"tz.rule.Mars/Olympus","value":"UTC0","at":1}),
+            json!({"$":"SettingSet","key":"tz.checked","value":"1","at":1}),
+        ];
+        std::fs::write(dir.join("events.jsonl"), seed.iter().map(|e| format!("{e}\n")).collect::<String>()).unwrap();
+        let h = Hub::start(cfg(&dir), Arc::new(Canned { reply: json!({}) })).await.unwrap();
+        assert_eq!(h.setting("tz.rule.Europe/Prague").await.as_deref(), Some("CET-1CEST,M3.5.0,M10.5.0/3"));
+        assert_eq!(h.setting("tz.rule.America/New_York").await.as_deref(), Some("EST5EDT,M3.2.0,M11.1.0"));
+        assert_eq!(h.setting("tz.rule.Etc/UTC").await.as_deref(), Some("UTC0"));
+        assert_eq!(h.setting("tz.rule.UTC").await.as_deref(), Some("UTC0"));
+        assert_eq!(h.setting("tz.rule.Etc/Universal").await.as_deref(), Some("UTC0"));
+        assert_eq!(h.setting("tz.rule.Mars/Olympus").await.as_deref(), Some("UTC0"));
+        let n1 = h.store.len();
+        assert_eq!(n1, seed.len() + 2, "only the two resolvable non-UTC stale rules are rewritten");
+        drop(h);
+        let again = Hub::start(cfg(&dir), Arc::new(Canned { reply: json!({}) })).await.unwrap();
+        assert_eq!(again.store.len(), n1, "a subsequent restart writes nothing once healed");
+
+        // Missing rules for existing non-UTC tz.machine / person.tz.device are backfilled once
+        let dir2 = home("tz-backfill");
+        let seed2 = [
+            json!({"$":"SettingSet","key":"machine.id","value":"mtest2","at":1}),
+            json!({"$":"SettingSet","key":"accounts.inventory","value":"{}","at":1}),
+            json!({"$":"SettingSet","key":"allowance.codex","value":"{}","at":1}),
+            json!({"$":"SettingSet","key":"tz.machine","value":"Europe/Prague","at":1}),
+            json!({"$":"SettingSet","key":"person.tz.device","value":"Asia/Tokyo","at":1}),
+            json!({"$":"SettingSet","key":"tz.checked","value":"1","at":1}),
+        ];
+        std::fs::write(dir2.join("events.jsonl"), seed2.iter().map(|e| format!("{e}\n")).collect::<String>()).unwrap();
+        let h2 = Hub::start(cfg(&dir2), Arc::new(Canned { reply: json!({}) })).await.unwrap();
+        assert_eq!(h2.setting("tz.rule.Europe/Prague").await.as_deref(), Some("CET-1CEST,M3.5.0,M10.5.0/3"));
+        assert_eq!(h2.setting("tz.rule.Asia/Tokyo").await.as_deref(), Some("JST-9"));
+        let n2 = h2.store.len();
+        assert_eq!(n2, seed2.len() + 2);
+        drop(h2);
+        let again2 = Hub::start(cfg(&dir2), Arc::new(Canned { reply: json!({}) })).await.unwrap();
+        assert_eq!(again2.store.len(), n2);
     }
 }
 
@@ -1029,5 +1144,70 @@ mod write_tests {
         assert_eq!(hub.push_all_budgeted(&f, 4000), 1, "client 3 takes it, client 2 is skipped, nobody is dropped");
         assert!(hub.is_attached(2) && hub.clients().len() == 2);
         ok.recv().await.unwrap();
+    }
+
+    #[tokio::test] async fn model_write_is_not_blocked_during_lock_free_store_hydration() {
+        let dir = crate::plat::tmp::dir("hub-lockfree-hydrate");
+        let mut seed = vec![
+            r#"{"$":"ProjectCreated","id":"p1","title":"P","root":"/p1","at":1}"#.to_string(),
+            r#"{"$":"ThreadCreated","id":"t1","project":"p1","title":"T1","env":"local","branch":"","worktree":"","provider":"claude","model":"","at":2}"#.to_string(),
+        ];
+        for i in 0..80u32 {
+            seed.push(json!({"$":"MessagePosted","thread":"t1","msg":format!("m-{i}"),"role":if i % 2 == 0 { "user" } else { "assistant" },"text":format!("message {i}"),"at":10 + i}).to_string());
+        }
+        for i in 0..20u32 {
+            seed.push(json!({"$":"ActivityLogged","thread":"@sub:t1","act":format!("sa-{i}"),"tone":"s1","kind":"tool","summary":format!("step {i}"),"at":100 + i}).to_string());
+        }
+        std::fs::write(dir.join("events.jsonl"), seed.join("\n") + "\n").unwrap();
+        let hub = Hub::start(Cfg { home: dir.to_path_buf(), version: "0.14.0".into(), commit: "c".into(), listen: "127.0.0.1:0".into(), os: "linux".into(), arch: "x64".into() }, Arc::new(Canned { reply: json!({}) })).await.unwrap();
+
+        // 1. Parity checks for Hub::page, Hub::tail, Hub::has_recent_message
+        let p_async = hub.page("t1", 0, 32).await.unwrap();
+        let t_async = hub.tail("t1", 48).await;
+        let has_async = hub.has_recent_message("t1", "m-70").await;
+        let (p_direct, t_direct, has_direct) = {
+            let m = hub.model().await;
+            (m.page(&hub.store, "t1", 0, 32).unwrap(), m.tail(&hub.store, "t1", 48), m.has_recent_message(&hub.store, "t1", "m-70"))
+        };
+        assert_eq!(p_async.ids, p_direct.ids);
+        assert_eq!(p_async.rows.len(), p_direct.rows.len());
+        assert_eq!(t_async.len(), t_direct.len());
+        assert_eq!(has_async, has_direct);
+        assert!(has_async);
+
+        // 2. Direct proof: model.write() succeeds IMMEDIATELY while store hydration runs
+        let (picks, tail_ents) = {
+            let m = hub.model().await;
+            (m.page_picks("t1", 0, 32), m.tail_ents("t1", 48))
+        };
+        let w = hub.model.try_write().expect("model.write must be unblocked after picking indices");
+        // Hydrate from hub.store while holding model.write — impossible if hydration required model.read!
+        let hydrated_page = Model::hydrate_page(&hub.store, picks).unwrap();
+        let hydrated_tail = Model::hydrate_tail(&hub.store, &tail_ents);
+        assert_eq!(hydrated_page.rows.len(), p_direct.rows.len());
+        assert_eq!(hydrated_tail.len(), t_direct.len());
+        drop(w);
+
+        // 3. Concurrent writers + readers stress check (no starvation / deadlock)
+        let h_w = hub.clone();
+        let writer = tokio::spawn(async move {
+            for i in 0..25u32 {
+                h_w.commit(&json!({"$":"MessagePosted","thread":"t1","msg":format!("live-{i}"),"role":"user","text":format!("concurrent {i}"),"at":200 + i})).await.unwrap();
+            }
+        });
+        let h_r = hub.clone();
+        let reader = tokio::spawn(async move {
+            for _ in 0..25u32 {
+                assert!(!h_r.page("t1", 0, 32).await.unwrap().rows.is_empty());
+                assert!(!h_r.tail("t1", 48).await.is_empty());
+                assert!(h_r.has_recent_message("t1", "m-78").await);
+                assert!(!h_r.sub_log_for("t1").await.is_null());
+                assert!(!h_r.sub_view_for("t1", "s1").await.is_null());
+            }
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            writer.await.unwrap();
+            reader.await.unwrap();
+        }).await.expect("concurrent commits and lock-free reads must finish without starvation");
     }
 }
