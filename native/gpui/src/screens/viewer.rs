@@ -102,7 +102,7 @@ pub fn page_document(viewer: &Value, page: &str) -> Option<bool> {
 /// a board or a schematic). Never on Files, Review, Mech, Browser, Split: since KiCad was embedded (Nov 11) it opens only over a design
 /// page, and the control the tab bar's removal (25c7d352a) left on every page was a press that did nothing.
 pub fn edit_design(viewer: &Value, page: &str) -> bool {
-    matches!(page, "board" | "schematic" | "3d") && page_document(viewer, page).unwrap_or_else(|| has_design(viewer)) // i18n-ok: rail page kinds
+    viewer["cad"] != "tscircuit" && matches!(page, "board" | "schematic" | "3d") && page_document(viewer, page).unwrap_or_else(|| has_design(viewer)) // i18n-ok: rail page kinds
 }
 /// Where an Edit asked for from `page` goes (#1347: a context menu's, the boards menu's, a script's, one kept until the viewer's
 /// picture): `Here` on a design page; from a page with no editor of its own, `To` the design page whose document the project has (the
@@ -183,7 +183,8 @@ pub fn tall<E: Styled>(e: E) -> E { e.h(crate::scale::tpx(super::head::BTN_H)).f
 
 fn btn(cx: &mut Context<Backplane>, light: bool, id: String, label: String, on: bool, cmd: Command) -> AnyElement {
     let c = |n: &str| theme::color(light, n);
-    let d = tall(div().id(SharedString::from(id)).px_2().text_size(crate::scale::tpx(12.)).cursor_pointer().border_1());
+    let probe_id = id.clone();
+    let d = tall(crate::ui::with_rect(div().id(SharedString::from(id)), move || probe_id.clone()).px_2().text_size(crate::scale::tpx(12.)).cursor_pointer().border_1());
     let d = if on { d.bg(c("accent")).text_color(c("on-accent")).border_color(c("accent")) } else { d.bg(c("raise")).border_color(c("line")).hover(|s| s.bg(c("panel"))) };
     let cmd = std::cell::RefCell::new(Some(cmd));
     d.child(label).on_click(cx.listener(move |this, _, _, cx| { if let Some(Command::Action(a, v)) = cmd.borrow().as_ref().map(|c| match c { Command::Action(a, v) => Command::Action(a.clone(), v.clone()), _ => Command::Page(String::new()) }) { let _ = this.tx.try_send(Command::Action(a, v)); } cx.notify(); })).into_any_element()
@@ -320,6 +321,21 @@ fn pane_actions(cx: &mut Context<Backplane>, light: bool, thread: &Value, target
         }
         return row.child(close_button(cx, light)).into_any_element()
     }
+    // EDA backend switcher on projects that have both KiCad and tscircuit
+    let open_page = viewer["open"].as_str().unwrap_or("");
+    if matches!(open_page, "board" | "schematic" | "3d" | "split") { // i18n-ok: rail page kinds
+        if let Some(backends) = viewer["edaBackends"].as_array().filter(|a| a.len() > 1) {
+            let active = viewer["edaActive"].as_str().unwrap_or("");
+            for b in backends.iter().filter_map(Value::as_str) {
+                let (id, label) = match b {
+                    "kicad" => ("eda-kicad", "KiCad"), // i18n-ok: product name
+                    "tscircuit" => ("eda-tscircuit", "tscircuit"), // i18n-ok: product name
+                    _ => continue,
+                };
+                row = row.child(btn(cx, light, id.into(), label.into(), active == b, Command::Action("eda-pick".into(), b.into())));
+            }
+        }
+    }
     // Follow agent: the thread's setting (the hub's), on Backplane's own viewer and over the embedded KiCad (host kicad/follow.rs `pane`)
     if viewer["follow"].is_object() && !diff_on && !gerbers {
         let f = &viewer["follow"]; let on = f["on"] == true;
@@ -343,6 +359,19 @@ fn pane_actions(cx: &mut Context<Backplane>, light: bool, thread: &Value, target
     // a window that cannot hold it (the hub on another machine, another machine's thread): KiCad opens there, and the button says on whose screen
     if offer == KicadOffer::There { row = row.child(btn(cx, light, "kicad-open".into(), kicad_open_label(target.map(|t| t.addr.as_str()), thread["mark"]["name"].as_str()), false, kicad_open(viewer))); }
     row.child(close_button(cx, light)).into_any_element()
+}
+/// Full-width strip below the viewer header when the agent edited a `.kicad_pcb` not currently shown.
+fn follow_banner_bar(cx: &mut Context<Backplane>, light: bool, viewer: &Value) -> Option<AnyElement> {
+    if viewer["gerbers"] == true { return None }
+    let (msg, path) = super::follow::banner(&viewer["follow"])?;
+    let c = |n: &str| theme::color(light, n);
+    let mut bg = c("warn"); bg.a = 0.14;
+    Some(div().id("follow-banner").flex_none().w_full().flex().items_center().justify_between().gap_2()
+        .px_3().py_1().bg(bg).border_b_1().border_color(c("warn"))
+        .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap()
+            .text_size(crate::scale::tpx(12.)).text_color(c("warn")).child(msg))
+        .child(btn(cx, light, "follow-switch".into(), t("gpui.follow.switch"), true, Command::Action("follow-switch".into(), path)))
+        .into_any_element())
 }
 fn close_button(cx: &mut Context<Backplane>, light: bool) -> AnyElement {
     viewer_close(cx, light, None).into_any_element()
@@ -383,6 +412,20 @@ fn header_actions(cx: &Context<Backplane>, light: bool, thread: &Value, target: 
         }
         return tools;
     }
+    let open_page = viewer["open"].as_str().unwrap_or("");
+    if matches!(open_page, "board" | "schematic" | "3d" | "split") { // i18n-ok: rail page kinds
+        if let Some(backends) = viewer["edaBackends"].as_array().filter(|a| a.len() > 1) {
+            let active = viewer["edaActive"].as_str().unwrap_or("");
+            for b in backends.iter().filter_map(Value::as_str) {
+                let (id, label) = match b {
+                    "kicad" => ("eda-kicad", "KiCad"), // i18n-ok: product name
+                    "tscircuit" => ("eda-tscircuit", "tscircuit"), // i18n-ok: product name
+                    _ => continue,
+                };
+                tools.push(command(cx, id, label.into(), active == b, "eda-pick", b.into()));
+            }
+        }
+    }
     let f = &viewer["follow"];
     if f.is_object() && !diff_on && !gerbers {
         let on = f["on"] == true;
@@ -401,7 +444,7 @@ fn header_actions(cx: &Context<Backplane>, light: bool, thread: &Value, target: 
         tool.active = gerbers;
         tools.push(hint(tool, trs("Gerbers"), "G"));
     }
-    if !diff_on && viewer["open"] == "schematic" && offered("simulation") && crate::viewers::kicad_pane::rail_simulation(viewer, crate::viewers::kicad_pane::can_embed(addr, thread)).is_some() {
+    if viewer["cad"] != "tscircuit" && !diff_on && viewer["open"] == "schematic" && offered("simulation") && crate::viewers::kicad_pane::rail_simulation(viewer, crate::viewers::kicad_pane::can_embed(addr, thread)).is_some() {
         tools.push(hint(button(cx, "rail-simulation", trs("Simulation"), Press::Simulate), trs("Simulation"), "I"));
     }
     match kicad_offer(edit_design(viewer, viewer["open"].as_str().unwrap_or("")), gerbers, diff_on, false, crate::viewers::kicad_pane::can_embed(addr, thread)) {
@@ -696,11 +739,16 @@ pub(super) fn plot_pane_inner(cx: &mut Context<Backplane>, light: bool, slot: us
         Some(a) => {
             let identity = if viewer["gerbers"] == true { a.identity.with_set_note(&frame.note) } else { a.identity };
             col = col.child(pane_header(light, identity, tools, a.controls));
+            if slot == 0 { col = col.children(follow_banner_bar(cx, light, viewer)); }
         }
 
         None => {}
     }
     col = col.children(note);
+    if viewer["cad"] == "tscircuit" && frame.warn && !frame.note.is_empty() {
+        col = col.child(div().px_3().py_2().bg(c("panel")).text_color(c("warn"))
+            .text_size(crate::scale::tpx(12.)).child(frame.note.clone()));
+    }
     let mut area = div().relative().flex().flex_col().flex_1().min_h_0().child(super::plotview::canvas_el(cx, slot, pv.focus.clone(), light, frame, view, crate::viewers::layers::masks(viewer)));
     if layers { if let Some(p) = crate::viewers::layers::panel_el(cx, slot, light, &strip, pv.layers_open, pv.layers_cap.unwrap_or(0.), &pv.layers_scroll) { area = area.child(p); } }
     // the card of the piece last tapped (Insp.card): what it is, then key = value rows; a tap on nothing, or Close, puts it away
@@ -1233,7 +1281,8 @@ pub fn page(cx: &mut Context<Backplane>, reg: &Reg, light: bool, files_ui: &supe
                 if let Some(board) = crate::viewers::boards::pane_tool(cx, light, viewer, &pv.boards) { tools.insert(0, board); }
                 pane_header(light, h.identity, tools, h.controls)
             };
-            div().size_full().flex().flex_col().child(bar).child(measured_body(model)).into_any_element()
+            let fb = if open == "3d" { follow_banner_bar(cx, light, viewer) } else { None };
+            div().size_full().flex().flex_col().child(bar).children(fb).child(measured_body(model)).into_any_element()
         }
         else if open == "browser" { match browser { Some(b) => div().size_full().child(b.clone()).into_any_element(), None => { let h = header(cx); pane_body_state(light, &super::panestate::PaneState::empty(trs("The browser page needs a connected hub."), String::new()), Some(pane_header(light, h.identity, vec![], h.controls)), None) } } }
         else { let a = if migrated { let h = header(cx); pane_header(light, h.identity, vec![], h.controls) } else { bar(light).child(div().flex_1()).child(acts(cx)).into_any_element() }; let secs = pv.loading.track_now(&format!("open:{open}")); pane_body_state(light, &super::panestate::PaneState::loading(super::panestate::loading_line(&trs("Opening…"), secs, 0)), Some(a), None) };

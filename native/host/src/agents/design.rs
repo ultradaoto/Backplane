@@ -328,6 +328,9 @@ impl Agents {
                     let _ = tokio::time::timeout(std::time::Duration::from_secs(5), crate::files::kicad::follow::pane(&self.hub, thread, path)).await;
                     self.hub.bump_views();
                 }
+                if v["saved"].as_str() == Some(path) && path.to_ascii_lowercase().ends_with(".kicad_pcb") {
+                    crate::files::kicad::follow::note_board(thread, path);
+                }
                 if crate::files::kicad::follow::tool_shows(v["saved"].as_str() == Some(path), in_pane, followed || a["show"].as_bool().unwrap_or(true)) { if self.viewer_show(thread, path, "", false, false).await.0 { v["shown"] = json!(true) } }
                 kedit::cap_response(&mut v, kedit::RESPONSE_MAX_CHARS, Some(&spill_dir));
                 (true, v)
@@ -432,6 +435,21 @@ impl Agents {
         };
         let routed = kc::route(&abs);
         let path = if std::path::Path::new(&routed).is_file() { routed } else { abs };
+        if crate::files::kicad::tscircuit::is_source(&path) {
+            let root = self.world().await.cwd(thread);
+            let kind = match a["kind"].as_str().unwrap_or("") {
+                "" | "board" | "pcb" => 0, "schematic" | "sch" => 1, "3d" | "pcb3d" | "mech" => 2,
+                _ => return fail("Choose board, schematic, or 3d for this circuit"),
+            };
+            let cli = self.hub.setting("tscircuit.path").await.unwrap_or_default();
+            let rev = match crate::files::kicad::tscircuit::project_revision(&root).await { Ok(rev) => rev, Err(error) => return fail(&error) };
+            let artifact = match crate::files::kicad::tscircuit::artifact(&self.hub.cfg.home, &root, &path, &rev, kind, &cli).await {
+                Ok(file) => file, Err(error) => return fail(&error),
+            };
+            let mut args = a.clone();
+            if kind == 2 { args["kind"] = json!("mech"); }
+            return crate::files::kicad::vrender::call(&self.hub, &artifact.to_string_lossy(), &args).await
+        }
         crate::files::kicad::vrender::call(&self.hub, &path, a).await
     }
     /// Combined `viewer_show` + `viewer_render` when `viewer_show {render: true}` is called.

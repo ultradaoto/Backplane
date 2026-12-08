@@ -7,8 +7,8 @@ use serde_json::Value;
 use std::sync::Mutex;
 
 /// The focus not yet shown (its page or sheet or frame is on its way) and the last `seq` of a thread seen: what is old news is never replayed.
-struct Seen { thread: String, seq: u64, pending: Option<(Value, std::time::Instant)>, pause_sent: bool }
-static SEEN: Mutex<Seen> = Mutex::new(Seen { thread: String::new(), seq: 0, pending: None, pause_sent: false });
+struct Seen { thread: String, seq: u64, pending: Option<(Value, std::time::Instant)>, pause_sent: bool, switch_sent_seq: u64 }
+static SEEN: Mutex<Seen> = Mutex::new(Seen { thread: String::new(), seq: 0, pending: None, pause_sent: false, switch_sent_seq: 0 });
 const PENDING_FOR: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// Whether a person's hand on the view pauses following: it is on and not already paused.
@@ -30,10 +30,16 @@ pub fn person_input(app: &mut Backplane, slot: usize) {
     if let Some(c) = hand(app.screens.pv(slot), &f) { let _ = app.tx.try_send(c); }
 }
 
-/// The text of the line under the toggle: what it follows, or that it is paused. "" when it is off.
+/// The text of the line under the toggle: what it follows, or that it is paused (and why). "" when it is off.
 pub fn line(f: &Value) -> String {
     if f["on"] != true { return String::new() }
-    if f["paused"] == true { return t("gpui.follow.paused") }
+    if f["paused"] == true {
+        return match f["why"].as_str().unwrap_or("") {
+            "moved" => t("gpui.follow.paused.moved"),
+            "watch" => t("gpui.follow.paused.watch"),
+            _ => t("gpui.follow.paused"),
+        }
+    }
     let focus = &f["focus"];
     if !focus.is_object() { return t("gpui.follow.wait") }
     let page = if focus["page"] == "schematic" { trs("Schematic") } else { trs("Board") };
@@ -46,6 +52,13 @@ pub fn line(f: &Value) -> String {
     }
     let what = if refs.is_empty() { focus["net"].as_str().unwrap_or("").to_string() } else { refs.join(", ") };
     tf("gpui.follow.edit", &[("page", page.into()), ("what", what.into())])
+}
+/// When the agent is editing a `.kicad_pcb` the viewer is not showing: `(banner text, full path)` for the Switch button.
+pub fn banner(f: &Value) -> Option<(String, String)> {
+    let path = f["banner"].as_str().filter(|s| !s.is_empty())?;
+    let parts: Vec<&str> = path.split(['/', '\\']).filter(|s| !s.is_empty()).collect();
+    let short = match parts.len() { 0 => path.to_string(), 1 => parts[0].to_string(), n => format!("{}/{}", parts[n - 2], parts[n - 1]) };
+    Some((tf("gpui.follow.banner", &[("board", short.into())]), path.to_string()))
 }
 
 /// The focus box in plot micrometres (the hub's box is millimetres).
@@ -84,8 +97,18 @@ pub fn tick(app: &mut Backplane) {
     if at.elapsed() > PENDING_FOR { s.pending = None; return }
     drop(s);
     let viewer = &app.data["thread"]["viewer"];
-    // the page is the hub's `view` push (the edit's file): wait for it to be on show
-    if viewer["open"].as_str() != focus["page"].as_str() { return }
+    // If Follow agent is active and the agent edited the other document (e.g. switched from
+    // schematic -> board), auto-switch the viewer once for this focus seq instead of waiting forever.
+    if viewer["open"].as_str() != focus["page"].as_str() {
+        let mut s = SEEN.lock().unwrap();
+        if s.switch_sent_seq != s.seq {
+            if let Some(page) = focus["page"].as_str().filter(|p| matches!(*p, "board" | "schematic")) {
+                s.switch_sent_seq = s.seq;
+                let _ = app.tx.try_send(super::viewer::view_kind(page));
+            }
+        }
+        return
+    }
     let sheet = focus["sheet"].as_str().unwrap_or("");
     if focus["page"] == "schematic" {
         let cur = viewer["key"].as_str().unwrap_or("").splitn(3, '|').nth(2).unwrap_or("");
@@ -135,6 +158,14 @@ mod tests {
         assert_eq!(line(&held), "Following: Board · waiting while you have something selected", "the embedded KiCad holds it for the person");
         let elsewhere = json!({"on": true, "pane": "elsewhere", "focus": {"page": "board", "kind": "edit", "refs": ["U5"]}});
         assert_eq!(line(&elsewhere), "Following: Board · edited U5", "an edit in the frame not on show: the line says where");
+        assert!(line(&json!({"on": true, "paused": true, "why": "moved"})).contains("Following paused"));
+        assert!(line(&json!({"on": true, "paused": true, "why": "moved"})).contains("moved"));
+        assert!(line(&json!({"on": true, "paused": true, "why": "watch"})).contains("Following paused"));
+        assert!(line(&json!({"on": true, "paused": true, "why": "watch"})).contains("read"));
+        let (msg, p) = banner(&json!({"banner": r"D:\proj\sibling\revF.kicad_pcb"})).expect("banner");
+        assert_eq!(p, r"D:\proj\sibling\revF.kicad_pcb");
+        assert!(msg.contains("sibling/revF.kicad_pcb"), "{msg}");
+        assert!(banner(&json!({"banner": ""})).is_none());
     }
     #[test] fn a_focus_is_taken_by_the_plot_of_its_page_and_sheet_only() {
         let focus = json!({"page": "schematic", "sheet": "/p/sub.kicad_sch", "box": [0.0, 0.0, 10.0, 10.0]});
