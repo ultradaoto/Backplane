@@ -248,8 +248,9 @@ fn layers_now(b: &Board) -> Vec<Layer> {
             }
             K::Outer(side) => {
                 let top = side == Side::Top;
-                // Clipped to `board` (= outline \ drills), which both removes drill cutouts and clips off-board copper in one overlay pass.
-                let cu_s = geom::intersect_res(&copper_rings(b, side), &board);
+                // clipped to the board, as KiCad's 3D view and kicad-cli are: a pad off the board's edge is not drawn
+                let cu_raw = geom::difference_res(&copper_rings(b, side), &drill_rings);
+                let cu_s = geom::intersect_res(&cu_raw, &board);
                 let op = openings(b, side);
                 let ms = geom::difference_res(&board, &op);
                 // Shallow conformal solder mask relief (~20-30 um step over copper) so clearance gaps never read as harsh dark trenches
