@@ -381,6 +381,11 @@ pub async fn call(hub: &Arc<Hub>, c: &mut Conn, m: &str, p: &Value, is_browser: 
             Ok(json!({"thread": th, "usage": usage, "combo": combo}))
         }
         "limits.get" => {
+            let cli = if p["editors"] == true {
+                let root = root_of(hub, s(p,"thread")).await.unwrap_or_default();
+                let configured = hub.setting("tscircuit.path").await.unwrap_or_default();
+                tokio::task::spawn_blocking(move || crate::files::kicad::project::cli_status(std::path::Path::new(&root),&configured)).await.ok()
+            } else { None };
             let budget_default = setting_of(crate::agents::budget::DEFAULT_KEY);
             let quota_five_hour = setting_of(crate::agents::quota::FIVE_HOUR_KEY);
             let quota_weekly = setting_of(crate::agents::quota::WEEKLY_KEY);
@@ -390,6 +395,7 @@ pub async fn call(hub: &Arc<Hub>, c: &mut Conn, m: &str, p: &Value, is_browser: 
                 if !d.is_empty() { d } else { setting_of("tz.machine") }
             };
             Ok(json!({
+                "edaBackend": setting_of("eda.backend"), "tscircuitCli": cli,
                 "budgetDefault": budget_default,
                 "quotaFiveHour": quota_five_hour,
                 "quotaWeekly": quota_weekly,
@@ -788,6 +794,7 @@ async fn mentions(hub: &Arc<Hub>, p: &Value) -> Result<Value, Value> {
             out
         }))
     } else { None };
+    let used_pebble = used_pebble_dir.is_some();
     if let Some(pebble_items) = used_pebble_dir {
         pebble_out = pebble_items;
     } else {
@@ -846,10 +853,13 @@ async fn mentions(hub: &Arc<Hub>, p: &Value) -> Result<Value, Value> {
     }
     items.truncate(lim);
     // what the desktop's popup says of a thread, project or bot (0.14's menu): the summary the writing model made of it, when there is one
-    let dir = if items.iter().any(|i| i["sigil"] == "@") { crate::bots::api::directory(hub).await } else { Value::Null };
-    for it in items.iter_mut() {
-        let id = if it["sigil"] == "@" { dir["bots"].as_array().into_iter().flatten().find(|b| b["id"] == it["id"]).and_then(|b| b["thread"].as_str()).unwrap_or("").to_string() } else if matches!(it["sigil"].as_str(), Some(">" | "%")) { s(it, "id").to_string() } else { continue };
-        if let Some(sum) = hub.setting(&format!("summary.{id}")).await.filter(|x| !x.trim().is_empty()) { it["detail"] = json!(sum); }
+    // (the PebbleIndex fast path already populated summaries in-memory for @, >, % above).
+    if !used_pebble {
+        let dir = if items.iter().any(|i| i["sigil"] == "@") { crate::bots::api::directory(hub).await } else { Value::Null };
+        for it in items.iter_mut() {
+            let id = if it["sigil"] == "@" { dir["bots"].as_array().into_iter().flatten().find(|b| b["id"] == it["id"]).and_then(|b| b["thread"].as_str()).unwrap_or("").to_string() } else if matches!(it["sigil"].as_str(), Some(">" | "%")) { s(it, "id").to_string() } else { continue };
+            if let Some(sum) = hub.setting(&format!("summary.{id}")).await.filter(|x| !x.trim().is_empty()) { it["detail"] = json!(sum); }
+        }
     }
     Ok(json!({"items":items}))
 }
@@ -963,7 +973,7 @@ async fn viewers(hub: &Arc<Hub>, c: &mut Conn, m: &str, p: &Value, is_browser: b
                 if p["force"] == true { q["force"] = json!(true) }
                 if leaving { q["leave"] = json!(true) }
                 // Split of a board picked in the viewer (`viewer.files` → `boards`, a row's `pcb`): its file and the schematic beside it are the panes' sources
-                let board = s(p, "board"); if kind == "split" && !board.is_empty() { if !board.starts_with(&format!("{root}/")) || board.split('/').any(|x| x == "..") || board.contains('\0') { return Err(err("that board is not in this project")) } q["board"] = json!(board); }
+                let board = s(p, "board"); if kind == "split" && !board.is_empty() { if !crate::files::kicad::watch::board_under_root(&root, &board) { return Err(err("that board is not in this project")) } q["board"] = json!(board); }
                 q["fresh"] = json!(true); // a phone holds only what `kept` names after a switch: models and parts come again (kicad/watch.rs `forget`) // the model the phone has cached (plot::mesh_id, hex): not sent again
                 let r = result(rpc(hub, c, "kicad.watch", q).await?);
                 if leaving { super::layout::global(&hub.cfg.home).hold(c.client, None) }
@@ -1332,6 +1342,7 @@ fn limits_set_request(key: &str, val: &str) -> Result<(&'static str, Value, Stri
         return Ok(("zone.set", json!({"zone": z}), stored));
     }
     let clean = match key {
+        "eda.backend" if matches!(val, "auto" | "kicad" | "tscircuit") => val.to_owned(),
         k if k == crate::agents::budget::DEFAULT_KEY => crate::agents::budget::validate_input(val)?,
         k if k == crate::agents::quota::FIVE_HOUR_KEY || k == crate::agents::quota::WEEKLY_KEY => {
             crate::agents::quota::validate_input(val)?

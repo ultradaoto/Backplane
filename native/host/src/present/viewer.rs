@@ -6,6 +6,7 @@ use serde_json::{json, Value};
 
 fn s<'a>(v: &'a Value, k: &str) -> &'a str { v[k].as_str().unwrap_or("") }
 fn jstr(x: &str) -> String { serde_json::to_string(x).unwrap_or_else(|_| "\"\"".into()) }
+fn circuit_source(path: &str) -> bool { path.ends_with(".tsx") || path.rsplit(['/', '\\']).next() == Some("circuit.json") }
 fn drawing(kind: &str) -> bool { matches!(kind, "board" | "schematic" | "3d" | "split" | "mech") }
 
 /// Mech's listing (`mech.list`, files/scripts/mech_list.sh): every SolidCraft CAD/3D file under `<root>/mech`, four folders deep, sorted bytewise, at most 400, as paths from the root.
@@ -53,7 +54,7 @@ pub fn show_refusal(kind: &str, path: &str, roots: &[String]) -> Option<String> 
         "mech" => Some(format!("Mech shows CAD/3D files (.step, .stp, .sc, .solidcraft, .iges, .stl, .3mf, .obj, .glb), not {path}")),
         "board" | "pcb" | "schematic" | "sch" | "3d" | "split" | "browser" | "files" | "review" | "gerbers" => None,
         "" if is_model(path) => (!there()).then(|| format!("no such file: {path}")),
-        "" if l.ends_with(".kicad_pcb") || l.ends_with(".kicad_sch") || l.ends_with(".pcbdoc") || l.ends_with(".schdoc") => None,
+        "" if circuit_source(&l) || l.ends_with(".kicad_pcb") || l.ends_with(".kicad_sch") || l.ends_with(".pcbdoc") || l.ends_with(".schdoc") => None,
         "" => Some(format!("the viewer has no page for {path}: give a kind (board, schematic, 3d, mech, files) or a .kicad_pcb, .kicad_sch, .sc, .step or .glb")),
         k => Some(format!("unknown viewer kind {k:?} (board, schematic, 3d, mech, split, files, review)")),
     }
@@ -170,6 +171,7 @@ pub fn retry_allowed(last_ms: u64, now_ms: u64) -> bool {
 /// The `view` action for a drawing kind, or "" to close (the phones' idempotent `view`).
 /// `"retry"` re-sends the current page's complete `kicad.watch` with `force: true` (including Split's board/sheet and a far thread's `on`), rate-limited to once per second per session.
 pub fn view_action(st: &State, hub: &str, session: &Value, kind: &str) -> Option<ViewOut> {
+    prof!("present.viewer.action");
     view_action_at(st, hub, session, kind, 0)
 }
 pub fn view_action_at(st: &State, hub: &str, session: &Value, kind: &str, now_ms: u64) -> Option<ViewOut> {
@@ -1101,6 +1103,7 @@ pub struct RailSources {
 }
 
 pub fn rail_sources(root: &str) -> RailSources {
+    prof!("present.viewer.sources");
     rail_sources_for(root, "", "", "", "")
 }
 
@@ -1185,6 +1188,7 @@ pub fn viewer_json(st: &State, template: &Value, session: &Value) -> Option<Valu
             v["review"]["empty"] = json!({"title":"Nothing to review yet", "next":"Add a schematic to see its parts here."});
         }
         if sources.altium { v["cad"] = json!("altium"); }
+        else if circuit_source(&sources.pcb) || circuit_source(&sources.sch) { v["cad"] = json!("tscircuit"); }
         if let Some(f) = crate::files::kicad::embed::rail_simulation(&root) { if let Some(o) = v.as_object_mut() { o.insert("simFrame".into(), json!(f)); } }
     }
     // A restored template can already show the default set before the thread has a page draft.
@@ -1557,7 +1561,7 @@ pub fn show_kind(kind: &str, path: &str) -> String {
         "board" | "pcb" => "board",
         "schematic" | "sch" => "schematic",
         "3d" if model => "mech",
-        "" if l.ends_with(".kicad_pcb") || l.ends_with(".pcbdoc") => "board",
+        "" if circuit_source(&l) || l.ends_with(".kicad_pcb") || l.ends_with(".pcbdoc") => "board",
         "" if l.ends_with(".kicad_sch") || l.ends_with(".schdoc") => "schematic",
         "" if model => "mech",
         k => k,
@@ -1584,8 +1588,8 @@ fn url_path(url: &str) -> String {
 pub fn show_want(kind: &str, shown: &str, root: &str, d: &ShowDefaults) -> ShowWant {
     let mut nk = show_kind(kind, shown);
     let l = shown.to_ascii_lowercase();
-    let pcb = l.ends_with(".kicad_pcb") || l.ends_with(".pcbdoc");
-    let sch = l.ends_with(".kicad_sch") || l.ends_with(".schdoc");
+    let pcb = circuit_source(&l) || l.ends_with(".kicad_pcb") || l.ends_with(".pcbdoc");
+    let sch = circuit_source(&l) || l.ends_with(".kicad_sch") || l.ends_with(".schdoc");
     let source = match nk.as_str() {
         "board" | "3d" | "split" => if pcb { trim_end(&abs_of(root, shown)) } else { d.pcb.clone() },
         "schematic" => if sch { trim_end(&abs_of(root, shown)) } else { d.sch.clone() },
@@ -2846,6 +2850,7 @@ fn forget_memory(st: &State, hub: &str, session: &Value) -> Option<LayoutOut> {
 /// localized for `locale` with layout, drafts, and watches untouched.
 /// `layout-resize` is geometry-only (never changes watches and never dismisses Diff/Review).
 pub fn layout_action(st: &State, hub: &str, session: &Value, client_id: Option<u64>, locale: &str, action: &str, value: &str) -> Option<LayoutOut> {
+    prof!("present.viewer.layout");
     with_probe_budget(|| layout_action_inner(st, hub, session, client_id, locale, action, value))
 }
 fn layout_action_inner(
@@ -3126,7 +3131,7 @@ fn layout_action_inner(
 pub fn split_sources(session: &Value, root: &str, linked: bool, path: &str) -> (String, String) {
     let sel = s(session, "sel");
     let l = path.to_ascii_lowercase();
-    let named = if l.ends_with(".kicad_pcb") || l.ends_with(".pcbdoc") { super::layout::sanitize_rel(root, path) } else { String::new() };
+    let named = if circuit_source(&l) || l.ends_with(".kicad_pcb") || l.ends_with(".pcbdoc") { super::layout::sanitize_rel(root, path) } else { String::new() };
     let pick = if named.is_empty() { chosen_board(&session["drafts"], sel, root) } else { named };
     if !pick.is_empty() { let sch = schematic_for_board(&pick); return (pick, sch) }
     if linked || root.is_empty() { return (String::new(), String::new()) }
@@ -3223,8 +3228,8 @@ pub fn viewer_show_action(
     let named_file = matches!(pk, Some(PageKind::Files)) && !path.is_empty();
     if !named_file {
         let l = path.to_ascii_lowercase();
-        let pcb_path = l.ends_with(".kicad_pcb") || l.ends_with(".pcbdoc");
-        let sch_path = l.ends_with(".kicad_sch") || l.ends_with(".schdoc");
+        let pcb_path = circuit_source(&l) || l.ends_with(".kicad_pcb") || l.ends_with(".pcbdoc");
+        let sch_path = circuit_source(&l) || l.ends_with(".kicad_sch") || l.ends_with(".schdoc");
         let abs = if path.is_empty() { String::new() } else { trim_end(&abs_of(&root, path)) };
         let mut base = session.clone();
         let mut extra = serde_json::Map::new();
@@ -3858,7 +3863,7 @@ mod tests {
         // a CAD/3D file opens in the Mech/SolidCraft viewer on that part, and watches it as "3d"
         let o = run(&s1, "fm-open", "m.step").unwrap(); let mut sm = s1.clone(); crate::session::patch::merge(&mut sm, &o.patch);
         let pm = sent(&o.before[0]); assert_eq!((pm["kind"].as_str(), pm["path"].as_str()), (Some("3d"), Some(join("m.step").as_str())), "{pm}");
-        let vm = viewer_json(&st, &template, &sm).unwrap(); assert_eq!(vm["open"], "mech"); assert_eq!(vm["mech"]["rel"], "m.step"); assert_eq!(vm["key"], format!("2|{root}|{}", join("m.step")));
+        let vm = viewer_json(&st, &template, &sm).unwrap(); assert_eq!(vm["open"], "mech"); assert_eq!(vm["mech"]["rel"], "m.step"); assert_eq!(vm["key"], format!("2|{root}|{root}/m.step"), "the key spells the part with / on every platform (viewer.rs abs_of)");
         // an image, a PDF and a note open as a file page of the Files tab; the watch is stopped
         for (n, k) in [("pic.png", "image"), ("doc.pdf", "pdf"), ("notes.md", "text")] {
             let o = run(&s2, "fm-open", n).unwrap(); let mut s3 = s2.clone(); crate::session::patch::merge(&mut s3, &o.patch);

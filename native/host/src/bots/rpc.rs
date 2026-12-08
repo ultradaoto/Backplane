@@ -44,7 +44,7 @@ impl Inbox for Arc<Agents> {
     fn queued<'a>(&'a self, thread: &'a str) -> Fut<'a, Vec<String>> { Box::pin(async move { self.world().await.queued.get(thread).cloned().unwrap_or_default() }) }
     fn approve<'a>(&'a self, thread: &'a str, tool: &'a str, detail: &'a str) -> Fut<'a, Result<String, String>> {
         Box::pin(async move {
-            if self.world().await.sessions.contains(&(thread.to_string(), tool.to_string())) { return Ok("session".to_string()) } // Perm.session_ok
+            if !crate::google::tools::never_auto_approve(tool) && self.world().await.sessions.contains(&(thread.to_string(), tool.to_string())) { return Ok("session".to_string()) } // Perm.session_ok
             let now = now_s(); let ask = hub_id("q", now, self.seq_n()); let (tx, rx) = tokio::sync::oneshot::channel();
             { let mut m = self.parked.lock().unwrap(); if m.values().filter(|x| x.thread == thread).count() >= 16 { return Err("too many questions are waiting for the person".to_string()) }
               m.insert(ask.clone(), crate::agents::mcp::Parked { thread: thread.into(), tool: tool.into(), input: Value::Null, id: Value::Null, tx }); }
@@ -207,13 +207,14 @@ impl Bots {
     /// Non-blocking world lock attempt for synchronous tool-listing checks.
     pub(super) fn world_try_lock(&self) -> Result<MutexGuard<'_, World>, tokio::sync::TryLockError> { self.world.try_lock() }
     /// The world caught up with the log; the guard is the lock a request holds from decision to commit.
-    pub async fn world(&self) -> MutexGuard<'_, World> {
-        let mut g = self.world.lock().await;
+    pub async fn world(&self) -> impl std::ops::DerefMut<Target = World> + Send + '_ {
+        let mut g = prof_lock!("bots.world", self.world.lock().await);
         let behind = self.hub.store.len().saturating_sub(g.lines_seen());
         if behind > 4096 { // a long catch-up runs off the workers
             let store = self.hub.store.clone(); let mut w = std::mem::take(&mut *g);
             *g = tokio::task::spawn_blocking(move || { if let Err(e) = w.sync(&store) { eprintln!("bots: reading the log: {e:#}") } w }).await.unwrap_or_default();
         } else if behind > 0 {
+            prof!("bots.world.sync");
             if let Err(e) = g.sync(&self.hub.store) { eprintln!("bots: reading the log: {e:#}") }
         }
         if behind > 0 { self.refresh_threads(&g) }
